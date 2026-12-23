@@ -1,0 +1,193 @@
+namespace anydoc.shared.fields
+
+// Word field-instruction parsing (DOC, DOCX, RTF), ported from
+// `src/shared/fields.rs`.
+
+/// Field accumulator: instruction text before the separator, result after.
+pub struct FieldFrame {
+    pub instr: str = ""
+    pub in_result: bool = false
+    pub inlines: Vec<anydoc.model.Inline> = []
+}
+
+pub fn FieldFrame.new() -> FieldFrame {
+    FieldFrame { instr: "", in_result: false, inlines: [] }
+}
+
+/// Finish a field: wrap the result in a link when the instruction is a
+/// hyperlink, otherwise pass the result content through.
+pub fn field_result(instr: str, move content: Vec<anydoc.model.Inline>) -> Vec<anydoc.model.Inline> {
+    match hyperlink_target(instr) {
+        .Some(target) => {
+            if !anydoc.model.inlines_are_empty(content) {
+                return [anydoc.model.Inline.Link { content, target }]
+            }
+            content
+        },
+        .None => content,
+    }
+}
+
+enum Token {
+    Word(str)
+    Switch(u32)
+}
+
+fn is_ws(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 11u32 || c == 12u32
+}
+
+fn ascii_lower(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+}
+
+/// Tokenize a field instruction: quoted strings (with `\"` and `\\`
+/// escapes), backslash switches, bare words.
+fn tokenize(instr: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let chars: Vec<u32> = []
+    for ch in instr.chars() {
+        chars.push(ch.to_u64().to_u32())
+    }
+    let i: u64 = 0u64
+    while i < chars.len() {
+        let c: u32 = chars[i]
+        if is_ws(c) {
+            i = i + 1u64
+        } else if c == 34u32 {
+            i = i + 1u64
+            let word: str = ""
+            while i < chars.len() {
+                let ch: u32 = chars[i]
+                i = i + 1u64
+                if ch == 34u32 {
+                    break
+                }
+                if ch == 92u32 {
+                    if i < chars.len() {
+                        let esc: u32 = chars[i]
+                        i = i + 1u64
+                        if esc == 34u32 || esc == 92u32 {
+                            word.push(std.text.from_scalar(esc))
+                        } else {
+                            word.push("\\")
+                            word.push(std.text.from_scalar(esc))
+                        }
+                    } else {
+                        break
+                    }
+                } else {
+                    word.push(std.text.from_scalar(ch))
+                }
+            }
+            out.push(Token.Word(word))
+        } else if c == 92u32 {
+            i = i + 1u64
+            if i < chars.len() {
+                let sw: u32 = chars[i]
+                i = i + 1u64
+                out.push(Token.Switch(ascii_lower(sw)))
+            }
+        } else {
+            let word: str = ""
+            while i < chars.len() {
+                let ch: u32 = chars[i]
+                if is_ws(ch) {
+                    break
+                }
+                word.push(std.text.from_scalar(ch))
+                i = i + 1u64
+            }
+            out.push(Token.Word(word))
+        }
+    }
+    out
+}
+
+fn hyperlink_switch_takes_arg(sw: u32) -> bool {
+    sw == 108u32 || sw == 111u32 || sw == 116u32
+}
+
+/// Interpret a HYPERLINK field instruction as a link target.
+pub fn hyperlink_target(instr: str) -> Option<anydoc.model.LinkTarget> {
+    let tokens: Vec<Token> = tokenize(instr)
+    if tokens.is_empty() {
+        return .None
+    }
+    match tokens[0] {
+        Token.Word(w) => {
+            if std.text.ascii_lower_str(w) != "hyperlink" {
+                return .None
+            }
+        },
+        _ => return .None,
+    }
+    let url: Option<str> = .None
+    let anchor: Option<str> = .None
+    let i: u64 = 1u64
+    while i < tokens.len() {
+        match tokens[i] {
+            Token.Word(w) => {
+                let trimmed: str = w.trim()
+                if url.is_none() && !trimmed.is_empty() {
+                    url = .Some(trimmed)
+                }
+                i = i + 1u64
+            },
+            Token.Switch(sw) => {
+                let has_word_next: bool = i + 1u64 < tokens.len()
+                let arg: Option<str> = if hyperlink_switch_takes_arg(sw) && has_word_next {
+                    match tokens[i + 1u64] {
+                        Token.Word(w) => {
+                            i = i + 1u64
+                            .Some(w.clone())
+                        },
+                        _ => .None,
+                    }
+                } else {
+                    .None
+                }
+                if sw == 108u32 {
+                    match arg {
+                        .Some(a) => {
+                            let trimmed: str = a.trim()
+                            if !trimmed.is_empty() {
+                                anchor = .Some(trimmed)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                i = i + 1u64
+            },
+        }
+    }
+    match (url, anchor) {
+        (.Some(u), .Some(frag)) => .Some(classify("${u}#${frag}")),
+        (.Some(u), .None) => .Some(classify(u)),
+        (.None, .Some(frag)) => .Some(anydoc.model.LinkTarget.Anchor(frag)),
+        (.None, .None) => .None,
+    }
+}
+
+/// Classify an OPC relationship target as a link target.
+pub fn classify_rel_target(external: bool, target: str) -> anydoc.model.LinkTarget {
+    if external {
+        classify(target)
+    } else {
+        anydoc.model.LinkTarget.Relative(target.clone())
+    }
+}
+
+fn classify(url: str) -> anydoc.model.LinkTarget {
+    if url.starts_with("#") {
+        let av: view str = url[1u64..]
+        let anchor: str = av.to_owned()
+        return anydoc.model.LinkTarget.Anchor(anchor)
+    }
+    if anydoc.shared.uri.is_absolute_uri(url) {
+        anydoc.model.LinkTarget.External(url.clone())
+    } else {
+        anydoc.model.LinkTarget.Relative(url.clone())
+    }
+}

@@ -1,0 +1,59 @@
+namespace anydoc.shared.chain
+
+// Style-chain traversal: walk a parent (`basedOn`) chain child-to-root.
+// A cycle is a resource-safety bound and hard-fails.
+
+pub struct ChainEntry {
+    pub def: u64
+    pub parent: Option<str>
+}
+
+pub struct StyleChains {
+    map: Map<str, ChainEntry> = Map.new<str, ChainEntry>()
+}
+
+pub fn StyleChains.new() -> StyleChains {
+    StyleChains { map: Map.new<str, ChainEntry>() }
+}
+
+pub fn StyleChains.insert(mut c: StyleChains, id: str, def: u64, parent: Option<str>) {
+    c.map.insert(id.clone(), ChainEntry { def, parent: parent.clone() })
+}
+
+pub fn StyleChains.definition(c: StyleChains, id: str) -> Option<u64> {
+    match c.map.lookup(id) {
+        .Some(e) => .Some(e.def),
+        .None => .None,
+    }
+}
+
+/// Walk a chain child-to-root, returning each definition element id in
+/// order. Unknown ids end the walk (a dangling reference is producer
+/// sloppiness, not fatal); a cycle hard-fails.
+pub fn StyleChains.walk(c: StyleChains, id: str) -> Result<Vec<u64>, anydoc.error.ConvertError> {
+    let out: Vec<u64> = []
+    let visited: Set<str> = Set.new<str>()
+    let has_cursor: bool = c.map.contains(id)
+    let cursor: str = id.clone()
+    while has_cursor {
+        if !visited.insert(cursor.clone()) {
+            return .Err(anydoc.error.malformed("style inheritance cycle at \"${cursor}\""))
+        }
+        let entry: ChainEntry = match c.map.lookup(cursor) {
+            .Some(e) => e.clone(),
+            .None => break,
+        }
+        out.push(entry.def)
+        match entry.parent {
+            .Some(p) => {
+                if c.map.contains(p) {
+                    cursor = p
+                } else {
+                    break
+                }
+            },
+            .None => break,
+        }
+    }
+    .Ok(out)
+}

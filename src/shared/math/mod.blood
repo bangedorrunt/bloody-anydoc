@@ -1,0 +1,23 @@
+namespace anydoc.shared.math
+
+// Formula conversion to LaTeX, ported from `src/shared/math/mod.rs`.
+
+/// The equations of a paragraph that holds nothing else, for formats whose
+/// math paragraphs arrive as inline content: such a paragraph is displayed
+/// math, one block per equation.
+pub fn math_lines(inlines: Vec<anydoc.model.Inline>) -> Option<Vec<str>> {
+    let lines: Vec<str> = []
+    for i in inlines {
+        match i {
+            anydoc.model.Inline.Math(tex) => lines.push(tex.clone()),
+            anydoc.model.Inline.LineBreak => {},
+            anydoc.model.Inline.Text { text, .. } => {
+                if !text.trim().is_empty() {
+                    return .None
+                }
+            },
+            _ => return .None,
+        }
+    }
+    if lines.is_empty() { .None } else { .Some(lines) }
+}

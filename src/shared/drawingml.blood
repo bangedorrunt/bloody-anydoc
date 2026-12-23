@@ -1,0 +1,144 @@
+namespace anydoc.shared.drawingml
+
+// Textual extraction of DrawingML rich objects shared by DOCX and PPTX:
+// charts and SmartArt diagram data, ported from `src/shared/drawingml.rs`.
+
+/// A chart part as blocks: bold title paragraph plus a categories x series
+/// table built from the cached display strings.
+pub fn chart_blocks(dom: anydoc.package.xml.Dom, root: u64) -> Vec<anydoc.model.Block> {
+    let blocks: Vec<anydoc.model.Block> = []
+    match dom.first_descendant(root, anydoc.package.xml.NS_CHART, "title") {
+        .Some(t) => {
+            let title: str = anydoc.shared.text.clean_text(drawing_text(dom, t))
+            if !title.trim().is_empty() {
+                blocks.push(anydoc.model.Block.Paragraph([
+                    anydoc.model.Inline.Text {
+                        text: title,
+                        style: anydoc.model.Style { bold: true, italic: false, strike: false, code: false },
+                    },
+                ]))
+            }
+        },
+        .None => {},
+    }
+    let categories: Vec<str> = []
+    let series_names: Vec<str> = []
+    let series_values: Vec<Vec<str>> = []
+    for ser in dom.descendants(root, anydoc.package.xml.NS_CHART, "ser") {
+        let name: str = match dom.find(ser, anydoc.package.xml.NS_CHART, "tx") {
+            .Some(tx) => match dom.first_descendant(tx, anydoc.package.xml.NS_CHART, "v") {
+                .Some(v) => anydoc.shared.text.clean_text(dom.text(v)),
+                .None => "",
+            },
+            .None => "",
+        }
+        let cats: Vec<str> = match dom.find(ser, anydoc.package.xml.NS_CHART, "cat") {
+            .Some(c) => {
+                let out: Vec<str> = []
+                for v in dom.descendants(c, anydoc.package.xml.NS_CHART, "v") {
+                    out.push(anydoc.shared.text.clean_text(dom.text(v)))
+                }
+                out
+            },
+            .None => [],
+        }
+        if categories.is_empty() {
+            for c in move cats {
+                categories.push(c)
+            }
+        }
+        let values: Vec<str> = match dom.find(ser, anydoc.package.xml.NS_CHART, "val") {
+            .Some(v) => {
+                let out: Vec<str> = []
+                for p in dom.descendants(v, anydoc.package.xml.NS_CHART, "v") {
+                    out.push(anydoc.shared.text.clean_text(dom.text(p)))
+                }
+                out
+            },
+            .None => [],
+        }
+        series_names.push(name)
+        series_values.push(values)
+    }
+    if !series_names.is_empty() && !categories.is_empty() {
+        let cat_title: str = match dom.first_descendant(root, anydoc.package.xml.NS_CHART, "catAx") {
+            .Some(ax) => match dom.find(ax, anydoc.package.xml.NS_CHART, "title") {
+                .Some(t) => anydoc.shared.text.clean_text(drawing_text(dom, t)),
+                .None => "",
+            },
+            .None => "",
+        }
+        let header: Vec<anydoc.model.Cell> = []
+        header.push(anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(cat_title)]))
+        for name in move series_names {
+            header.push(anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(name)]))
+        }
+        let rows: Vec<Vec<anydoc.model.Cell>> = [header]
+        let i: u64 = 0u64
+        while i < categories.len() {
+            let row: Vec<anydoc.model.Cell> = []
+            row.push(anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(categories[i].clone())]))
+            let s: u64 = 0u64
+            while s < series_values.len() {
+                let v: str = if i < series_values[s].len() {
+                    series_values[s][i].clone()
+                } else {
+                    ""
+                }
+                row.push(anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(v)]))
+                s = s + 1u64
+            }
+            rows.push(row)
+            i = i + 1u64
+        }
+        blocks.push(anydoc.model.Block.Table(anydoc.model.Table.from_rows(
+            rows,
+            1u64,
+            anydoc.model.TableKind.Data,
+        )))
+    }
+    blocks
+}
+
+/// A SmartArt data part as a bullet list of its text points in order.
+pub fn diagram_blocks(dom: anydoc.package.xml.Dom, root: u64) -> Vec<anydoc.model.Block> {
+    let items: Vec<anydoc.model.ListItem> = []
+    for pt in dom.descendants(root, anydoc.package.xml.NS_DGM, "pt") {
+        match dom.find(pt, anydoc.package.xml.NS_DGM, "t") {
+            .Some(t) => {
+                let text: str = anydoc.shared.text.clean_text(dom.text(t))
+                if !text.trim().is_empty() {
+                    items.push(anydoc.model.ListItem {
+                        blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain(text)])],
+                        marker_label: .None,
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    if items.is_empty() {
+        return []
+    }
+    [anydoc.model.Block.List(anydoc.model.List {
+        marker: anydoc.model.MarkerKind.Bullet,
+        start: 1u64,
+        items,
+    })]
+}
+
+/// Text runs inside DrawingML rich text (`a:p`/`a:r`/`a:t`), joined.
+pub fn drawing_text(dom: anydoc.package.xml.Dom, elem: u64) -> str {
+    let parts: Vec<str> = []
+    for p in dom.descendants(elem, anydoc.package.xml.NS_A, "p") {
+        let text: str = dom.text(p)
+        if !text.trim().is_empty() {
+            parts.push(text)
+        }
+    }
+    if parts.is_empty() {
+        dom.text(elem)
+    } else {
+        std.text.join(parts, " ")
+    }
+}
