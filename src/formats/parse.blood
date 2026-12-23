@@ -26,10 +26,6 @@ pub fn parse(bytes: Vec<u8>, format: anydoc.Format) -> Result<anydoc.model.Docum
         anydoc.Format.Doc if is_rtf(bytes) => anydoc.formats.rtf.parse(bytes),
         anydoc.Format.Doc => anydoc.formats.doc.parse(bytes),
         anydoc.Format.Ppt => anydoc.formats.ppt.parse(bytes),
-||||||| 10bb7d0
-        anydoc.Format.Rtf => .Err(anydoc.error.ConvertError.Unsupported("rtf parser is not ported yet")),
-        anydoc.Format.Doc => .Err(anydoc.error.ConvertError.Unsupported("doc parser is not ported yet")),
-        anydoc.Format.Ppt => anydoc.formats.ppt.parse(bytes),
         anydoc.Format.Excel => anydoc.formats.sheet.parse(bytes),
     }
 }
