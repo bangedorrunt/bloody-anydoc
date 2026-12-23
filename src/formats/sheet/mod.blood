@@ -1,7 +1,9 @@
 namespace anydoc.formats.sheet
 
-// Excel spreadsheets (xlsx, xlsm, xlsb, xls). SpreadsheetML is read as XML
-// (xlsx, xlsm); binary xlsb and OLE-based BIFF (xls) are not ported yet.
+// Excel spreadsheets (xlsx, xlsm, xlsb, xls). Every container is read
+// in-house: SpreadsheetML as XML (xlsx, xlsm) or binary (xlsb), and
+// OLE-based BIFF (xls). All three share the number format engine and grid
+// assembly, so one workbook saved in any of them converts identically.
 // Ported from `src/formats/sheet/mod.rs`.
 
 const OLE_MAGIC: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
@@ -31,9 +33,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.Conve
             },
             .None => {},
         }
-        return .Err(anydoc.error.ConvertError.Unsupported(
-            "legacy xls/xlsb parser is not ported yet",
-        ))
+        return anydoc.formats.sheet.xls.parse(bytes.clone())
     }
     // Failing to open as a ZIP means not a workbook; a resource limit
     // tripped by a valid archive still propagates.
@@ -54,9 +54,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.Conve
     }
     match classify(mut pkg, wb_part)? {
         .Some(Container.Xml) => anydoc.formats.sheet.xlsx.parse(mut pkg, wb_part),
-        .Some(Container.Bin) => .Err(anydoc.error.ConvertError.Unsupported(
-            "legacy xls/xlsb parser is not ported yet",
-        )),
+        .Some(Container.Bin) => anydoc.formats.sheet.xlsb.parse(mut pkg, wb_part),
         .None => .Err(not_a_workbook()),
     }
 }

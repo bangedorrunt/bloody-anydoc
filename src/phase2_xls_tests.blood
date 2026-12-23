@@ -1,0 +1,1883 @@
+namespace anydoc.phase2_xls_tests
+
+priv fn snapshot_body(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text(path)?
+    let lines: Vec<str> = text.lines()
+    let out: str = ""
+    let i: u64 = 4u64
+    while i < lines.len() {
+        if i > 4u64 {
+            out.push("\n")
+        }
+        out.push(lines[i].clone())
+        i = i + 1u64
+    }
+    out.push("\n")
+    out
+}
+
+priv fn check_fixture(dir: str, fixture: str, snap: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read("reference/anydoc/tests/fixtures/${dir}/${fixture}")? } catch { std.sys.IoError { .. } => return .Err("io error reading ${fixture}") }
+    let want: str = try { snapshot_body("reference/anydoc/tests/snapshots/${snap}")? } catch { _ => return .Err("io error reading ${snap}") }
+    let fmt: Option<anydoc.Format> = match anydoc.Format.from_bytes(bytes) {
+        .Some(f) => .Some(f),
+        .None => anydoc.Format.from_path("${dir}/${fixture}"),
+    }
+    let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, fmt)
+    let got: str = match res {
+        .Ok(md) => md,
+        .Err(e) => "ERROR: ${e.message()}",
+    }
+    let got_line: str = got.clone()
+    if !got_line.ends_with("\n") {
+        got_line.push("\n")
+    }
+    if got_line != want {
+        return .Err("snapshot mismatch for ${dir}/${fixture}\n--- want ---\n${want}\n--- got ---\n${got_line}\n")
+    }
+    .Ok(())
+}
+
+test "phase2 xls snapshots: xls and xlsb fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str, str); 2] = [
+            ("xls", "sheet.xls", "snapshots__xls__sheet.xls.snap"),
+            ("xlsb", "handmade-sheet.xlsb", "snapshots__xlsb__handmade-sheet.xlsb.snap"),
+        ]
+        let failures: Vec<str> = []
+        for (dir, fixture, snap) in cases {
+            match check_fixture(dir, fixture, snap) {
+                .Ok(_) => {},
+                .Err(msg) => failures.push(msg),
+            }
+        }
+        if !failures.is_empty() {
+            let all: str = ""
+            for f in failures {
+                all.push(f)
+                all.push("\n")
+            }
+            let _ = dbg(all.clone())
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared test builders
+// ---------------------------------------------------------------------------
+
+priv fn zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        out.push(0u8)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn put_u16(mut v: Vec<u8>, at: u64, val: u16) {
+    while v.len() < at + 2u64 {
+        v.push(0u8)
+    }
+    v[at] = (val & 0xFFu16).to_u8()
+    v[at + 1u64] = (val >> 8u8).to_u8()
+}
+
+priv fn put_u32(mut v: Vec<u8>, at: u64, val: u32) {
+    while v.len() < at + 4u64 {
+        v.push(0u8)
+    }
+    v[at] = (val & 0xFFu32).to_u8()
+    v[at + 1u64] = ((val >> 8u8) & 0xFFu32).to_u8()
+    v[at + 2u64] = ((val >> 16u8) & 0xFFu32).to_u8()
+    v[at + 3u64] = ((val >> 24u8) & 0xFFu32).to_u8()
+}
+
+priv fn cfb_compare(a: str, b: str) -> i32 {
+    let la: str = std.text.ascii_lower_str(a)
+    let lb: str = std.text.ascii_lower_str(b)
+    if la.len() != lb.len() {
+        return if la.len() < lb.len() { -1i32 } else { 1i32 }
+    }
+    if la < lb {
+        -1i32
+    } else if la > lb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn write_dir_entry(
+    mut buf: Vec<u8>,
+    entry: u64,
+    name: str,
+    obj_type: u8,
+    child: u32,
+    right: u32,
+    start_sector: u32,
+    stream_len: u64,
+) {
+    let base: u64 = 1024u64 + entry * 128u64
+    let chars: Vec<u32> = []
+    for ch in name.chars() {
+        chars.push(ch.to_u64().to_u32())
+    }
+    let i: u64 = 0u64
+    while i < chars.len() {
+        put_u16(mut buf, base + i * 2u64, chars[i].to_u16())
+        i = i + 1u64
+    }
+    put_u16(mut buf, base + 64u64, ((chars.len() + 1u64) * 2u64).to_u16())
+    buf[base + 66u64] = obj_type
+    buf[base + 67u64] = 1u8
+    put_u32(mut buf, base + 68u64, 0xFFFFFFFFu32)
+    put_u32(mut buf, base + 72u64, right)
+    put_u32(mut buf, base + 76u64, child)
+    put_u32(mut buf, base + 116u64, start_sector)
+    put_u32(mut buf, base + 120u64, (stream_len & 0xFFFFFFFFu64).to_u32())
+    put_u32(mut buf, base + 124u64, (stream_len >> 32u64).to_u32())
+}
+
+/// A minimal CFB v3 file holding the given streams, each padded to at least
+/// 4096 bytes so every stream lives in the regular FAT (no mini stream).
+pub fn ole_with_streams(streams: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let items: Vec<(str, Vec<u8>)> = streams.clone()
+    // Insertion sort by CFB name order.
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && cfb_compare(items[j - 1u64].0, items[j].0) > 0i32 {
+            let tmp: (str, Vec<u8>) = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+    let padded_lens: Vec<u64> = []
+    let sector_counts: Vec<u64> = []
+    let mut_total_sectors: u64 = 2u64
+    for (_, data) in items {
+        let raw: u64 = data.len()
+        let padded: u64 = if raw <= 4096u64 {
+            4096u64
+        } else {
+            ((raw + 511u64) / 512u64) * 512u64
+        }
+        padded_lens.push(padded)
+        let secs: u64 = padded / 512u64
+        sector_counts.push(secs)
+        mut_total_sectors = mut_total_sectors + secs
+    }
+    let total_len: u64 = 512u64 + mut_total_sectors * 512u64
+    let buf: Vec<u8> = zeros(total_len)
+    // Header.
+    let magic: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
+    let m: u64 = 0u64
+    while m < 8u64 {
+        buf[m] = magic[m]
+        m = m + 1u64
+    }
+    put_u16(mut buf, 26u64, 3u16)
+    put_u16(mut buf, 28u64, 0xFFFEu16)
+    put_u16(mut buf, 30u64, 9u16)
+    put_u16(mut buf, 32u64, 6u16)
+    put_u32(mut buf, 44u64, 1u32)
+    put_u32(mut buf, 48u64, 1u32)
+    put_u32(mut buf, 56u64, 4096u32)
+    put_u32(mut buf, 60u64, 0xFFFFFFFEu32)
+    put_u32(mut buf, 68u64, 0xFFFFFFFFu32)
+    put_u32(mut buf, 76u64, 0u32)
+    let d: u64 = 1u64
+    while d < 109u64 {
+        put_u32(mut buf, 76u64 + d * 4u64, 0xFFFFFFFFu32)
+        d = d + 1u64
+    }
+    // FAT.
+    let f: u64 = 0u64
+    while f < 128u64 {
+        put_u32(mut buf, 512u64 + f * 4u64, 0xFFFFFFFFu32)
+        f = f + 1u64
+    }
+    put_u32(mut buf, 512u64, 0xFFFFFFFDu32)
+    put_u32(mut buf, 516u64, 0xFFFFFFFEu32)
+    let mut_next_sector: u64 = 2u64
+    let starts: Vec<u64> = []
+    let s: u64 = 0u64
+    while s < sector_counts.len() {
+        let start: u64 = mut_next_sector
+        starts.push(start)
+        let secs: u64 = sector_counts[s]
+        let k: u64 = 0u64
+        while k < secs {
+            let cur: u64 = start + k
+            let next: u32 = if k + 1u64 < secs {
+                (cur + 1u64).to_u32()
+            } else {
+                0xFFFFFFFEu32
+            }
+            put_u32(mut buf, 512u64 + cur * 4u64, next)
+            k = k + 1u64
+        }
+        mut_next_sector = mut_next_sector + secs
+        s = s + 1u64
+    }
+    // Directory.
+    let root_child: u32 = if items.is_empty() { 0xFFFFFFFFu32 } else { 1u32 }
+    write_dir_entry(mut buf, 0u64, "Root Entry", 5u8, root_child, 0xFFFFFFFFu32, 0xFFFFFFFEu32, 0u64)
+    let e: u64 = 0u64
+    while e < items.len() {
+        let right: u32 = if e + 1u64 < items.len() {
+            (e + 2u64).to_u32()
+        } else {
+            0xFFFFFFFFu32
+        }
+        write_dir_entry(
+            mut buf,
+            e + 1u64,
+            items[e].0.clone(),
+            2u8,
+            0xFFFFFFFFu32,
+            right,
+            starts[e].to_u32(),
+            padded_lens[e],
+        )
+        e = e + 1u64
+    }
+    let unused: u64 = items.len() + 1u64
+    let u: u64 = unused
+    while u < 4u64 {
+        write_dir_entry(mut buf, u, "", 0u8, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32, 0u64)
+        u = u + 1u64
+    }
+    // Stream data.
+    let off: u64 = 1536u64
+    let t: u64 = 0u64
+    while t < items.len() {
+        let data: Vec<u8> = items[t].1.clone()
+        let base: u64 = off + starts[t] * 512u64 - 1024u64
+        let j: u64 = 0u64
+        while j < data.len() {
+            buf[base + j] = data[j]
+            j = j + 1u64
+        }
+        t = t + 1u64
+    }
+    buf
+}
+
+priv fn ole_with(name: str, data: Vec<u8>) -> Vec<u8> {
+    ole_with_streams([(name.clone(), data.clone())])
+}
+
+priv fn zip_of(parts: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { zip.Error } {
+    let za: zip.Archive = zip.Archive.new()
+    for (name, bytes) in parts {
+        za.put(name, bytes.view_of(), zip.Method.Stored)?
+    }
+    za.to_bytes()
+}
+
+priv fn first_table(doc: anydoc.model.Document) -> anydoc.model.Table {
+    let blocks: Vec<anydoc.model.Block> = doc.blocks.clone()
+    for b in move blocks {
+        match b {
+            anydoc.model.Block.Table(t) => return t,
+            _ => {},
+        }
+    }
+    assert false
+    anydoc.model.Table { grid: [], header_rows: 0u64, kind: anydoc.model.TableKind.Data }
+}
+
+priv fn texts(table: anydoc.model.Table) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for row in table.grid {
+        let cells: Vec<str> = []
+        for slot in row {
+            match slot {
+                anydoc.model.CellSlot.Origin(cell) => {
+                    let s: str = ""
+                    for b in cell.blocks {
+                        match b {
+                            anydoc.model.Block.Paragraph(inlines) => {
+                                s.push(anydoc.model.inlines_to_plain_text(inlines))
+                            },
+                            _ => {},
+                        }
+                    }
+                    cells.push(s)
+                },
+                anydoc.model.CellSlot.Covered { .. } => cells.push("<covered>"),
+            }
+        }
+        out.push(cells)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// BIFF helpers
+// ---------------------------------------------------------------------------
+
+priv fn rec(rec_type: u16, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push((rec_type & 0xFFu16).to_u8())
+    out.push((rec_type >> 8u8).to_u8())
+    let len: u16 = body.len().to_u16()
+    out.push((len & 0xFFu16).to_u8())
+    out.push((len >> 8u8).to_u8())
+    for b in body {
+        out.push(b)
+    }
+    out
+}
+
+priv fn bof(dt: u16, vers: u16) -> Vec<u8> {
+    let body: Vec<u8> = zeros(16u64)
+    put_u16(mut body, 0u64, vers)
+    put_u16(mut body, 2u64, dt)
+    rec(0x0809u16, body)
+}
+
+priv fn ustr(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let len: u16 = s.len().to_u16()
+    out.push((len & 0xFFu16).to_u8())
+    out.push((len >> 8u8).to_u8())
+    out.push(0u8)
+    for ch in s.chars() {
+        out.push(ch.to_u64().to_u32().to_u8())
+    }
+    out
+}
+
+priv fn short_ustr(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(s.len().to_u8())
+    out.push(0u8)
+    for ch in s.chars() {
+        out.push(ch.to_u64().to_u32().to_u8())
+    }
+    out
+}
+
+priv fn cell6(row: u16, col: u16, ixfe: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_u16(mut out, 0u64, row)
+    put_u16(mut out, 2u64, col)
+    put_u16(mut out, 4u64, ixfe)
+    out
+}
+
+priv fn labelsst(row: u16, col: u16, ixfe: u16, isst: u32) -> Vec<u8> {
+    let body: Vec<u8> = cell6(row, col, ixfe)
+    put_u32(mut body, 6u64, isst)
+    rec(0x00FDu16, body)
+}
+
+priv fn label(row: u16, col: u16, ixfe: u16, s: str) -> Vec<u8> {
+    let body: Vec<u8> = cell6(row, col, ixfe)
+    for b in ustr(s) {
+        body.push(b)
+    }
+    rec(0x0204u16, body)
+}
+
+priv fn number(row: u16, col: u16, ixfe: u16, v: f64) -> Vec<u8> {
+    let body: Vec<u8> = cell6(row, col, ixfe)
+    let bits: u64 = v.to_bits()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        body.push(((bits >> (i * 8u64).to_u8()) & 0xFFu64).to_u8())
+        i = i + 1u64
+    }
+    rec(0x0203u16, body)
+}
+
+priv fn rk_cell(row: u16, col: u16, ixfe: u16, rk: u32) -> Vec<u8> {
+    let body: Vec<u8> = cell6(row, col, ixfe)
+    put_u32(mut body, 6u64, rk)
+    rec(0x027Eu16, body)
+}
+
+priv fn formula(row: u16, col: u16, ixfe: u16, value: [u8; 8]) -> Vec<u8> {
+    let body: Vec<u8> = cell6(row, col, ixfe)
+    for b in value {
+        body.push(b)
+    }
+    let z: u64 = 0u64
+    while z < 6u64 {
+        body.push(0u8)
+        z = z + 1u64
+    }
+    rec(0x0006u16, body)
+}
+
+priv fn rk_from_f64(v: f64) -> u32 {
+    ((v.to_bits() >> 32u64).to_u32()) & 0xFFFFFFFCu32
+}
+
+priv fn rk_from_int(v: i32) -> u32 {
+    (std.i32.to_u32(v) << 2u8) | 2u32
+}
+
+priv fn f64_le(v: f64) -> [u8; 8] {
+    let bits: u64 = v.to_bits()
+    let out: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[i] = ((bits >> (i * 8u64).to_u8()) & 0xFFu64).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+struct XlsWb {
+    date1904: bool = false
+    filepass: bool = false
+    formats: Vec<(u16, str)> = []
+    xfs: Vec<u16> = []
+    sst: Vec<Vec<u8>> = []
+    sheets: Vec<(str, u8, Vec<u8>)> = []
+}
+
+priv fn xls_wb_default() -> XlsWb {
+    XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [],
+        sst: [],
+        sheets: [],
+    }
+}
+
+priv fn build_xls_wb(wb: XlsWb) -> Vec<u8> {
+    let stream: Vec<u8> = bof(0x0005u16, 0x0600u16)
+    if wb.filepass {
+        for b in rec(0x002Fu16, zeros(6u64)) {
+            stream.push(b)
+        }
+    }
+    if wb.date1904 {
+        let dm: Vec<u8> = []
+        put_u16(mut dm, 0u64, 1u16)
+        for b in rec(0x0022u16, dm) {
+            stream.push(b)
+        }
+    }
+    for (ifmt, code) in wb.formats {
+        let body: Vec<u8> = []
+        put_u16(mut body, 0u64, ifmt)
+        for b in ustr(code) {
+            body.push(b)
+        }
+        for b in rec(0x041Eu16, body) {
+            stream.push(b)
+        }
+    }
+    for ifmt in wb.xfs {
+        let body: Vec<u8> = zeros(20u64)
+        put_u16(mut body, 2u64, ifmt)
+        for b in rec(0x00E0u16, body) {
+            stream.push(b)
+        }
+    }
+    for raw in wb.sst {
+        for b in raw {
+            stream.push(b)
+        }
+    }
+    let patch_at: Vec<u64> = []
+    for (name, state, _) in wb.sheets {
+        let body: Vec<u8> = zeros(4u64)
+        body.push(state)
+        body.push(0u8)
+        for b in short_ustr(name) {
+            body.push(b)
+        }
+        patch_at.push(stream.len() + 4u64)
+        for b in rec(0x0085u16, body) {
+            stream.push(b)
+        }
+    }
+    for b in rec(0x000Au16, []) {
+        stream.push(b)
+    }
+    let i: u64 = 0u64
+    while i < wb.sheets.len() {
+        let offset: u32 = stream.len().to_u32()
+        put_u32(mut stream, patch_at[i], offset)
+        for b in bof(0x0010u16, 0x0600u16) {
+            stream.push(b)
+        }
+        let records: Vec<u8> = wb.sheets[i].2.clone()
+        for b in records {
+            stream.push(b)
+        }
+        for b in rec(0x000Au16, []) {
+            stream.push(b)
+        }
+        i = i + 1u64
+    }
+    ole_with("Workbook", stream)
+}
+
+priv fn one_sheet(records: Vec<u8>) -> XlsWb {
+    XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [],
+        sheets: [("S", 0u8, records.clone())],
+    }
+}
+
+priv fn parse_xls(bytes: Vec<u8>) -> anydoc.model.Document {
+    match anydoc.formats.sheet.parse(bytes) {
+        .Ok(d) => d,
+        .Err(e) => {
+            let _ = dbg("xls parse failed: ${e.message()}")
+            assert false
+            anydoc.model.Document { blocks: [], notes: [], assets: [] }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported xls.rs unit tests
+// ---------------------------------------------------------------------------
+
+test "xls: sst string split mid word re reads the flags byte" {
+    let base: Vec<u8> = []
+    put_u32(mut base, 0u64, 1u32)
+    put_u32(mut base, 4u64, 1u32)
+    put_u16(mut base, 8u64, 11u16)
+    base.push(0x00u8)
+    for b in std.bytes.of_str("HELLO") {
+        base.push(b)
+    }
+    let cont: Vec<u8> = [0x01u8]
+    for unit in std.utf16.utf8_to_utf16(" WORLD") {
+        cont.push((unit & 0xFFu16).to_u8())
+        cont.push((unit >> 8u8).to_u8())
+    }
+    let wb: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [rec(0x00FCu16, base), rec(0x003Cu16, cont)],
+        sheets: [("S", 0u8, labelsst(0u16, 0u16, 0u16, 0u32))],
+    }
+    let doc: anydoc.model.Document = parse_xls(build_xls_wb(wb))
+    assert texts(first_table(doc)) == [["HELLO WORLD"]]
+}
+
+test "xls: rich and phonetic headers do not misalign the table" {
+    let body: Vec<u8> = []
+    put_u32(mut body, 0u64, 2u32)
+    put_u32(mut body, 4u64, 2u32)
+    put_u16(mut body, 8u64, 2u16)
+    body.push(0x0Cu8)
+    put_u16(mut body, 11u64, 1u16)
+    put_u32(mut body, 13u64, 4u32)
+    body.push(97u8)
+    body.push(98u8)
+    let r: u64 = 0u64
+    while r < 4u64 {
+        body.push(0xAAu8)
+        r = r + 1u64
+    }
+    let p: u64 = 0u64
+    while p < 4u64 {
+        body.push(0xBBu8)
+        p = p + 1u64
+    }
+    for b in ustr("ok") {
+        body.push(b)
+    }
+    let records: Vec<u8> = labelsst(0u16, 0u16, 0u16, 0u32)
+    for b in labelsst(0u16, 1u16, 0u16, 1u32) {
+        records.push(b)
+    }
+    let wb: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [rec(0x00FCu16, body)],
+        sheets: [("S", 0u8, records)],
+    }
+    let doc: anydoc.model.Document = parse_xls(build_xls_wb(wb))
+    assert texts(first_table(doc)) == [["ab", "ok"]]
+}
+
+test "xls: rk and mulrk encodings decode" {
+    let records: Vec<u8> = rk_cell(0u16, 0u16, 0u16, rk_from_f64(1234.5f64))
+    for b in rk_cell(0u16, 1u16, 0u16, rk_from_int(15550i32) | 1u32) {
+        records.push(b)
+    }
+    let mulrk: Vec<u8> = cell6(0u16, 2u16, 0u16)[0u64..4u64].to_vec()
+    put_u16(mut mulrk, 4u64, 0u16)
+    put_u32(mut mulrk, 6u64, rk_from_int(7i32))
+    put_u16(mut mulrk, 10u64, 1u16)
+    put_u32(mut mulrk, 12u64, rk_from_f64(0.5f64))
+    put_u16(mut mulrk, 16u64, 3u16)
+    for b in rec(0x00BDu16, mulrk) {
+        records.push(b)
+    }
+    let wb: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [(164u16, "0%")],
+        xfs: [0u16, 164u16],
+        sst: [],
+        sheets: [("S", 0u8, records)],
+    }
+    let doc: anydoc.model.Document = parse_xls(build_xls_wb(wb))
+    assert texts(first_table(doc)) == [["1234.5", "155.5", "7", "50%"]]
+}
+
+test "xls: number formats apply to numeric cells" {
+    let records: Vec<u8> = number(0u16, 0u16, 1u16, 0.155f64)
+    for b in number(0u16, 1u16, 2u16, 1234.5f64) {
+        records.push(b)
+    }
+    for b in number(0u16, 2u16, 3u16, 9876543.0f64) {
+        records.push(b)
+    }
+    let wb: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [(164u16, "0.0%"), (165u16, "\"$\"#,##0.00")],
+        xfs: [0u16, 164u16, 165u16, 3u16],
+        sst: [],
+        sheets: [("S", 0u8, records)],
+    }
+    let doc: anydoc.model.Document = parse_xls(build_xls_wb(wb))
+    assert texts(first_table(doc)) == [["15.5%", "$1,234.50", "9,876,543"]]
+}
+
+test "xls: date serials render iso in both date systems" {
+    let wb0: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [(164u16, "yyyy-mm-dd")],
+        xfs: [164u16],
+        sst: [],
+        sheets: [("S", 0u8, number(0u16, 0u16, 0u16, 46096.0f64))],
+    }
+    let doc0: anydoc.model.Document = parse_xls(build_xls_wb(wb0))
+    assert texts(first_table(doc0)) == [["2026-03-15"]]
+    let wb1: XlsWb = XlsWb {
+        date1904: true,
+        filepass: false,
+        formats: [(164u16, "yyyy-mm-dd")],
+        xfs: [164u16],
+        sst: [],
+        sheets: [("S", 0u8, number(0u16, 0u16, 0u16, 100.0f64))],
+    }
+    let doc1: anydoc.model.Document = parse_xls(build_xls_wb(wb1))
+    assert texts(first_table(doc1)) == [["1904-04-10"]]
+}
+
+test "xls: hidden rows columns and sheets are omitted" {
+    let records: Vec<u8> = label(0u16, 0u16, 0u16, "a")
+    for b in label(0u16, 1u16, 0u16, "hidden col") {
+        records.push(b)
+    }
+    for b in label(0u16, 2u16, 0u16, "c") {
+        records.push(b)
+    }
+    for b in label(1u16, 0u16, 0u16, "hidden row") {
+        records.push(b)
+    }
+    for b in label(2u16, 0u16, 0u16, "d") {
+        records.push(b)
+    }
+    let row: Vec<u8> = zeros(16u64)
+    put_u16(mut row, 0u64, 1u16)
+    row[12u64] = 0x20u8
+    for b in rec(0x0208u16, row) {
+        records.push(b)
+    }
+    let colinfo: Vec<u8> = zeros(12u64)
+    put_u16(mut colinfo, 0u64, 1u16)
+    put_u16(mut colinfo, 2u64, 1u16)
+    colinfo[8u64] = 0x01u8
+    for b in rec(0x007Du16, colinfo) {
+        records.push(b)
+    }
+    let wb: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [],
+        sheets: [("Shown", 0u8, records), ("Secret", 1u8, label(0u16, 0u16, 0u16, "secret"))],
+    }
+    let doc: anydoc.model.Document = parse_xls(build_xls_wb(wb))
+    assert doc.blocks.len() == 1u64
+    assert texts(first_table(doc)) == [["a", "c"], ["d", ""]]
+}
+
+test "xls: merge extends past the populated range" {
+    let records: Vec<u8> = label(0u16, 5u16, 0u16, "wide")
+    let merged: Vec<u8> = []
+    put_u16(mut merged, 0u64, 1u16)
+    put_u16(mut merged, 2u64, 0u16)
+    put_u16(mut merged, 4u64, 2u16)
+    put_u16(mut merged, 6u64, 5u16)
+    put_u16(mut merged, 8u64, 14u16)
+    for b in rec(0x00E5u16, merged) {
+        records.push(b)
+    }
+    let doc: anydoc.model.Document = parse_xls(build_xls_wb(one_sheet(records)))
+    let table: anydoc.model.Table = first_table(doc)
+    assert table.grid.len() == 3u64
+    assert table.grid[1u64].len() == 10u64
+    match table.grid[0u64][0u64].clone() {
+        anydoc.model.CellSlot.Origin(cell) => {
+            assert cell.col_span == 10u32
+            assert cell.row_span == 3u32
+        },
+        _ => assert false,
+    }
+}
+
+test "xls: formula cached values render" {
+    let records: Vec<u8> = formula(0u16, 0u16, 0u16, f64_le(2.5f64))
+    for b in formula(0u16, 1u16, 0u16, [0x00u8, 0, 0, 0, 0, 0, 0xFF, 0xFF]) {
+        records.push(b)
+    }
+    for b in rec(0x0207u16, ustr("calc")) {
+        records.push(b)
+    }
+    for b in formula(0u16, 2u16, 0u16, [0x01u8, 0, 1, 0, 0, 0, 0xFF, 0xFF]) {
+        records.push(b)
+    }
+    for b in formula(0u16, 3u16, 0u16, [0x02u8, 0, 0x17, 0, 0, 0, 0xFF, 0xFF]) {
+        records.push(b)
+    }
+    let doc: anydoc.model.Document = parse_xls(build_xls_wb(one_sheet(records)))
+    assert texts(first_table(doc)) == [["2.5", "calc", "TRUE", "#REF!"]]
+}
+
+test "xls: boolerr renders bool and error literals" {
+    let records: Vec<u8> = []
+    let c0: Vec<u8> = cell6(0u16, 0u16, 0u16)
+    c0.push(1u8)
+    c0.push(0u8)
+    for b in rec(0x0205u16, c0) {
+        records.push(b)
+    }
+    let c1: Vec<u8> = cell6(0u16, 1u16, 0u16)
+    c1.push(0u8)
+    c1.push(0u8)
+    for b in rec(0x0205u16, c1) {
+        records.push(b)
+    }
+    let c2: Vec<u8> = cell6(0u16, 2u16, 0u16)
+    c2.push(0x07u8)
+    c2.push(1u8)
+    for b in rec(0x0205u16, c2) {
+        records.push(b)
+    }
+    let doc: anydoc.model.Document = parse_xls(build_xls_wb(one_sheet(records)))
+    assert texts(first_table(doc)) == [["TRUE", "FALSE", "#DIV/0!"]]
+}
+
+test "xls: filepass means encrypted" {
+    let wb: XlsWb = XlsWb {
+        date1904: false,
+        filepass: true,
+        formats: [],
+        xfs: [0u16],
+        sst: [],
+        sheets: [("S", 0u8, label(0u16, 0u16, 0u16, "x"))],
+    }
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> =
+        anydoc.formats.sheet.parse(build_xls_wb(wb))
+    let ok: bool = match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.Encrypted => true,
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok
+}
+
+test "xls: biff5 byte strings degrade gracefully" {
+    let stream: Vec<u8> = bof(0x0005u16, 0x0500u16)
+    let cp: Vec<u8> = []
+    put_u16(mut cp, 0u64, 1252u16)
+    for b in rec(0x0042u16, cp) {
+        stream.push(b)
+    }
+    let xf: Vec<u8> = zeros(16u64)
+    put_u16(mut xf, 2u64, 0u16)
+    for b in rec(0x00E0u16, xf) {
+        stream.push(b)
+    }
+    let boundsheet: Vec<u8> = zeros(6u64)
+    boundsheet.push(1u8)
+    boundsheet.push(83u8)
+    let patch_at: u64 = stream.len() + 4u64
+    for b in rec(0x0085u16, boundsheet) {
+        stream.push(b)
+    }
+    for b in rec(0x000Au16, []) {
+        stream.push(b)
+    }
+    let offset: u32 = stream.len().to_u32()
+    put_u32(mut stream, patch_at, offset)
+    for b in bof(0x0010u16, 0x0500u16) {
+        stream.push(b)
+    }
+    let body: Vec<u8> = cell6(0u16, 0u16, 0u16)
+    put_u16(mut body, 6u64, 6u16)
+    body.push(108u8)
+    body.push(0xE9u8)
+    body.push(103u8)
+    body.push(97u8)
+    body.push(99u8)
+    body.push(121u8)
+    for b in rec(0x0204u16, body) {
+        stream.push(b)
+    }
+    for b in rec(0x000Au16, []) {
+        stream.push(b)
+    }
+    let doc: anydoc.model.Document = parse_xls(ole_with("Book", stream))
+    assert texts(first_table(doc)) == [["l\u{e9}gacy"]]
+}
+
+priv fn msodrawing(row: u16, col: u16, hidden: bool) -> Vec<u8> {
+    let anchor: Vec<u8> = zeros(18u64)
+    put_u16(mut anchor, 2u64, col)
+    put_u16(mut anchor, 6u64, row)
+    put_u16(mut anchor, 10u64, col + 1u16)
+    put_u16(mut anchor, 14u64, row + 1u16)
+    let children: Vec<u8> = []
+    if hidden {
+        put_u16(mut children, 0u64, 0x0013u16)
+        put_u16(mut children, 2u64, 0xF00Bu16)
+        put_u32(mut children, 4u64, 6u32)
+        put_u16(mut children, 8u64, 0x03BFu16)
+        put_u32(mut children, 10u64, 0x00020002u32)
+    }
+    let base: u64 = children.len()
+    put_u16(mut children, base, 0u16)
+    put_u16(mut children, base + 2u64, 0xF010u16)
+    put_u32(mut children, base + 4u64, 18u32)
+    for b in anchor {
+        children.push(b)
+    }
+    let body: Vec<u8> = []
+    put_u16(mut body, 0u64, 0x000Fu16)
+    put_u16(mut body, 2u64, 0xF004u16)
+    put_u32(mut body, 4u64, children.len().to_u32())
+    for b in children {
+        body.push(b)
+    }
+    rec(0x00ECu16, body)
+}
+
+priv fn obj(ot: u16, state: u16) -> Vec<u8> {
+    let body: Vec<u8> = []
+    put_u16(mut body, 0u64, 0x0015u16)
+    put_u16(mut body, 2u64, 0x0012u16)
+    put_u16(mut body, 4u64, ot)
+    put_u16(mut body, 6u64, 1u16)
+    let z: u64 = 8u64
+    while z < 22u64 {
+        body.push(0u8)
+        z = z + 1u64
+    }
+    put_u16(mut body, 22u64, 0x0012u16)
+    put_u16(mut body, 24u64, 8u16)
+    put_u16(mut body, 26u64, state)
+    let z2: u64 = 28u64
+    while z2 < 34u64 {
+        body.push(0u8)
+        z2 = z2 + 1u64
+    }
+    let z3: u64 = 34u64
+    while z3 < 38u64 {
+        body.push(0u8)
+        z3 = z3 + 1u64
+    }
+    rec(0x005Du16, body)
+}
+
+priv fn txo(text: str) -> Vec<u8> {
+    let body: Vec<u8> = zeros(18u64)
+    put_u16(mut body, 10u64, text.len().to_u16())
+    put_u16(mut body, 12u64, 16u16)
+    let out: Vec<u8> = rec(0x01B6u16, body)
+    let chars: Vec<u8> = [0x00u8]
+    for ch in text.chars() {
+        chars.push(ch.to_u64().to_u32().to_u8())
+    }
+    for b in rec(0x003Cu16, chars) {
+        out.push(b)
+    }
+    for b in rec(0x003Cu16, zeros(16u64)) {
+        out.push(b)
+    }
+    out
+}
+
+priv fn split_at(record: Vec<u8>, at: u64) -> Vec<u8> {
+    let rec_type: u16 = record[0u64].to_u16() | (record[1u64].to_u16() << 8u8)
+    let payload: Vec<u8> = record[4u64..].to_vec()
+    let out: Vec<u8> = rec(rec_type, payload[0u64..at].to_vec())
+    for b in rec(0x003Cu16, payload[at..].to_vec()) {
+        out.push(b)
+    }
+    out
+}
+
+test "xls: form control checkboxes land in their anchor cell" {
+    let records: Vec<u8> = label(20u16, 0u16, 0u16, "14")
+    for b in split_at(msodrawing(20u16, 3u16, false), 12u64) {
+        records.push(b)
+    }
+    for b in obj(0x0Bu16, 1u16) {
+        records.push(b)
+    }
+    for b in txo("Roof") {
+        records.push(b)
+    }
+    for b in msodrawing(20u16, 4u16, false) {
+        records.push(b)
+    }
+    for b in obj(0x0Bu16, 0u16) {
+        records.push(b)
+    }
+    for b in msodrawing(20u16, 5u16, false) {
+        records.push(b)
+    }
+    for b in obj(0x06u16, 1u16) {
+        records.push(b)
+    }
+    for b in txo("note") {
+        records.push(b)
+    }
+    for b in msodrawing(20u16, 6u16, true) {
+        records.push(b)
+    }
+    for b in obj(0x0Bu16, 1u16) {
+        records.push(b)
+    }
+    let doc: anydoc.model.Document = parse_xls(build_xls_wb(one_sheet(records)))
+    assert texts(first_table(doc)) == [["14", "", "", "[x] Roof", "[ ]"]]
+}
+
+// ---------------------------------------------------------------------------
+// XLSB helpers
+// ---------------------------------------------------------------------------
+
+const PKG_RELS: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+const WS_REL: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+const STYLES_REL: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
+const VML_REL: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing"
+
+priv fn xrec(id: u16, payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if id < 0x80u16 {
+        out.push(id.to_u8())
+    } else {
+        out.push(((id & 0x7Fu16).to_u8()) | 0x80u8)
+        out.push((id >> 7u8).to_u8())
+    }
+    let size: u32 = payload.len().to_u32()
+    let done: bool = false
+    while !done {
+        let low: u8 = (size & 0x7Fu32).to_u8()
+        size = size >> 7u8
+        if size == 0u32 {
+            out.push(low)
+            done = true
+        } else {
+            out.push(low | 0x80u8)
+        }
+    }
+    for b in payload {
+        out.push(b)
+    }
+    out
+}
+
+priv fn wstr(s: str) -> Vec<u8> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(s)
+    let out: Vec<u8> = []
+    put_u32(mut out, 0u64, units.len().to_u32())
+    for u in units {
+        out.push((u & 0xFFu16).to_u8())
+        out.push((u >> 8u8).to_u8())
+    }
+    out
+}
+
+priv fn xcell(col: u32, style: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_u32(mut out, 0u64, col)
+    put_u32(mut out, 4u64, style)
+    out
+}
+
+priv fn row_hdr(r: u32, hidden: bool) -> Vec<u8> {
+    let p: Vec<u8> = []
+    put_u32(mut p, 0u64, r)
+    // ixfe (4), miyRw (2), fExtraAsc/fExtraDsc (1), flags (1), fPhShow (1), ccolspan (4)
+    let z: u64 = 4u64
+    while z < 11u64 {
+        p.push(0u8)
+        z = z + 1u64
+    }
+    p.push(if hidden { 0x10u8 } else { 0u8 })
+    p.push(0u8)
+    put_u32(mut p, 13u64, 0u32)
+    xrec(0u16, p)
+}
+
+priv fn real_cell(col: u32, style: u32, v: f64) -> Vec<u8> {
+    let p: Vec<u8> = xcell(col, style)
+    let bits: u64 = v.to_bits()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        p.push(((bits >> (i * 8u64).to_u8()) & 0xFFu64).to_u8())
+        i = i + 1u64
+    }
+    xrec(5u16, p)
+}
+
+priv fn col_info(first: u32, last: u32, hidden: bool) -> Vec<u8> {
+    let p: Vec<u8> = []
+    put_u32(mut p, 0u64, first)
+    put_u32(mut p, 4u64, last)
+    let z: u64 = 8u64
+    while z < 16u64 {
+        p.push(0u8)
+        z = z + 1u64
+    }
+    put_u16(mut p, 16u64, if hidden { 1u16 } else { 0u16 })
+    xrec(60u16, p)
+}
+
+priv fn merge(r1: u32, r2: u32, c1: u32, c2: u32) -> Vec<u8> {
+    let p: Vec<u8> = []
+    put_u32(mut p, 0u64, r1)
+    put_u32(mut p, 4u64, r2)
+    put_u32(mut p, 8u64, c1)
+    put_u32(mut p, 12u64, c2)
+    xrec(176u16, p)
+}
+
+priv fn styles(fmts: Vec<(u16, str)>, xf_fmt_ids: Vec<u16>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (id, code) in fmts {
+        let p: Vec<u8> = []
+        put_u16(mut p, 0u64, id)
+        for b in wstr(code) {
+            p.push(b)
+        }
+        for b in xrec(44u16, p) {
+            out.push(b)
+        }
+    }
+    // cell-style XF outside cellXfs
+    let xf0: Vec<u8> = []
+    put_u16(mut xf0, 0u64, 0xFFFFu16)
+    put_u16(mut xf0, 2u64, 9u16)
+    let z: u64 = 4u64
+    while z < 16u64 {
+        xf0.push(0u8)
+        z = z + 1u64
+    }
+    for b in xrec(47u16, xf0) {
+        out.push(b)
+    }
+    let begin: Vec<u8> = []
+    put_u32(mut begin, 0u64, xf_fmt_ids.len().to_u32())
+    for b in xrec(617u16, begin) {
+        out.push(b)
+    }
+    for id in xf_fmt_ids {
+        let xf: Vec<u8> = []
+        put_u16(mut xf, 0u64, 0u16)
+        put_u16(mut xf, 2u64, id)
+        let z2: u64 = 4u64
+        while z2 < 16u64 {
+            xf.push(0u8)
+            z2 = z2 + 1u64
+        }
+        for b in xrec(47u16, xf) {
+            out.push(b)
+        }
+    }
+    for b in xrec(618u16, []) {
+        out.push(b)
+    }
+    out
+}
+
+priv fn shared_strings(items: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in items {
+        let p: Vec<u8> = [0u8]
+        for b in wstr(s) {
+            p.push(b)
+        }
+        for b in xrec(19u16, p) {
+            out.push(b)
+        }
+    }
+    out
+}
+
+struct XlsbWb {
+    sheets: Vec<(str, u32, Vec<u8>)> = []
+    styles: Option<Vec<u8>> = .None
+    shared: Option<Vec<u8>> = .None
+    date1904: bool = false
+    extra: Vec<(str, Vec<u8>)> = []
+}
+
+priv fn xlsb_wb_default() -> XlsbWb {
+    XlsbWb {
+        sheets: [],
+        styles: .None,
+        shared: .None,
+        date1904: false,
+        extra: [],
+    }
+}
+
+priv fn build_xlsb_wb(wb: XlsbWb) -> Vec<u8> fails { zip.Error } {
+    let workbook: Vec<u8> = []
+    let prop: Vec<u8> = []
+    put_u32(mut prop, 0u64, if wb.date1904 { 1u32 } else { 0u32 })
+    put_u32(mut prop, 4u64, 0u32)
+    for b in wstr("") {
+        prop.push(b)
+    }
+    for b in xrec(153u16, prop) {
+        workbook.push(b)
+    }
+    let rels: str = ""
+    let i: u64 = 0u64
+    while i < wb.sheets.len() {
+        let (name, state, _) = wb.sheets[i].clone()
+        let id: u64 = i + 1u64
+        let p: Vec<u8> = []
+        put_u32(mut p, 0u64, state)
+        put_u32(mut p, 4u64, id.to_u32())
+        for b in wstr("rId${id}") {
+            p.push(b)
+        }
+        for b in wstr(name) {
+            p.push(b)
+        }
+        for b in xrec(156u16, p) {
+            workbook.push(b)
+        }
+        rels.push("<Relationship Id=\"rId${id}\" Type=\"${WS_REL}\" Target=\"worksheets/sheet${id}.bin\"/>")
+        i = i + 1u64
+    }
+    match wb.styles.clone() {
+        .Some(_) => rels.push("<Relationship Id=\"rId90\" Type=\"${STYLES_REL}\" Target=\"styles.bin\"/>"),
+        .None => {},
+    }
+    match wb.shared.clone() {
+        .Some(_) => rels.push("<Relationship Id=\"rId91\" Type=\"${anydoc.formats.sheet.xlsx.SHARED_STRINGS_REL}\" Target=\"sharedStrings.bin\"/>"),
+        .None => {},
+    }
+    let rels_xml: str = "<?xml version=\"1.0\"?><Relationships xmlns=\"${PKG_RELS}\">${rels}</Relationships>"
+    let parts: Vec<(str, Vec<u8>)> = []
+    parts.push(("xl/workbook.bin", workbook))
+    parts.push(("xl/_rels/workbook.bin.rels", std.bytes.of_str(rels_xml)))
+    let j: u64 = 0u64
+    while j < wb.sheets.len() {
+        parts.push(("xl/worksheets/sheet${j + 1u64}.bin", wb.sheets[j].2.clone()))
+        j = j + 1u64
+    }
+    match wb.styles.clone() {
+        .Some(st) => parts.push(("xl/styles.bin", st)),
+        .None => {},
+    }
+    match wb.shared.clone() {
+        .Some(sh) => parts.push(("xl/sharedStrings.bin", sh)),
+        .None => {},
+    }
+    for (name, body) in wb.extra {
+        parts.push((name.clone(), body.clone()))
+    }
+    zip_of(parts)?
+}
+
+priv fn xlsb_byte_cell(id: u16, col: u32, v: u8) -> Vec<u8> {
+    let p: Vec<u8> = xcell(col, 0u32)
+    p.push(v)
+    xrec(id, p)
+}
+
+priv fn xlsb_one_sheet(body: Vec<u8>) -> XlsbWb {
+    XlsbWb {
+        sheets: [("S", 0u32, body.clone())],
+        styles: .None,
+        shared: .None,
+        date1904: false,
+        extra: [],
+    }
+}
+
+priv fn parse_xlsb(bytes: Vec<u8>) -> anydoc.model.Document {
+    match anydoc.formats.sheet.parse(bytes) {
+        .Ok(d) => d,
+        .Err(e) => {
+            let _ = dbg("xlsb parse failed: ${e.message()}")
+            assert false
+            anydoc.model.Document { blocks: [], notes: [], assets: [] }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported xlsb.rs unit tests
+// ---------------------------------------------------------------------------
+
+test "xlsb: record framing uses seven bit groups" {
+    let stream: Vec<u8> = xrec(156u16, zeros(300u64))
+    assert stream[0u64] == 0x9Cu8
+    assert stream[1u64] == 0x01u8
+    assert stream[2u64] == 0xACu8
+    assert stream[3u64] == 0x02u8
+    for b in xrec(2u16, [1u8, 2u8, 3u8]) {
+        stream.push(b)
+    }
+    let r0: Option<anydoc.formats.sheet.xlsb.XlsbRecord> =
+        anydoc.formats.sheet.xlsb.xlsb_record_at(stream.view_of(), 0u64, 0u64, 100u64)?
+    match r0 {
+        .Some(r) => {
+            assert r.id == 156u16
+            assert r.body_len == 300u64
+        },
+        .None => assert false,
+    }
+    let next_pos: u64 = match r0 {
+        .Some(r) => r.next,
+        .None => 0u64,
+    }
+    let r1: Option<anydoc.formats.sheet.xlsb.XlsbRecord> =
+        anydoc.formats.sheet.xlsb.xlsb_record_at(stream.view_of(), next_pos, 1u64, 100u64)?
+    match r1 {
+        .Some(r) => {
+            assert r.id == 2u16
+            assert r.body_len == 3u64
+        },
+        .None => assert false,
+    }
+    let r2: Option<anydoc.formats.sheet.xlsb.XlsbRecord> =
+        anydoc.formats.sheet.xlsb.xlsb_record_at(stream.view_of(), stream.len(), 2u64, 100u64)?
+    assert r2.is_none()
+}
+
+test "xlsb: truncated record stream is malformed" {
+    let stream: Vec<u8> = xrec(2u16, zeros(10u64))
+    stream.truncate(stream.len() - 1u64)
+    let res: Result<Option<anydoc.formats.sheet.xlsb.XlsbRecord>, anydoc.error.ConvertError> =
+        anydoc.formats.sheet.xlsb.xlsb_record_at(stream.view_of(), 0u64, 0u64, 100u64)
+    let err: bool = match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.Malformed { .. } => true,
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert err
+}
+
+test "xlsb: rk values decode both kinds with and without x100" {
+    assert anydoc.formats.sheet.rk_number((1u32 << 2u8) | 2u32) == 1.0f64
+    assert anydoc.formats.sheet.rk_number((std.i32.to_u32(-1i32) << 2u8) | 2u32) == -1.0f64
+    assert anydoc.formats.sheet.rk_number((12345u32 << 2u8) | 2u32 | 1u32) == 123.45f64
+    assert anydoc.formats.sheet.rk_number((1.5f64.to_bits() >> 32u64).to_u32()) == 1.5f64
+    assert anydoc.formats.sheet.rk_number(((1.5f64.to_bits() >> 32u64).to_u32()) | 1u32) == 0.015f64
+}
+
+test "xlsb: number formats apply to stored values" {
+    let body: Vec<u8> = row_hdr(0u32, false)
+    let p: Vec<u8> = xcell(0u32, 1u32)
+    put_u32(mut p, 8u64, ((75u32 << 2u8) | 2u32 | 1u32))
+    for b in xrec(2u16, p) {
+        body.push(b)
+    }
+    for b in real_cell(1u32, 2u32, 1234.5f64) {
+        body.push(b)
+    }
+    for b in real_cell(2u32, 3u32, 46096.0f64) {
+        body.push(b)
+    }
+    for b in real_cell(3u32, 0u32, 1234.5f64) {
+        body.push(b)
+    }
+    let wb: XlsbWb = XlsbWb {
+        sheets: [("S", 0u32, body)],
+        styles: .Some(styles(
+            [(164u16, "0.0%"), (165u16, "\"$\"#,##0.00"), (166u16, "mm/dd/yyyy")],
+            [0u16, 164u16, 165u16, 166u16],
+        )),
+        shared: .None,
+        date1904: false,
+        extra: [],
+    }
+    let doc: anydoc.model.Document = parse_xlsb(build_xlsb_wb(wb)?)
+    assert texts(first_table(doc)) == [["75.0%", "$1,234.50", "2026-03-15", "1234.5"]]
+}
+
+test "xlsb: strings resolve from the shared table and inline" {
+    let body: Vec<u8> = row_hdr(0u32, false)
+    let p0: Vec<u8> = xcell(0u32, 0u32)
+    put_u32(mut p0, 8u64, 1u32)
+    for b in xrec(7u16, p0) {
+        body.push(b)
+    }
+    let p1: Vec<u8> = xcell(1u32, 0u32)
+    for b in wstr("  inline  ") {
+        p1.push(b)
+    }
+    for b in xrec(6u16, p1) {
+        body.push(b)
+    }
+    let wb: XlsbWb = XlsbWb {
+        sheets: [("S", 0u32, body)],
+        styles: .None,
+        shared: .Some(shared_strings(["zeroth", "shared"])),
+        date1904: false,
+        extra: [],
+    }
+    let doc: anydoc.model.Document = parse_xlsb(build_xlsb_wb(wb)?)
+    assert texts(first_table(doc)) == [["shared", "  inline  "]]
+}
+
+test "xlsb: bool and error cells render literally" {
+    let body: Vec<u8> = row_hdr(0u32, false)
+    for b in xlsb_byte_cell(4u16, 0u32, 1u8) {
+        body.push(b)
+    }
+    for b in xlsb_byte_cell(4u16, 1u32, 0u8) {
+        body.push(b)
+    }
+    for b in xlsb_byte_cell(3u16, 2u32, 0x07u8) {
+        body.push(b)
+    }
+    for b in xlsb_byte_cell(3u16, 3u32, 0x2Au8) {
+        body.push(b)
+    }
+    let doc: anydoc.model.Document = parse_xlsb(build_xlsb_wb(xlsb_one_sheet(body))?)
+    assert texts(first_table(doc)) == [["TRUE", "FALSE", "#DIV/0!", "#N/A"]]
+}
+
+test "xlsb: formula records render their cached result" {
+    let body: Vec<u8> = row_hdr(0u32, false)
+    let p0: Vec<u8> = xcell(0u32, 0u32)
+    let bits: u64 = 2.5f64.to_bits()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        p0.push(((bits >> (i * 8u64).to_u8()) & 0xFFu64).to_u8())
+        i = i + 1u64
+    }
+    for b in [0x00u8, 0x00, 0x04, 0x00, 0x00, 0x00, 0x1E, 0x05, 0x00] {
+        p0.push(b)
+    }
+    for b in xrec(9u16, p0) {
+        body.push(b)
+    }
+    let p1: Vec<u8> = xcell(1u32, 0u32)
+    for b in wstr("computed") {
+        p1.push(b)
+    }
+    for b in [0x00u8, 0x00, 0x00, 0x00, 0x00, 0x00] {
+        p1.push(b)
+    }
+    for b in xrec(8u16, p1) {
+        body.push(b)
+    }
+    let doc: anydoc.model.Document = parse_xlsb(build_xlsb_wb(xlsb_one_sheet(body))?)
+    assert texts(first_table(doc)) == [["2.5", "computed"]]
+}
+
+test "xlsb: hidden rows columns and sheets are omitted" {
+    let visible: Vec<u8> = col_info(1u32, 1u32, true)
+    for b in row_hdr(0u32, false) {
+        visible.push(b)
+    }
+    for b in real_cell(0u32, 0u32, 1.0f64) {
+        visible.push(b)
+    }
+    for b in real_cell(1u32, 0u32, 2.0f64) {
+        visible.push(b)
+    }
+    for b in real_cell(2u32, 0u32, 3.0f64) {
+        visible.push(b)
+    }
+    for b in row_hdr(1u32, true) {
+        visible.push(b)
+    }
+    for b in real_cell(0u32, 0u32, 4.0f64) {
+        visible.push(b)
+    }
+    for b in row_hdr(2u32, false) {
+        visible.push(b)
+    }
+    for b in real_cell(0u32, 0u32, 5.0f64) {
+        visible.push(b)
+    }
+    let secret: Vec<u8> = row_hdr(0u32, false)
+    for b in real_cell(0u32, 0u32, 9.0f64) {
+        secret.push(b)
+    }
+    let wb: XlsbWb = XlsbWb {
+        sheets: [
+            ("Shown", 0u32, visible),
+            ("Hidden", 1u32, secret.clone()),
+            ("VeryHidden", 2u32, secret.clone()),
+        ],
+        styles: .None,
+        shared: .None,
+        date1904: false,
+        extra: [],
+    }
+    let doc: anydoc.model.Document = parse_xlsb(build_xlsb_wb(wb)?)
+    assert doc.blocks.len() == 1u64
+    assert texts(first_table(doc)) == [["1", "3"], ["5", ""]]
+}
+
+test "xlsb: merge extends past the populated range" {
+    let body: Vec<u8> = row_hdr(0u32, false)
+    let p: Vec<u8> = xcell(5u32, 0u32)
+    for b in wstr("wide") {
+        p.push(b)
+    }
+    for b in xrec(6u16, p) {
+        body.push(b)
+    }
+    for b in merge(0u32, 2u32, 5u32, 14u32) {
+        body.push(b)
+    }
+    let doc: anydoc.model.Document = parse_xlsb(build_xlsb_wb(xlsb_one_sheet(body))?)
+    let table: anydoc.model.Table = first_table(doc)
+    assert table.grid.len() == 3u64
+    assert table.grid[1u64].len() == 10u64
+    match table.grid[0u64][0u64].clone() {
+        anydoc.model.CellSlot.Origin(cell) => {
+            assert cell.col_span == 10u32
+            assert cell.row_span == 3u32
+        },
+        _ => assert false,
+    }
+}
+
+test "xlsb: date1904 serials shift epoch" {
+    let body: Vec<u8> = row_hdr(0u32, false)
+    for b in real_cell(0u32, 0u32, 100.0f64) {
+        body.push(b)
+    }
+    let wb: XlsbWb = XlsbWb {
+        sheets: [("S", 0u32, body)],
+        styles: .Some(styles([(164u16, "yyyy-mm-dd")], [164u16])),
+        shared: .None,
+        date1904: true,
+        extra: [],
+    }
+    let doc: anydoc.model.Document = parse_xlsb(build_xlsb_wb(wb)?)
+    assert texts(first_table(doc)) == [["1904-04-10"]]
+}
+
+test "xlsb: unknown records are skipped without desync" {
+    let body: Vec<u8> = xrec(148u16, zeros(16u64))
+    for b in row_hdr(0u32, false) {
+        body.push(b)
+    }
+    for b in real_cell(0u32, 0u32, 7.0f64) {
+        body.push(b)
+    }
+    let doc: anydoc.model.Document = parse_xlsb(build_xlsb_wb(xlsb_one_sheet(body))?)
+    assert texts(first_table(doc)) == [["7"]]
+}
+
+test "xlsb: form control checkboxes come from the vml part" {
+    let rels: str = "<?xml version=\"1.0\"?><Relationships xmlns=\"${PKG_RELS}\"><Relationship Id=\"rId1\" Type=\"${VML_REL}\" Target=\"../drawings/vmlDrawing1.vml\"/></Relationships>"
+    let vml: str = "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><v:shape id=\"_x0000_s1025\" type=\"#_x0000_t201\" style=\"position:absolute\"><v:textbox><div><font>Roof</font></div></v:textbox><x:ClientData ObjectType=\"Checkbox\"><x:Anchor>1, 5, 0, 2, 2, 10, 1, 1</x:Anchor><x:Checked>1</x:Checked></x:ClientData></v:shape></xml>"
+    let body: Vec<u8> = row_hdr(0u32, false)
+    let p: Vec<u8> = xcell(0u32, 0u32)
+    p.push(1u8)
+    for b in xrec(4u16, p) {
+        body.push(b)
+    }
+    let wb: XlsbWb = XlsbWb {
+        sheets: [("S", 0u32, body)],
+        styles: .None,
+        shared: .None,
+        date1904: false,
+        extra: [
+            ("xl/worksheets/_rels/sheet1.bin.rels", std.bytes.of_str(rels)),
+            ("xl/drawings/vmlDrawing1.vml", std.bytes.of_str(vml)),
+        ],
+    }
+    let doc: anydoc.model.Document = parse_xlsb(build_xlsb_wb(wb)?)
+    assert texts(first_table(doc)) == [["TRUE", "[x] Roof"]]
+}
+
+// ---------------------------------------------------------------------------
+// Malformed / abuse / container tests
+// ---------------------------------------------------------------------------
+
+test "xls: encrypted ole workbook reports encrypted" {
+    let bytes: Vec<u8> = ole_with_streams([
+        ("EncryptionInfo", zeros(4096u64)),
+        ("EncryptedPackage", zeros(4096u64)),
+    ])
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> =
+        anydoc.formats.sheet.parse(bytes)
+    let ok: bool = match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.Encrypted => true,
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok
+}
+
+test "xls: missing workbook stream reports missing part" {
+    let bytes: Vec<u8> = ole_with_streams([("Other", zeros(4096u64))])
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> =
+        anydoc.formats.sheet.parse(bytes)
+    let ok: bool = match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.MissingPart { part } => part == "Workbook",
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok
+}
+
+test "sheet: a zip with no workbook main part is not a readable workbook container" {
+    let bytes: Vec<u8> = zip_of([("hello.txt", std.bytes.of_str("hi"))])?
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> =
+        anydoc.formats.sheet.parse(bytes)
+    let ok: bool = match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.Malformed { detail, .. } => {
+                detail == "not a readable workbook container"
+            },
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok
+}
+
+test "sheet: a package that is not a workbook does not convert as one" {
+    let rels: str = "<?xml version=\"1.0\"?><Relationships xmlns=\"${PKG_RELS}\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>"
+    let doc_xml: str = "<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body/></w:document>"
+    let bytes: Vec<u8> = zip_of([
+        ("_rels/.rels", std.bytes.of_str(rels)),
+        ("word/document.xml", std.bytes.of_str(doc_xml)),
+    ])?
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> =
+        anydoc.formats.sheet.parse(bytes)
+    let ok: bool = match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.Malformed { .. } => true,
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok
+}
+
+test "xls: truncated biff stream is malformed" {
+    let bytes: Vec<u8> = ole_with("Workbook", [0x09u8, 0x08u8, 0xFFu8, 0xFFu8])
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> =
+        anydoc.formats.sheet.parse(bytes)
+    let ok: bool = match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.Malformed { detail, .. } => {
+                detail == "empty workbook stream"
+            },
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok
+}
+
+test "xls: workbook stream without bof is malformed" {
+    let stream: Vec<u8> = rec(0x0203u16, zeros(14u64))
+    let bytes: Vec<u8> = ole_with("Workbook", stream)
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> =
+        anydoc.formats.sheet.parse(bytes)
+    let ok: bool = match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.Malformed { detail, .. } => {
+                detail == "workbook stream does not start with a BOF record"
+            },
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok
+}
+
+test "xlsb: truncated record payload is malformed" {
+    let mut_body: Vec<u8> = xrec(5u16, zeros(10u64))
+    mut_body.truncate(mut_body.len() - 1u64)
+    let wb: XlsbWb = xlsb_one_sheet(mut_body)
+    let bytes: Vec<u8> = build_xlsb_wb(wb)?
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> =
+        anydoc.formats.sheet.parse(bytes)
+    let ok: bool = match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.Malformed { .. } => true,
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok
+}
+
+test "xlsb: record budget is a resource limit" {
+    let stream: Vec<u8> = xrec(2u16, [1u8, 2u8, 3u8])
+    for b in xrec(2u16, [4u8, 5u8, 6u8]) {
+        stream.push(b)
+    }
+    let r0: Option<anydoc.formats.sheet.xlsb.XlsbRecord> =
+        anydoc.formats.sheet.xlsb.xlsb_record_at(stream.view_of(), 0u64, 0u64, 1u64)?
+    match r0 {
+        .Some(r) => {
+            let res: Result<Option<anydoc.formats.sheet.xlsb.XlsbRecord>, anydoc.error.ConvertError> =
+                anydoc.formats.sheet.xlsb.xlsb_record_at(stream.view_of(), r.next, 1u64, 1u64)
+            let ok: bool = match res {
+                .Err(e) => match e {
+                    anydoc.error.ConvertError.ResourceLimit { limit, .. } => {
+                        limit == "max_records"
+                    },
+                    _ => false,
+                },
+                .Ok(_) => false,
+            }
+            assert ok
+        },
+        .None => assert false,
+    }
+}
+
+test "xls: biff walk step handles truncation, continue, eof and budget" {
+    // Truncated header.
+    let s0: anydoc.formats.sheet.xls.BiffWalkState =
+        anydoc.formats.sheet.xls.biff_walk_init()
+    let s1: anydoc.formats.sheet.xls.BiffWalkState =
+        anydoc.formats.sheet.xls.biff_walk_step([0x09u8, 0x08u8], s0, 10u64)
+    assert s1.malformed && s1.malformed_kind == 1u8
+    // Truncated body.
+    let s2: anydoc.formats.sheet.xls.BiffWalkState =
+        anydoc.formats.sheet.xls.biff_walk_step([0x09u8, 0x08u8, 0x04u8, 0x00u8, 0x00u8], s0, 10u64)
+    assert s2.malformed && s2.malformed_kind == 2u8
+    // BOF then EOF ends the globals substream.
+    let bof_bytes: Vec<u8> = bof(0x0005u16, 0x0600u16)
+    let eof_bytes: Vec<u8> = rec(0x000Au16, [])
+    let globals_stream: Vec<u8> = bof_bytes.clone()
+    for b in eof_bytes.clone() {
+        globals_stream.push(b)
+    }
+    let s3: anydoc.formats.sheet.xls.BiffWalkState =
+        anydoc.formats.sheet.xls.biff_walk_step(globals_stream.view_of(), s0, 10u64)
+    assert s3.depth == 1u32 && !s3.done
+    let s4: anydoc.formats.sheet.xls.BiffWalkState =
+        anydoc.formats.sheet.xls.biff_walk_step(globals_stream.view_of(), s3, 10u64)
+    assert s4.done && s4.depth == 1u32
+    // SST then CONTINUE marks the continuation.
+    let sst_bytes: Vec<u8> = rec(0x00FCu16, [])
+    let cont_bytes: Vec<u8> = rec(0x003Cu16, [])
+    let sst_stream: Vec<u8> = sst_bytes.clone()
+    for b in cont_bytes.clone() {
+        sst_stream.push(b)
+    }
+    let s5: anydoc.formats.sheet.xls.BiffWalkState =
+        anydoc.formats.sheet.xls.biff_walk_step(sst_stream.view_of(), s0, 10u64)
+    assert s5.sst_open && !s5.continued
+    let s6: anydoc.formats.sheet.xls.BiffWalkState =
+        anydoc.formats.sheet.xls.biff_walk_step(sst_stream.view_of(), s5, 10u64)
+    assert s6.sst_open && s6.continued
+    // Budget.
+    let s7: anydoc.formats.sheet.xls.BiffWalkState =
+        anydoc.formats.sheet.xls.biff_walk_step(bof_bytes.view_of(), s0, 0u64)
+    assert s7.limit && s7.records == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Property tests
+// ---------------------------------------------------------------------------
+
+test "property: xls rk_number decodes integer, negative, hundredths and float encodings" {
+    verify.property(seed: 801, trials: 250) { mut t =>
+        let i: u64 = t.uint_span(0u64, 100000u64)
+        let rk_int: u32 = (i.to_u32() << 2u8) | 2u32
+        let rk_hundredths: u32 = ((i * 100u64).to_u32() << 2u8) | 3u32
+        let rk_neg: u32 = (std.i32.to_u32(-i.to_i32()) << 2u8) | 2u32
+        let a: f64 = anydoc.formats.sheet.rk_number(rk_int)
+        let b: f64 = anydoc.formats.sheet.rk_number(rk_hundredths)
+        let c: f64 = anydoc.formats.sheet.rk_number(rk_neg)
+        let high: u32 = t.uint_span(0u64, 4294967295u64).to_u32() & 0xFFFFFFFCu32
+        let rk_float: u32 = high
+        let want_float: f64 = std.f64.from_bits(high.to_u64() << 32u64)
+        let d: f64 = anydoc.formats.sheet.rk_number(rk_float)
+        let e: f64 = anydoc.formats.sheet.rk_number(rk_float | 1u32)
+        a == i.to_f64() && b == i.to_f64() && c == -i.to_f64() && d == want_float && e == want_float / 100.0f64
+    }
+}
+
+test "property: xls biff_record_at parses headers and rejects truncation" {
+    verify.property(seed: 802, trials: 250) { mut t =>
+        let rec_type: u16 = t.uint_span(0u64, 65535u64).to_u16()
+        let len: u64 = t.uint_span(0u64, 64u64)
+        let body: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < len {
+            body.push(t.uint_span(0u64, 255u64).to_u8())
+            i = i + 1u64
+        }
+        let stream: Vec<u8> = []
+        put_u16(mut stream, 0u64, rec_type)
+        put_u16(mut stream, 2u64, len.to_u16())
+        for b in body.clone() {
+            stream.push(b)
+        }
+        let ok: bool = match anydoc.formats.sheet.xls.biff_record_at(stream.view_of(), 0u64) {
+            .Some(r) => {
+                r.rec_type == rec_type
+                    && r.body_start == 4u64
+                    && r.body_len == len
+                    && r.next == 4u64 + len
+            },
+            .None => false,
+        }
+        let short_header: bool = anydoc.formats.sheet.xls.biff_record_at(stream.view_of(), stream.len() - 2u64).is_none()
+        let truncated_body: bool = if len > 0u64 {
+            anydoc.formats.sheet.xls.biff_record_at(stream.view_of()[0u64..stream.len() - 1u64], 0u64).is_none()
+        } else {
+            true
+        }
+        ok && short_header && truncated_body
+    }
+}
+
+test "property: xls sst continue assembly re-reads the flags byte" {
+    verify.property(seed: 803, trials: 200) { mut t =>
+        let n: u64 = t.uint_span(1u64, 24u64)
+        let text: str = ""
+        let i: u64 = 0u64
+        while i < n {
+            let c: u64 = t.uint_span(65u64, 90u64)
+            text.push(std.text.from_scalar(c.to_u32()))
+            i = i + 1u64
+        }
+        let split: u64 = t.uint_span(0u64, n)
+        let base: Vec<u8> = []
+        put_u32(mut base, 0u64, 1u32)
+        put_u32(mut base, 4u64, 1u32)
+        put_u16(mut base, 8u64, n.to_u16())
+        base.push(0x00u8)
+        let j: u64 = 0u64
+        while j < split {
+            base.push(text.byte(j))
+            j = j + 1u64
+        }
+        let cont: Vec<u8> = [0x01u8]
+        let k: u64 = split
+        while k < n {
+            let b: u8 = text.byte(k)
+            cont.push(b)
+            cont.push(0u8)
+            k = k + 1u64
+        }
+        let data: Vec<u8> = base.clone()
+        let base_len: u64 = base.len()
+        for b in cont.clone() {
+            data.push(b)
+        }
+        let segs: Vec<(u64, u64)> = [(0u64, base_len), (base_len, cont.len())]
+        let got: Vec<str> = anydoc.formats.sheet.xls.read_sst(data.view_of(), move segs)
+        got.len() == 1u64 && got[0u64] == text
+    }
+}
+
+test "property: xlsb record framing round-trips ids and payload lengths" {
+    verify.property(seed: 804, trials: 250) { mut t =>
+        let id: u16 = t.uint_span(0u64, 16383u64).to_u16()
+        let len: u64 = t.uint_span(0u64, 300u64)
+        let payload: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < len {
+            payload.push(t.uint_span(0u64, 255u64).to_u8())
+            i = i + 1u64
+        }
+        let stream: Vec<u8> = xrec(id, payload)
+        let ok: bool = match anydoc.formats.sheet.xlsb.xlsb_record_at(stream.view_of(), 0u64, 0u64, 1000u64) {
+            .Ok(.Some(r)) => {
+                r.id == id && r.body_len == len && r.next == stream.len()
+                    && r.body_start + r.body_len == stream.len()
+            },
+            _ => false,
+        }
+        let truncated: bool = if len > 0u64 {
+            match anydoc.formats.sheet.xlsb.xlsb_record_at(stream.view_of()[0u64..stream.len() - 1u64], 0u64, 0u64, 1000u64) {
+                .Err(e) => match e {
+                    anydoc.error.ConvertError.Malformed { .. } => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+        } else {
+            true
+        }
+        ok && truncated
+    }
+}
+
+test "property: xls and xlsx render the same numbers and text" {
+    verify.property(seed: 805, trials: 250) { mut t =>
+        let rk: u32 = t.uint_span(0u64, 4294967295u64).to_u32()
+        let n: f64 = anydoc.formats.sheet.rk_number(rk)
+        let date1904: bool = t.uint_span(0u64, 1u64) == 1u64
+        let codes: [str; 6] = ["0", "0.00", "0.0%", "#,##0.00", "yyyy-mm-dd", "General"]
+        let pick: u64 = t.uint_span(0u64, 5u64)
+        let code: str = codes[pick]
+        let custom: Map<u32, str> = Map.new<u32, str>()
+        custom.insert(164u32, code.clone())
+        let fmt: anydoc.formats.sheet.xlsx.CellFormat =
+            anydoc.formats.sheet.xlsx.resolve_format(164u32, custom)
+        let a: str = anydoc.formats.sheet.xls.render_number(fmt, n, date1904)
+        let b: str = anydoc.formats.sheet.xlsx.render_number(fmt, n, date1904)
+        let text: str = if t.uint_span(0u64, 1u64) == 1u64 { "hello" } else { "42" }
+        let ta: str = anydoc.formats.sheet.xls.format_as_text(fmt, text)
+        let tb: str = anydoc.formats.sheet.xlsx.format_as_text(fmt, text)
+        a == b && ta == tb
+    }
+}

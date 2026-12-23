@@ -1,0 +1,666 @@
+namespace anydoc.formats.sheet.xlsb
+
+// In-house binary SpreadsheetML reader (.xlsb): the same OPC package as
+// xlsx with binary record streams (MS-XLSB) in place of XML parts. Cell
+// values, number formats, visibility and merges are decoded here; grid
+// materialization, format resolution and date rendering are shared with
+// the xlsx reader so both containers convert identically. Ported from
+// `src/formats/sheet/xlsb.rs`.
+
+// MS-XLSB record type values (section 2.3, "By Number").
+const BRT_ROW_HDR: u16 = 0u16
+const BRT_CELL_RK: u16 = 2u16
+const BRT_CELL_ERROR: u16 = 3u16
+const BRT_CELL_BOOL: u16 = 4u16
+const BRT_CELL_REAL: u16 = 5u16
+const BRT_CELL_ST: u16 = 6u16
+const BRT_CELL_ISST: u16 = 7u16
+const BRT_FMLA_STRING: u16 = 8u16
+const BRT_FMLA_NUM: u16 = 9u16
+const BRT_FMLA_BOOL: u16 = 10u16
+const BRT_FMLA_ERROR: u16 = 11u16
+const BRT_SST_ITEM: u16 = 19u16
+const BRT_FMT: u16 = 44u16
+const BRT_XF: u16 = 47u16
+const BRT_COL_INFO: u16 = 60u16
+const BRT_CELL_RSTRING: u16 = 62u16
+const BRT_WB_PROP: u16 = 153u16
+const BRT_BUNDLE_SH: u16 = 156u16
+const BRT_MERGE_CELL: u16 = 176u16
+const BRT_BEGIN_CELL_XFS: u16 = 617u16
+const BRT_END_CELL_XFS: u16 = 618u16
+
+/// One XLSB record header and payload range within the part.
+@derive(Copy, Eq)
+pub struct XlsbRecord {
+    pub id: u16
+    pub body_start: u64
+    pub body_len: u64
+    pub next: u64
+}
+
+@derive(Copy)
+struct Records {
+    pos: u64
+    seen: u64
+}
+
+fn records_new() -> Records {
+    Records { pos: 0u64, seen: 0u64 }
+}
+
+fn records_byte(data: [u8], mut r: Records) -> Result<u8, anydoc.error.ConvertError> {
+    if r.pos >= data.len() {
+        return .Err(anydoc.error.malformed("truncated record header"))
+    }
+    let b: u8 = data[r.pos]
+    r.pos = r.pos + 1u64
+    .Ok(b)
+}
+
+/// Read one record at `pos`, charging the record budget. Exposed so the
+/// property tests can pin the 7-bit framing.
+pub fn xlsb_record_at(
+    data: [u8],
+    pos: u64,
+    seen: u64,
+    max_records: u64,
+) -> Result<Option<XlsbRecord>, anydoc.error.ConvertError> {
+    if pos >= data.len() {
+        return .Ok(.None)
+    }
+    let mut_seen: u64 = seen + 1u64
+    if mut_seen > max_records {
+        return .Err(anydoc.error.ConvertError.ResourceLimit {
+            limit: "max_records",
+            detail: "record stream exceeds the record budget",
+        })
+    }
+    let mut_r: Records = Records { pos, seen: mut_seen }
+    let b0: u8 = records_byte(data, mut mut_r)?
+    let id: u16 = if b0 & 0x80u8 != 0u8 {
+        let b1: u8 = records_byte(data, mut mut_r)?
+        (b0 & 0x7Fu8).to_u16() | ((b1 & 0x7Fu8).to_u16() << 7u8)
+    } else {
+        b0.to_u16()
+    }
+    let size: u64 = 0u64
+    let i: u64 = 0u64
+    let stop: bool = false
+    while i < 4u64 && !stop {
+        let b: u8 = records_byte(data, mut mut_r)?
+        size = size | ((b & 0x7Fu8).to_u64() << (7u64 * i).to_u8())
+        if b & 0x80u8 == 0u8 {
+            stop = true
+        } else if i == 3u64 {
+            return .Err(anydoc.error.malformed("record size runs past four bytes"))
+        }
+        i = i + 1u64
+    }
+    let end: u64 = mut_r.pos + size
+    if end > data.len() {
+        return .Err(anydoc.error.malformed("record payload runs past the part"))
+    }
+    let body_start: u64 = mut_r.pos
+    .Ok(.Some(XlsbRecord {
+        id,
+        body_start,
+        body_len: size,
+        next: end,
+    }))
+}
+
+fn records_next(
+    data: [u8],
+    mut r: Records,
+    max_records: u64,
+) -> Result<Option<XlsbRecord>, anydoc.error.ConvertError> {
+    let rec_opt: Option<XlsbRecord> =
+        xlsb_record_at(data, r.pos, r.seen, max_records)?
+    match rec_opt {
+        .Some(rec) => {
+            r.seen = r.seen + 1u64
+            r.pos = rec.next
+            .Ok(.Some(rec))
+        },
+        .None => .Ok(.None),
+    }
+}
+
+/// Bounds-checked field reads within one record payload. Every length here
+/// is attacker-controlled, so nothing is read without a check.
+@derive(Copy)
+struct Fields {
+    start: u64
+    len: u64
+    pos: u64
+}
+
+fn fields_new(start: u64, len: u64) -> Fields {
+    Fields { start, len, pos: 0u64 }
+}
+
+fn fields_take(
+    data: [u8],
+    mut f: Fields,
+    n: u64,
+) -> Result<(u64, u64), anydoc.error.ConvertError> {
+    if f.pos > f.len || n > f.len - f.pos {
+        return .Err(anydoc.error.malformed("truncated record payload"))
+    }
+    let end: u64 = f.pos + n
+    let start: u64 = f.start + f.pos
+    f.pos = end
+    .Ok((start, n))
+}
+
+fn fields_skip(
+    data: [u8],
+    mut f: Fields,
+    n: u64,
+) -> Result<(), anydoc.error.ConvertError> {
+    let _ = fields_take(data, mut f, n)?
+    .Ok(())
+}
+
+fn fields_u8(data: [u8], mut f: Fields) -> Result<u8, anydoc.error.ConvertError> {
+    let (start, _) = fields_take(data, mut f, 1u64)?
+    .Ok(data[start])
+}
+
+fn fields_u16(data: [u8], mut f: Fields) -> Result<u16, anydoc.error.ConvertError> {
+    let (start, _) = fields_take(data, mut f, 2u64)?
+    .Ok(anydoc.shared.binary.get_u16(data, start) ?? 0u16)
+}
+
+fn fields_u32(data: [u8], mut f: Fields) -> Result<u32, anydoc.error.ConvertError> {
+    let (start, _) = fields_take(data, mut f, 4u64)?
+    .Ok(anydoc.shared.binary.get_u32(data, start) ?? 0u32)
+}
+
+fn fields_f64(data: [u8], mut f: Fields) -> Result<f64, anydoc.error.ConvertError> {
+    let (start, _) = fields_take(data, mut f, 8u64)?
+    let lo: u64 = (anydoc.shared.binary.get_u32(data, start) ?? 0u32).to_u64()
+    let hi: u64 = (anydoc.shared.binary.get_u32(data, start + 4u64) ?? 0u32).to_u64()
+    .Ok(std.f64.from_bits(lo | (hi << 32u64)))
+}
+
+/// XLWideString (MS-XLSB 2.5.169): a u32 character count, then that many
+/// UTF-16LE code units. Unpaired surrogates decode to U+FFFD.
+fn fields_wide_string(
+    data: [u8],
+    mut f: Fields,
+) -> Result<str, anydoc.error.ConvertError> {
+    let cch: u64 = fields_u32(data, mut f)?.to_u64()
+    let n_opt: Option<u64> = try { .Some(cch.checked_mul(2u64)?) } catch { std.Overflow { .. } => .None }
+    let n: u64 = match n_opt {
+        .Some(v) => v,
+        .None => return .Err(anydoc.error.malformed("oversized string length")),
+    }
+    let (start, len) = fields_take(data, mut f, n)?
+    let units: Vec<u16> = anydoc.shared.binary.utf16le_units(data[start..start + len])
+    .Ok(std.utf16.utf16_to_utf8_lossy(units.view_of()))
+}
+
+/// XLNullableWideString: the reserved count 0xFFFFFFFF is the null string.
+fn fields_nullable_wide_string(
+    data: [u8],
+    mut f: Fields,
+) -> Result<Option<str>, anydoc.error.ConvertError> {
+    if f.pos + 4u64 <= f.len {
+        let at: u64 = f.start + f.pos
+        if data[at] == 0xFFu8
+            && data[at + 1u64] == 0xFFu8
+            && data[at + 2u64] == 0xFFu8
+            && data[at + 3u64] == 0xFFu8
+        {
+            f.pos = f.pos + 4u64
+            return .Ok(.None)
+        }
+    }
+    let s: str = fields_wide_string(data, mut f)?
+    .Ok(.Some(s))
+}
+
+/// `xl/workbook.bin`: the 1904 date flag from BrtWbProp, and each visible
+/// sheet's name and relationship id from its BrtBundleSh.
+fn read_workbook(
+    data: [u8],
+) -> Result<(bool, Vec<(str, str)>), anydoc.error.ConvertError> {
+    let date1904: bool = false
+    let sheets: Vec<(str, str)> = []
+    let records: Records = records_new()
+    let stop: bool = false
+    while !stop {
+        match records_next(data, mut records, anydoc.package.limits.MAX_RECORDS)? {
+            .None => stop = true,
+            .Some(rec) => {
+                if rec.id == BRT_WB_PROP {
+                    let f: Fields = fields_new(rec.body_start, rec.body_len)
+                    let flags: u32 = fields_u32(data, mut f)?
+                    date1904 = flags & 1u32 != 0u32
+                } else if rec.id == BRT_BUNDLE_SH {
+                    let mut_f: Fields = fields_new(rec.body_start, rec.body_len)
+                    let state: u32 = fields_u32(data, mut mut_f)?
+                    let _tab_id: u32 = fields_u32(data, mut mut_f)?
+                    let rid_opt: Option<str> =
+                        fields_nullable_wide_string(data, mut mut_f)?
+                    let name: str = anydoc.shared.text.clean_text(
+                        fields_wide_string(data, mut mut_f)?,
+                    )
+                    // hsState 1 is hidden, 2 is veryHidden: omitted entirely,
+                    // heading included, exactly as in xlsx.
+                    if state != 1u32 && state != 2u32 {
+                        match rid_opt {
+                            .Some(rid) => sheets.push((name, rid)),
+                            .None => {},
+                        }
+                    }
+                }
+            },
+        }
+    }
+    .Ok((date1904, sheets))
+}
+
+/// `styles.bin` reduced to the ordered cellXfs list, each entry's format id
+/// resolved to a parsed format. Only BrtXF records between BrtBeginCellXFs
+/// and BrtEndCellXFs are cell XFs; the cell-style XF collection also holds
+/// BrtXF records and must not shift the indices.
+fn read_styles(
+    data: [u8],
+) -> Result<Vec<anydoc.formats.sheet.xlsx.CellFormat>, anydoc.error.ConvertError> {
+    let codes: Map<u32, str> = Map.new<u32, str>()
+    let fmt_ids: Vec<u32> = []
+    let in_cell_xfs: bool = false
+    let records: Records = records_new()
+    let stop: bool = false
+    while !stop {
+        match records_next(data, mut records, anydoc.package.limits.MAX_RECORDS)? {
+            .None => stop = true,
+            .Some(rec) => {
+                if rec.id == BRT_BEGIN_CELL_XFS {
+                    in_cell_xfs = true
+                } else if rec.id == BRT_END_CELL_XFS {
+                    in_cell_xfs = false
+                } else if rec.id == BRT_FMT {
+                    let mut_f: Fields = fields_new(rec.body_start, rec.body_len)
+                    let ifmt: u16 = fields_u16(data, mut mut_f)?
+                    let code: str = fields_wide_string(data, mut mut_f)?
+                    codes.insert(ifmt.to_u32(), code)
+                } else if rec.id == BRT_XF && in_cell_xfs {
+                    let mut_f: Fields = fields_new(rec.body_start, rec.body_len)
+                    let _parent: u16 = fields_u16(data, mut mut_f)?
+                    let ifmt: u16 = fields_u16(data, mut mut_f)?
+                    fmt_ids.push(ifmt.to_u32())
+                }
+            },
+        }
+    }
+    let cache: Map<u32, anydoc.formats.sheet.xlsx.CellFormat> =
+        Map.new<u32, anydoc.formats.sheet.xlsx.CellFormat>()
+    let out: Vec<anydoc.formats.sheet.xlsx.CellFormat> = []
+    for id in fmt_ids {
+        match cache.lookup(id) {
+            .Some(cf) => out.push(cf.clone()),
+            .None => {
+                let cf: anydoc.formats.sheet.xlsx.CellFormat =
+                    anydoc.formats.sheet.xlsx.resolve_format(id, codes)
+                cache.insert(id, cf.clone())
+                out.push(cf)
+            },
+        }
+    }
+    .Ok(out)
+}
+
+/// `sharedStrings.bin`: one cleaned entry per BrtSSTItem in order. The item
+/// is a RichStr; formatting runs and phonetic data trail the string and are
+/// not content.
+fn read_shared_strings(
+    data: [u8],
+) -> Result<Vec<str>, anydoc.error.ConvertError> {
+    let out: Vec<str> = []
+    let records: Records = records_new()
+    let stop: bool = false
+    while !stop {
+        match records_next(data, mut records, anydoc.package.limits.MAX_RECORDS)? {
+            .None => stop = true,
+            .Some(rec) => {
+                if rec.id == BRT_SST_ITEM {
+                    let mut_f: Fields = fields_new(rec.body_start, rec.body_len)
+                    let _flags: u8 = fields_u8(data, mut mut_f)?
+                    let text: str = fields_wide_string(data, mut mut_f)?
+                    out.push(anydoc.shared.text.clean_text(text))
+                }
+            },
+        }
+    }
+    .Ok(out)
+}
+
+/// A cell's rendered text from the record body after the common header.
+/// Formula records carry their cached result first; the parsed formula
+/// trails it and is never read.
+fn cell_text(
+    id: u16,
+    data: [u8],
+    mut f: Fields,
+    fmt: anydoc.formats.sheet.xlsx.CellFormat,
+    shared: Vec<str>,
+    date1904: bool,
+) -> Result<str, anydoc.error.ConvertError> {
+    if id == BRT_CELL_RK {
+        let rk: u32 = fields_u32(data, mut f)?
+        return .Ok(anydoc.formats.sheet.xlsx.render_number(
+            fmt,
+            anydoc.formats.sheet.rk_number(rk),
+            date1904,
+        ))
+    }
+    if id == BRT_CELL_REAL || id == BRT_FMLA_NUM {
+        let n: f64 = fields_f64(data, mut f)?
+        return .Ok(anydoc.formats.sheet.xlsx.render_number(fmt, n, date1904))
+    }
+    if id == BRT_CELL_ST || id == BRT_FMLA_STRING {
+        let text: str = fields_wide_string(data, mut f)?
+        return .Ok(anydoc.formats.sheet.xlsx.format_as_text(
+            fmt,
+            anydoc.shared.text.clean_text(text),
+        ))
+    }
+    if id == BRT_CELL_RSTRING {
+        let _flags: u8 = fields_u8(data, mut f)?
+        let text: str = fields_wide_string(data, mut f)?
+        return .Ok(anydoc.formats.sheet.xlsx.format_as_text(
+            fmt,
+            anydoc.shared.text.clean_text(text),
+        ))
+    }
+    if id == BRT_CELL_ISST {
+        let isst: u32 = fields_u32(data, mut f)?
+        match shared.get_view(isst.to_u64()) {
+            .Some(text) => {
+                return .Ok(anydoc.formats.sheet.xlsx.format_as_text(
+                    fmt,
+                    text.to_owned(),
+                ))
+            },
+            .None => return .Ok(""),
+        }
+    }
+    if id == BRT_CELL_BOOL || id == BRT_FMLA_BOOL {
+        let v: u8 = fields_u8(data, mut f)?
+        if v == 1u8 {
+            return .Ok("TRUE")
+        } else if v == 0u8 {
+            return .Ok("FALSE")
+        } else {
+            return .Ok("")
+        }
+    }
+    if id == BRT_CELL_ERROR || id == BRT_FMLA_ERROR {
+        let code: u8 = fields_u8(data, mut f)?
+        match anydoc.formats.sheet.error_literal(code) {
+            .Some(text) => return .Ok(text.clone()),
+            .None => return .Ok(""),
+        }
+    }
+    .Ok("")
+}
+
+/// One worksheet part. Rows come from the preceding BrtRowHdr; every cell
+/// record carries only its column and cellXfs index in the common cell
+/// header (MS-XLSB 2.5.10).
+fn read_sheet(
+    data: [u8],
+    shared: Vec<str>,
+    xfs: Vec<anydoc.formats.sheet.xlsx.CellFormat>,
+    date1904: bool,
+) -> Result<anydoc.formats.sheet.xlsx.SheetContent, anydoc.error.ConvertError> {
+    let mut_out: anydoc.formats.sheet.xlsx.SheetContent =
+        anydoc.formats.sheet.xlsx.SheetContent {
+            cells: Map.new<u64, str>(),
+            checkboxes: Map.new<u64, Vec<anydoc.formats.sheet.controls.Checkbox>>(),
+            hidden_rows: Set.new<u32>(),
+            hidden_cols: [],
+            merges: [],
+        }
+    let row: Option<u32> = .None
+    let records: Records = records_new()
+    let stop: bool = false
+    while !stop {
+        match records_next(data, mut records, anydoc.package.limits.MAX_RECORDS)? {
+            .None => stop = true,
+            .Some(rec) => {
+                let mut_f: Fields = fields_new(rec.body_start, rec.body_len)
+                let id: u16 = rec.id
+                if id == BRT_ROW_HDR {
+                    let rw: u32 = fields_u32(data, mut mut_f)?
+                    if rw >= anydoc.formats.sheet.xlsx.MAX_ROWS {
+                        row = .None
+                    } else {
+                        row = .Some(rw)
+                        fields_skip(data, mut mut_f, 7u64)?
+                        let flags: u8 = fields_u8(data, mut mut_f)?
+                        if flags & 0x10u8 != 0u8 {
+                            // fDyZero: the row is hidden.
+                            mut_out.hidden_rows.insert(rw)
+                        }
+                    }
+                } else if id == BRT_COL_INFO {
+                    let first: u32 = fields_u32(data, mut mut_f)?
+                    let last: u32 = fields_u32(data, mut mut_f)?
+                    fields_skip(data, mut mut_f, 8u64)?
+                    let hidden: bool = fields_u16(data, mut mut_f)? & 1u16 != 0u16
+                    if hidden && first <= last && first < anydoc.formats.sheet.xlsx.MAX_COLS {
+                        let capped: u32 = if last > anydoc.formats.sheet.xlsx.MAX_COLS - 1u32 {
+                            anydoc.formats.sheet.xlsx.MAX_COLS - 1u32
+                        } else {
+                            last
+                        }
+                        mut_out.hidden_cols.push((first, capped))
+                    }
+                } else if id == BRT_MERGE_CELL {
+                    let r1: u32 = fields_u32(data, mut mut_f)?
+                    let r2: u32 = fields_u32(data, mut mut_f)?
+                    let c1: u32 = fields_u32(data, mut mut_f)?
+                    let c2: u32 = fields_u32(data, mut mut_f)?
+                    let rmax: u32 = if r1 > r2 { r1 } else { r2 }
+                    let cmax: u32 = if c1 > c2 { c1 } else { c2 }
+                    if rmax < anydoc.formats.sheet.xlsx.MAX_ROWS
+                        && cmax < anydoc.formats.sheet.xlsx.MAX_COLS
+                    {
+                        if r1 != r2 || c1 != c2 {
+                            let rmin: u32 = if r1 < r2 { r1 } else { r2 }
+                            let cmin: u32 = if c1 < c2 { c1 } else { c2 }
+                            mut_out.merges.push((rmin, cmin, rmax, cmax))
+                        }
+                    }
+                } else if id == BRT_CELL_RK
+                    || id == BRT_CELL_ERROR
+                    || id == BRT_CELL_BOOL
+                    || id == BRT_CELL_REAL
+                    || id == BRT_CELL_ST
+                    || id == BRT_CELL_ISST
+                    || id == BRT_CELL_RSTRING
+                    || id == BRT_FMLA_STRING
+                    || id == BRT_FMLA_NUM
+                    || id == BRT_FMLA_BOOL
+                    || id == BRT_FMLA_ERROR
+                {
+                    let col: u32 = fields_u32(data, mut mut_f)?
+                    let style: u32 = fields_u32(data, mut mut_f)? & 0x00FFFFFFu32
+                    match row {
+                        .Some(r) => {
+                            if col < anydoc.formats.sheet.xlsx.MAX_COLS {
+                                let fmt: anydoc.formats.sheet.xlsx.CellFormat =
+                                    if style.to_u64() < xfs.len() {
+                                        xfs[style.to_u64()].clone()
+                                    } else {
+                                        anydoc.formats.sheet.xlsx.CellFormat.General
+                                    }
+                                let text: str = cell_text(
+                                    id,
+                                    data,
+                                    mut mut_f,
+                                    fmt,
+                                    shared,
+                                    date1904,
+                                )?
+                                if !text.is_empty() {
+                                    mut_out.cells.insert(
+                                        anydoc.formats.sheet.controls.cell_key(r, col),
+                                        text,
+                                    )
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    .Ok(mut_out)
+}
+
+fn read_optional_shared(
+    mut pkg: anydoc.package.archive.Package,
+    part: str,
+) -> Result<Vec<str>, anydoc.error.ConvertError> {
+    let bytes_opt: Option<Vec<u8>> = pkg.optional_part(part)?
+    let bytes: Vec<u8> = match bytes_opt {
+        .Some(b) => b,
+        .None => return .Ok([]),
+    }
+    match read_shared_strings(bytes.view_of()) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => {
+            if e.is_fatal() {
+                .Err(e)
+            } else {
+                .Ok([])
+            }
+        },
+    }
+}
+
+fn read_optional_styles(
+    mut pkg: anydoc.package.archive.Package,
+    part: str,
+) -> Result<Vec<anydoc.formats.sheet.xlsx.CellFormat>, anydoc.error.ConvertError> {
+    let bytes_opt: Option<Vec<u8>> = pkg.optional_part(part)?
+    let bytes: Vec<u8> = match bytes_opt {
+        .Some(b) => b,
+        .None => return .Ok([]),
+    }
+    match read_styles(bytes.view_of()) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => {
+            if e.is_fatal() {
+                .Err(e)
+            } else {
+                .Ok([])
+            }
+        },
+    }
+}
+
+pub fn parse(
+    mut pkg: anydoc.package.archive.Package,
+    wb_part: str,
+) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let workbook: Vec<u8> = pkg.required_part(wb_part)?
+    let (date1904, bundles) = read_workbook(workbook.view_of())?
+    let wb_rels: anydoc.package.relationships.Relationships =
+        anydoc.package.relationships.read_rels(
+            mut pkg,
+            anydoc.package.relationships.rels_part_for(wb_part),
+        )?
+
+    let shared: Vec<str> = read_optional_shared(
+        mut pkg,
+        anydoc.formats.sheet.xlsx.sibling_part_name(
+            wb_rels,
+            wb_part,
+            anydoc.formats.sheet.xlsx.SHARED_STRINGS_REL,
+            "sharedStrings.bin",
+        ),
+    )?
+    let xfs: Vec<anydoc.formats.sheet.xlsx.CellFormat> = read_optional_styles(
+        mut pkg,
+        anydoc.formats.sheet.xlsx.sibling_part_name(
+            wb_rels,
+            wb_part,
+            anydoc.package.relationships.REL_STYLES,
+            "styles.bin",
+        ),
+    )?
+
+    // Visible sheets in workbook order, resolved to their parts exactly as
+    // in xlsx: by relationship id, never by conventional part name.
+    let sheets: Vec<(str, str)> = []
+    for (name, rid) in bundles {
+        match wb_rels.internal_target(rid) {
+            .Some(target) => {
+                match anydoc.package.path.resolve(wb_part, target) {
+                    .Ok(t) => sheets.push((name.clone(), t.path)),
+                    .Err(_) => {},
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let multi_sheet: bool = sheets.len() > 1u64
+    let doc: anydoc.model.Document =
+        anydoc.model.Document { blocks: [], notes: [], assets: [] }
+    let failed: u64 = 0u64
+    // One budget for the workbook, so sheets cannot multiply the cap.
+    let slots: u64 = 0u64
+    for (name, part) in sheets {
+        let content_opt: Option<Result<anydoc.formats.sheet.xlsx.SheetContent, anydoc.error.ConvertError>> =
+            match pkg.optional_part(part)? {
+                .Some(bytes) => .Some(read_sheet(
+                    bytes.view_of(),
+                    shared,
+                    xfs,
+                    date1904,
+                )),
+                .None => .None,
+            }
+        match content_opt {
+            .Some(.Ok(content)) => {
+                let mut_content: anydoc.formats.sheet.xlsx.SheetContent = content
+                mut_content.checkboxes =
+                    anydoc.formats.sheet.controls.read_vml_checkboxes(mut pkg, part)?
+                match anydoc.formats.sheet.xlsx.build_table(mut mut_content, mut slots)? {
+                    .Some(table) => {
+                        if multi_sheet {
+                            doc.blocks.push(anydoc.model.Block.heading(
+                                2u8,
+                                [anydoc.model.Inline.plain(name)],
+                            ))
+                        }
+                        doc.blocks.push(anydoc.model.Block.Table(table))
+                    },
+                    .None => {},
+                }
+            },
+            .Some(.Err(e)) => {
+                if e.is_fatal() {
+                    return .Err(e)
+                }
+                failed = failed + 1u64
+            },
+            .None => {
+                failed = failed + 1u64
+            },
+        }
+    }
+    if !sheets.is_empty() && failed == sheets.len() {
+        return .Err(anydoc.error.malformed("no sheet in the workbook could be read"))
+    }
+    .Ok(doc)
+}

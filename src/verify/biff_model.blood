@@ -1,0 +1,425 @@
+namespace anydoc.verify.biff_model
+
+// Abstract state of the bounded BIFF record walk: 4-byte record headers,
+// record body bounds, CONTINUE continuation of SST/string records, BOF/EOF
+// substream nesting, and the stream-wide record budget. Bounded to four
+// records and depth three so exhaustive exploration stays small.
+
+const MAX_STEPS: u8 = 3u8
+const BUDGET: u8 = 2u8
+const MAX_DEPTH: u8 = 2u8
+
+const KIND_OTHER: u8 = 0u8
+const KIND_BOF: u8 = 1u8
+const KIND_EOF: u8 = 2u8
+const KIND_SST: u8 = 3u8
+const KIND_CONTINUE: u8 = 4u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct BiffState {
+    pub steps: u8
+    pub depth: u8
+    pub prev_depth: u8
+    pub done: bool
+    pub malformed: bool
+    pub truncated_kind: u8
+    pub limit: bool
+    pub continued: bool
+    pub sst_open: bool
+    pub last_kind: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum BiffAct {
+    Append { kind: u8, len: u8 }
+    TruncatedHeader
+    TruncatedBody
+    Finish
+}
+
+/// `bug` 0 honest; 1 ignores a truncated body (record length); 2 ignores
+/// CONTINUE continuation; 3 ignores EOF substream end; 4 ignores the record
+/// budget; 5 accepts a truncated header.
+@derive(Copy)
+pub struct BiffModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> BiffState {
+    BiffState {
+        steps: 0u8,
+        depth: 0u8,
+        prev_depth: 0u8,
+        done: false,
+        malformed: false,
+        truncated_kind: 0u8,
+        limit: false,
+        continued: false,
+        sst_open: false,
+        last_kind: 0u8,
+    }
+}
+
+fn action_name(a: BiffAct) -> str {
+    match a {
+        BiffAct.Append { kind, len } => "append k${kind} l${len}",
+        BiffAct.TruncatedHeader => "truncated-header",
+        BiffAct.TruncatedBody => "truncated-body",
+        BiffAct.Finish => "finish",
+    }
+}
+
+impl verify.Named<BiffAct> for BiffModel {
+    fn action_name(_m: Self, a: BiffAct) -> str { action_name(a) }
+}
+
+fn model_step(m: BiffModel, s: BiffState, a: BiffAct) -> Option<BiffState> {
+    if s.done || s.malformed || s.limit {
+        return .None
+    }
+    match a {
+        BiffAct.Append { kind, len } => {
+            if s.steps >= MAX_STEPS || kind > KIND_CONTINUE {
+                return .None
+            }
+            if kind == KIND_BOF && s.depth >= MAX_DEPTH {
+                return .None
+            }
+            let steps: u8 = s.steps + 1u8
+            if steps > BUDGET && m.bug != 4u8 {
+                return .Some(BiffState {
+                    steps,
+                    limit: true,
+                    prev_depth: 0u8,
+                    ..s
+                })
+            }
+            let prev_depth: u8 = if kind == KIND_EOF { s.depth } else { 0u8 }
+            let depth: u8 = s.depth
+            let done: bool = s.done
+            if kind == KIND_BOF {
+                depth = depth + 1u8
+            } else if kind == KIND_EOF {
+                if depth == 1u8 {
+                    if m.bug != 3u8 {
+                        done = true
+                    }
+                } else if depth > 1u8 {
+                    depth = depth - 1u8
+                }
+            }
+            let continued: bool = s.continued
+            let sst_open: bool = s.sst_open
+            if kind == KIND_CONTINUE && sst_open {
+                if m.bug != 2u8 {
+                    continued = true
+                }
+                sst_open = true
+            } else if kind == KIND_SST {
+                continued = false
+                sst_open = true
+            } else {
+                continued = false
+                sst_open = false
+            }
+            .Some(BiffState {
+                steps,
+                depth,
+                prev_depth,
+                done,
+                continued,
+                sst_open,
+                last_kind: kind,
+                ..s
+            })
+        },
+        BiffAct.TruncatedHeader => {
+            if m.bug == 5u8 {
+                .Some(BiffState {
+                    malformed: false,
+                    truncated_kind: 1u8,
+                    prev_depth: 0u8,
+                    ..s
+                })
+            } else {
+                .Some(BiffState {
+                    malformed: true,
+                    truncated_kind: 1u8,
+                    prev_depth: 0u8,
+                    ..s
+                })
+            }
+        },
+        BiffAct.TruncatedBody => {
+            if m.bug == 1u8 {
+                .Some(BiffState {
+                    malformed: false,
+                    truncated_kind: 2u8,
+                    prev_depth: 0u8,
+                    ..s
+                })
+            } else {
+                .Some(BiffState {
+                    malformed: true,
+                    truncated_kind: 2u8,
+                    prev_depth: 0u8,
+                    ..s
+                })
+            }
+        },
+        BiffAct.Finish => .Some(BiffState { done: true, ..s }),
+    }
+}
+
+fn model_check(s: BiffState, mut broken: Vec<verify.FailureId>) {
+    if s.truncated_kind == 1u8 && !s.malformed {
+        broken.push(verify.FailureId.invariant(
+            "header-bounds",
+            verify.FailureKind.Custom("truncated-header-accepted"),
+        ))
+    }
+    if s.truncated_kind == 2u8 && !s.malformed {
+        broken.push(verify.FailureId.invariant(
+            "record-bounds",
+            verify.FailureKind.Custom("truncated-body-accepted"),
+        ))
+    }
+    if s.last_kind == KIND_CONTINUE && s.sst_open && !s.continued {
+        broken.push(verify.FailureId.invariant(
+            "continue-continuation",
+            verify.FailureKind.Custom("continue-not-continued"),
+        ))
+    }
+    if s.last_kind == KIND_EOF {
+        if s.prev_depth == 1u8 && (!s.done || s.depth != 1u8) {
+            broken.push(verify.FailureId.invariant(
+                "eof-substream",
+                verify.FailureKind.Custom("eof-not-ended"),
+            ))
+        }
+        if s.prev_depth > 1u8 && (s.done || s.depth != s.prev_depth - 1u8) {
+            broken.push(verify.FailureId.invariant(
+                "eof-substream",
+                verify.FailureKind.Custom("eof-not-popped"),
+            ))
+        }
+    }
+    if s.steps > BUDGET && !s.limit {
+        broken.push(verify.FailureId.invariant(
+            "record-budget",
+            verify.FailureKind.Custom("over-budget"),
+        ))
+    }
+    if s.depth > MAX_DEPTH {
+        broken.push(verify.FailureId.invariant(
+            "depth-bound",
+            verify.FailureKind.Custom("depth-exceeded"),
+        ))
+    }
+}
+
+impl verify.Model<BiffState, BiffAct> for BiffModel {
+    fn init(_m: Self, mut out: Vec<BiffState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: BiffState, mut out: Vec<BiffAct>) {
+        if s.done || s.malformed || s.limit {
+            return
+        }
+        if s.steps < MAX_STEPS {
+            for kind in 0..=KIND_CONTINUE {
+                if kind == KIND_BOF && s.depth >= MAX_DEPTH {
+                    continue
+                }
+                let len: u8 = 0u8
+                let a: BiffAct = BiffAct.Append { kind, len }
+                match model_step(m, s, a) {
+                    .Some(_) => out.push(a),
+                    .None => {},
+                }
+            }
+        }
+        let th: BiffAct = BiffAct.TruncatedHeader
+        match model_step(m, s, th) {
+            .Some(_) => out.push(th),
+            .None => {},
+        }
+        let tb: BiffAct = BiffAct.TruncatedBody
+        match model_step(m, s, tb) {
+            .Some(_) => out.push(tb),
+            .None => {},
+        }
+        let fin: BiffAct = BiffAct.Finish
+        match model_step(m, s, fin) {
+            .Some(_) => out.push(fin),
+            .None => {},
+        }
+    }
+
+    fn step(m: Self, s: BiffState, a: BiffAct) -> Option<BiffState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: BiffState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real BIFF walker
+// ---------------------------------------------------------------------------
+
+pub struct BiffSut {
+    pub data: Vec<u8>
+    pub state: anydoc.formats.sheet.xls.BiffWalkState
+    pub truncated_kind: u8
+    pub bug: u8
+}
+
+pub fn new_sut() -> BiffSut {
+    BiffSut {
+        data: [],
+        state: anydoc.formats.sheet.xls.biff_walk_init(),
+        truncated_kind: 0u8,
+        bug: 0u8,
+    }
+}
+
+fn rec_type_of_kind(kind: u8) -> u16 {
+    if kind == KIND_BOF {
+        0x0809u16
+    } else if kind == KIND_EOF {
+        0x000Au16
+    } else if kind == KIND_SST {
+        0x00FCu16
+    } else if kind == KIND_CONTINUE {
+        0x003Cu16
+    } else {
+        0x0203u16
+    }
+}
+
+fn kind_of_rec_type(t: u16) -> u8 {
+    if t == 0x0809u16 {
+        KIND_BOF
+    } else if t == 0x000Au16 {
+        KIND_EOF
+    } else if t == 0x00FCu16 {
+        KIND_SST
+    } else if t == 0x003Cu16 {
+        KIND_CONTINUE
+    } else {
+        KIND_OTHER
+    }
+}
+
+fn push_u16(mut v: Vec<u8>, val: u16) {
+    v.push((val & 0xFFu16).to_u8())
+    v.push((val >> 8u8).to_u8())
+}
+
+fn observe_sut(sut: BiffSut) -> BiffState {
+    let steps: u8 = if sut.state.records > 15u64 {
+        15u8
+    } else {
+        sut.state.records.to_u8()
+    }
+    let depth: u8 = if sut.state.depth > 15u32 {
+        15u8
+    } else {
+        sut.state.depth.to_u8()
+    }
+    let last_kind: u8 = kind_of_rec_type(sut.state.last_type)
+    let prev_depth: u8 = if last_kind == KIND_EOF {
+        if sut.state.prev_depth > 15u32 {
+            15u8
+        } else {
+            sut.state.prev_depth.to_u8()
+        }
+    } else {
+        0u8
+    }
+    BiffState {
+        steps,
+        depth,
+        prev_depth,
+        done: sut.state.done,
+        malformed: sut.state.malformed,
+        truncated_kind: sut.truncated_kind,
+        limit: sut.state.limit,
+        continued: sut.state.continued,
+        sst_open: sut.state.sst_open,
+        last_kind,
+    }
+}
+
+impl verify.Sut<BiffState, BiffAct> for BiffSut {
+    fn reset(mut sut: Self) {
+        sut.data = []
+        sut.state = anydoc.formats.sheet.xls.biff_walk_init()
+        sut.truncated_kind = 0u8
+    }
+
+    fn apply(mut sut: Self, a: BiffAct) fails { verify.Refused } {
+        if sut.state.done || sut.state.malformed || sut.state.limit {
+            fail verify.Refused {}
+        }
+        match a {
+            BiffAct.Append { kind, len } => {
+                let rec_type: u16 = rec_type_of_kind(kind)
+                push_u16(mut sut.data, rec_type)
+                push_u16(mut sut.data, len.to_u16())
+                let i: u64 = 0u64
+                while i < len.to_u64() {
+                    sut.data.push(0u8)
+                    i = i + 1u64
+                }
+                sut.state = anydoc.formats.sheet.xls.biff_walk_step(
+                    sut.data.view_of(),
+                    sut.state,
+                    BUDGET.to_u64(),
+                )
+            },
+            BiffAct.TruncatedHeader => {
+                sut.data.push(0x09u8)
+                sut.data.push(0x08u8)
+                sut.truncated_kind = 1u8
+                sut.state = anydoc.formats.sheet.xls.biff_walk_step(
+                    sut.data.view_of(),
+                    sut.state,
+                    BUDGET.to_u64(),
+                )
+            },
+            BiffAct.TruncatedBody => {
+                push_u16(mut sut.data, 0x0203u16)
+                push_u16(mut sut.data, 2u16)
+                sut.data.push(0u8)
+                sut.truncated_kind = 2u8
+                sut.state = anydoc.formats.sheet.xls.biff_walk_step(
+                    sut.data.view_of(),
+                    sut.state,
+                    BUDGET.to_u64(),
+                )
+            },
+            BiffAct.Finish => {
+                sut.state = anydoc.formats.sheet.xls.biff_walk_step(
+                    sut.data.view_of(),
+                    sut.state,
+                    BUDGET.to_u64(),
+                )
+            },
+        }
+        if sut.bug == 1u8 {
+            sut.state.continued = false
+        } else if sut.bug == 2u8 {
+            sut.state.done = false
+        } else if sut.bug == 3u8 {
+            sut.state.limit = false
+        }
+    }
+
+    fn observe(sut: Self) -> BiffState {
+        observe_sut(sut)
+    }
+}
