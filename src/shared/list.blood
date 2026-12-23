@@ -1,0 +1,121 @@
+namespace anydoc.shared.list
+
+// Nested-list assembly with numbering identity, ported from
+// `src/shared/list.rs`.
+
+@derive(Copy, Eq)
+pub struct ListKey {
+    pub instance: u64
+    pub marker: anydoc.model.MarkerKind
+}
+
+pub struct ListEntry {
+    pub level: u64
+    pub key: ListKey
+    pub number: u64
+    pub label: Option<str>
+    pub blocks: Vec<anydoc.model.Block>
+}
+
+/// Pop the accumulated run of list paragraphs into list blocks; one block
+/// per identity segment.
+pub fn flush_list(mut blocks: Vec<anydoc.model.Block>, mut run: Vec<ListEntry>) {
+    if run.is_empty() {
+        return
+    }
+    let entries: Vec<ListEntry> = run.clone()
+    run.clear()
+    let built: Vec<anydoc.model.Block> = build_lists(entries)
+    for b in move built {
+        blocks.push(b)
+    }
+}
+
+/// Fold a flat run into nested lists, splitting at identity/marker changes
+/// and ordered-sequence discontinuities.
+fn build_lists(entries: Vec<ListEntry>) -> Vec<anydoc.model.Block> {
+    if entries.is_empty() {
+        return []
+    }
+    let min_lvl: u64 = entries[0].level
+    for e in entries {
+        if e.level < min_lvl {
+            min_lvl = e.level
+        }
+    }
+    let out: Vec<anydoc.model.Block> = []
+    let has_current: bool = false
+    let cur_list: anydoc.model.List = anydoc.model.List {
+        marker: anydoc.model.MarkerKind.Bullet,
+        start: 1u64,
+        items: [],
+    }
+    let cur_key: ListKey = ListKey { instance: 0u64, marker: anydoc.model.MarkerKind.Bullet }
+    let cur_last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let level: u64 = entries[i].level
+        if level <= min_lvl {
+            let entry: ListEntry = entries[i].clone()
+            i = i + 1u64
+            let split: bool = if has_current {
+                cur_key != entry.key
+                    || (entry.key.marker.ordered() && cur_last + 1u64 != entry.number)
+            } else {
+                true
+            }
+            if split {
+                if has_current && !cur_list.items.is_empty() {
+                    out.push(anydoc.model.Block.List(cur_list.clone()))
+                }
+                cur_list = anydoc.model.List {
+                    marker: entry.key.marker,
+                    start: if entry.key.marker.ordered() { entry.number } else { 1u64 },
+                    items: [],
+                }
+                cur_key = entry.key
+                cur_last = entry.number
+                has_current = true
+            }
+            cur_list.items.push(anydoc.model.ListItem {
+                blocks: entry.blocks.clone(),
+                marker_label: entry.label.clone(),
+            })
+            cur_last = entry.number
+        } else {
+            let sub: Vec<ListEntry> = []
+            while i < entries.len() && entries[i].level > min_lvl {
+                sub.push(entries[i].clone())
+                i = i + 1u64
+            }
+            let sublists: Vec<anydoc.model.Block> = build_lists(sub)
+            if sublists.is_empty() {
+                continue
+            }
+            if !has_current {
+                cur_list = anydoc.model.List {
+                    marker: anydoc.model.MarkerKind.Bullet,
+                    start: 1u64,
+                    items: [],
+                }
+                cur_key = ListKey {
+                    instance: 18446744073709551615u64,
+                    marker: anydoc.model.MarkerKind.Bullet,
+                }
+                cur_last = 0u64
+                has_current = true
+            }
+            if cur_list.items.is_empty() {
+                cur_list.items.push(anydoc.model.ListItem { blocks: [], marker_label: .None })
+            }
+            let last_idx: u64 = cur_list.items.len() - 1u64
+            for b in move sublists {
+                cur_list.items[last_idx].blocks.push(b)
+            }
+        }
+    }
+    if has_current && !cur_list.items.is_empty() {
+        out.push(anydoc.model.Block.List(cur_list))
+    }
+    out
+}

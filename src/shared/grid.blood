@@ -1,0 +1,184 @@
+namespace anydoc.shared.grid
+
+// Edge-based table assembly shared by RTF and binary DOC, ported from
+// `src/shared/grid.rs`.
+
+@derive(Copy)
+pub struct CellProp {
+    pub merge_first: bool = false
+    pub merge_cont: bool = false
+    pub vmerge_first: bool = false
+    pub vmerge_cont: bool = false
+    pub right: i64 = 0i64
+}
+
+pub fn CellProp.default() -> CellProp {
+    CellProp {
+        merge_first: false,
+        merge_cont: false,
+        vmerge_first: false,
+        vmerge_cont: false,
+        right: 0i64,
+    }
+}
+
+pub struct GridRow {
+    pub cells: Vec<(Vec<anydoc.model.Block>, CellProp)>
+    pub header: bool
+}
+
+struct Origin {
+    blocks: Vec<anydoc.model.Block>
+    col_l: u64
+    col_r: u64
+    row_span: u32
+    vmerge_first: bool
+    covered: bool
+}
+
+fn range_key(l: u64, r: u64) -> u64 {
+    l * 4294967296u64 + r
+}
+
+/// Assemble logical rows into the canonical grid.
+pub fn build_edge_table(rows: Vec<GridRow>) -> Result<Option<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let edge_tolerance: i64 = 10i64
+    let header_rows: u64 = 0u64
+    for r in rows {
+        if r.header {
+            header_rows = header_rows + 1u64
+        } else {
+            break
+        }
+    }
+
+    // Normalize each row's right edges to be strictly increasing, then
+    // cluster the union into the global column-edge list.
+    let rows_edged: Vec<Vec<(Vec<anydoc.model.Block>, CellProp)>> = []
+    for row in rows {
+        let last: i64 = -9223372036854775807i64 - 1i64
+        let cells: Vec<(Vec<anydoc.model.Block>, CellProp)> = []
+        for (blocks, prop) in row.cells {
+            let p: CellProp = prop
+            if p.right <= last {
+                p.right = last + 1i64
+            }
+            last = p.right
+            cells.push((blocks.clone(), p))
+        }
+        rows_edged.push(cells)
+    }
+    let edges: Vec<i64> = []
+    for row in rows_edged {
+        for (_, prop) in row {
+            edges.push(prop.right)
+        }
+    }
+    edges.sort()
+    let clusters: Vec<i64> = []
+    for e in edges {
+        if clusters.is_empty() || e - clusters[clusters.len() - 1u64] > edge_tolerance {
+            clusters.push(e)
+        }
+    }
+
+    let rows_out: Vec<Vec<Origin>> = []
+    for row in rows_edged {
+        let out: Vec<Origin> = []
+        let col: u64 = 0u64
+        let i: u64 = 0u64
+        while i < row.len() {
+            let blocks: Vec<anydoc.model.Block> = row[i].0.clone()
+            let prop: CellProp = row[i].1
+            i = i + 1u64
+            let merged_blocks: Vec<anydoc.model.Block> = blocks
+            let right: i64 = prop.right
+            if prop.merge_first {
+                while i < row.len() && row[i].1.merge_cont {
+                    let b: Vec<anydoc.model.Block> = row[i].0.clone()
+                    for x in move b {
+                        merged_blocks.push(x)
+                    }
+                    right = row[i].1.right
+                    i = i + 1u64
+                }
+            }
+            let count: u64 = 0u64
+            let threshold: i64 = right - edge_tolerance
+            for c in clusters {
+                if c < threshold {
+                    count = count + 1u64
+                }
+            }
+            let col_r: u64 = count + 1u64
+            if col_r < col + 1u64 {
+                col_r = col + 1u64
+            }
+            out.push(Origin {
+                blocks: merged_blocks,
+                col_l: col,
+                col_r,
+                row_span: 1u32,
+                vmerge_first: prop.vmerge_first,
+                covered: prop.vmerge_cont,
+            })
+            col = col_r
+        }
+        rows_out.push(out)
+    }
+
+    // Vertical chains keyed by the origin's exact column range.
+    let active: Map<u64, (u64, u64)> = Map.new<u64, (u64, u64)>()
+    let r: u64 = 0u64
+    while r < rows_out.len() {
+        let next_active: Map<u64, (u64, u64)> = Map.new<u64, (u64, u64)>()
+        let i: u64 = 0u64
+        while i < rows_out[r].len() {
+            let key: u64 = range_key(rows_out[r][i].col_l, rows_out[r][i].col_r)
+            if rows_out[r][i].covered {
+                match active.lookup(key) {
+                    .Some(pair) => {
+                        let orow: u64 = pair.0
+                        let oidx: u64 = pair.1
+                        rows_out[orow][oidx].row_span = rows_out[orow][oidx].row_span + 1u32
+                        next_active.insert(key, pair)
+                        i = i + 1u64
+                        continue
+                    },
+                    .None => {
+                        rows_out[r][i].covered = false
+                    },
+                }
+            }
+            if rows_out[r][i].vmerge_first {
+                next_active.insert(key, (r, i))
+            }
+            i = i + 1u64
+        }
+        active = next_active
+        r = r + 1u64
+    }
+
+    let builder: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    for row in rows_out {
+        builder.next_row()
+        for origin in row {
+            let span: u32 = (origin.col_r - origin.col_l).to_u32()
+            if origin.covered {
+                let k: u32 = 0u32
+                while k < span {
+                    let _ = builder.covered()
+                    k = k + 1u32
+                }
+            } else {
+                let _ = builder.place(anydoc.model.Cell.spanning(origin.blocks.clone(), span, origin.row_span))?
+            }
+        }
+    }
+    let table: anydoc.model.Table = builder.finish(anydoc.model.TableKind.Data)
+    if table.grid.is_empty() {
+        return .Ok(.None)
+    }
+    table.header_rows = anydoc.shared.header.resolve_header_rows(table, header_rows)
+    .Ok(.Some(anydoc.model.Block.Table(table)))
+}

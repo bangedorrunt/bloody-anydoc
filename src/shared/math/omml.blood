@@ -1,0 +1,531 @@
+namespace anydoc.shared.math.omml
+
+// Office Math (OMML) to LaTeX, ported from `src/shared/math/omml.rs`.
+
+@derive(Copy, Eq)
+enum Mode {
+    Math
+    FuncName
+    Array
+}
+
+/// One `m:oMath` as LaTeX source without delimiters.
+pub fn omath_to_tex(dom: anydoc.package.xml.Dom, omath: u64) -> str {
+    let tex: anydoc.shared.math.tex.Tex = anydoc.shared.math.tex.Tex.new()
+    walk_children(dom, omath, mut tex, Mode.Math)
+    tex.finish()
+}
+
+/// The equations of an `m:oMathPara`, one per `m:oMath` line.
+pub fn omath_para_to_tex(dom: anydoc.package.xml.Dom, para: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for m in dom.find_all(para, anydoc.package.xml.NS_M, "oMath") {
+        let t: str = omath_to_tex(dom, m)
+        if !t.is_empty() {
+            lines.push(t)
+        }
+    }
+    if lines.is_empty() {
+        let whole: str = omath_to_tex(dom, para)
+        if whole.is_empty() {
+            return []
+        }
+        return [whole]
+    }
+    lines
+}
+
+fn walk_children(
+    dom: anydoc.package.xml.Dom,
+    elem: u64,
+    mut tex: anydoc.shared.math.tex.Tex,
+    mode: Mode,
+) {
+    for child in dom.child_elems(elem) {
+        walk_elem(dom, child, mut tex, mode)
+    }
+}
+
+fn walk_elem(
+    dom: anydoc.package.xml.Dom,
+    e: u64,
+    mut tex: anydoc.shared.math.tex.Tex,
+    mode: Mode,
+) {
+    let ns: Option<str> = dom.elems[e].ns.clone()
+    let local: str = dom.elems[e].local.clone()
+    let is_m: bool = match ns {
+        .Some(n) => n == anydoc.package.xml.NS_M,
+        .None => false,
+    }
+    if !is_m {
+        match local {
+            "del" | "moveFrom" | "rPr" | "pPr" => {},
+            _ => walk_children(dom, e, mut tex, mode),
+        }
+        return
+    }
+    match local {
+        "r" => run(dom, e, mut tex, mode),
+        "t" => tex.push_math_text(dom.text(e)),
+        "f" => fraction(dom, e, mut tex),
+        "sSup" => {
+            tex.push_base(arg(dom, e, "e", Mode.Math))
+            tex.push_char(94u32)
+            tex.push_group(arg(dom, e, "sup", Mode.Math))
+        },
+        "sSub" => {
+            tex.push_base(arg(dom, e, "e", Mode.Math))
+            tex.push_char(95u32)
+            tex.push_group(arg(dom, e, "sub", Mode.Math))
+        },
+        "sSubSup" => {
+            tex.push_base(arg(dom, e, "e", Mode.Math))
+            tex.push_char(95u32)
+            tex.push_group(arg(dom, e, "sub", Mode.Math))
+            tex.push_char(94u32)
+            tex.push_group(arg(dom, e, "sup", Mode.Math))
+        },
+        "sPre" => {
+            tex.push_str("{}_")
+            tex.push_group(arg(dom, e, "sub", Mode.Math))
+            tex.push_char(94u32)
+            tex.push_group(arg(dom, e, "sup", Mode.Math))
+            tex.push_group(arg(dom, e, "e", Mode.Math))
+        },
+        "rad" => {
+            let deg: anydoc.shared.math.tex.Tex = arg(dom, e, "deg", Mode.Math)
+            tex.push_macro("\\sqrt")
+            if flag(dom, e, "radPr", "degHide") != .Some(true) && !deg.is_empty() {
+                tex.push_char(91u32)
+                tex.push_tex(deg)
+                tex.push_char(93u32)
+            }
+            tex.push_group(arg(dom, e, "e", Mode.Math))
+        },
+        "d" => delimited(dom, e, mut tex),
+        "nary" => nary(dom, e, mut tex),
+        "func" => {
+            match dom.find(e, anydoc.package.xml.NS_M, "fName") {
+                .Some(name) => walk_children(dom, name, mut tex, Mode.FuncName),
+                .None => {},
+            }
+            tex.push_group(arg(dom, e, "e", Mode.Math))
+        },
+        "acc" => {
+            let chr: u32 = match prop(dom, e, "accPr", "chr") {
+                .Some(v) => first_char(v).unwrap_or(770u32),
+                .None => 770u32,
+            }
+            let cmd: str = match anydoc.shared.math.tex.accent(chr) {
+                .Some(a) => a,
+                .None => "\\hat",
+            }
+            tex.push_command(cmd, arg(dom, e, "e", Mode.Math))
+        },
+        "bar" => {
+            let top: bool = match prop(dom, e, "barPr", "pos") {
+                .Some(p) => p == "top",
+                .None => false,
+            }
+            let cmd: str = if top { "\\overline" } else { "\\underline" }
+            tex.push_command(cmd, arg(dom, e, "e", Mode.Math))
+        },
+        "borderBox" => tex.push_command("\\boxed", arg(dom, e, "e", Mode.Math)),
+        "phant" if flag(dom, e, "phantPr", "show") == .Some(false) => {
+            tex.push_command("\\phantom", arg(dom, e, "e", Mode.Math))
+        },
+        "box" | "phant" => tex.push_group(arg(dom, e, "e", mode)),
+        "groupChr" => group_char(dom, e, mut tex),
+        "limLow" | "limUpp" => limit(dom, e, mut tex, mode),
+        "m" => matrix(dom, e, mut tex),
+        "eqArr" => equation_array(dom, e, mut tex),
+        local if local.ends_with("Pr") => {},
+        _ => walk_children(dom, e, mut tex, mode),
+    }
+}
+
+/// Child argument `name` of `parent`, converted on its own.
+fn arg(
+    dom: anydoc.package.xml.Dom,
+    parent: u64,
+    name: str,
+    mode: Mode,
+) -> anydoc.shared.math.tex.Tex {
+    let tex: anydoc.shared.math.tex.Tex = anydoc.shared.math.tex.Tex.new()
+    match dom.find(parent, anydoc.package.xml.NS_M, name) {
+        .Some(child) => walk_children(dom, child, mut tex, mode),
+        .None => {},
+    }
+    tex
+}
+
+/// A property value: `parent/pr/name/@m:val`, or the element's own text.
+fn prop(dom: anydoc.package.xml.Dom, parent: u64, pr: str, name: str) -> Option<str> {
+    let pr_elem: u64 = match dom.find(parent, anydoc.package.xml.NS_M, pr) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let elem: u64 = match dom.find(pr_elem, anydoc.package.xml.NS_M, name) {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    match dom.attr(elem, anydoc.package.xml.NS_M, "val") {
+        .Some(v) => .Some(v),
+        .None => .Some(direct_text(dom, elem).trim()),
+    }
+}
+
+/// An on/off property: absent is `None`; present with no value is on.
+fn flag(dom: anydoc.package.xml.Dom, parent: u64, pr: str, name: str) -> Option<bool> {
+    let value: str = match prop(dom, parent, pr, name) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(!(value == "0" || value == "off" || value == "false"))
+}
+
+fn direct_text(dom: anydoc.package.xml.Dom, elem: u64) -> str {
+    let out: str = ""
+    for node in dom.elems[elem].children {
+        match node {
+            anydoc.package.xml.Child.Text(t) => out.push(t),
+            anydoc.package.xml.Child.Elem(_) => {},
+        }
+    }
+    out
+}
+
+fn first_char(s: str) -> Option<u32> {
+    for ch in s.chars() {
+        return .Some(ch.to_u64().to_u32())
+    }
+    .None
+}
+
+/// A run's text: its `m:t` children, or its own text where the tree came
+/// from rtf.
+fn run_text(dom: anydoc.package.xml.Dom, r: u64) -> str {
+    let from_t: str = ""
+    let has_t: bool = false
+    for t in dom.find_all(r, anydoc.package.xml.NS_M, "t") {
+        has_t = true
+        from_t.push(dom.text(t))
+    }
+    if has_t {
+        return from_t
+    }
+    let direct: str = direct_text(dom, r)
+    if direct.trim().is_empty() { "" } else { direct }
+}
+
+fn run_value(dom: anydoc.package.xml.Dom, r: u64, name: str) -> Option<str> {
+    let elem: u64 = match dom.find(r, anydoc.package.xml.NS_M, "rPr") {
+        .Some(p) => match dom.find(p, anydoc.package.xml.NS_M, name) {
+            .Some(e) => e,
+            .None => match dom.find(r, anydoc.package.xml.NS_M, name) {
+                .Some(e) => e,
+                .None => return .None,
+            },
+        },
+        .None => match dom.find(r, anydoc.package.xml.NS_M, name) {
+            .Some(e) => e,
+            .None => return .None,
+        },
+    }
+    match dom.attr(elem, anydoc.package.xml.NS_M, "val") {
+        .Some(v) => .Some(v),
+        .None => .Some(direct_text(dom, elem).trim()),
+    }
+}
+
+fn run(
+    dom: anydoc.package.xml.Dom,
+    r: u64,
+    mut tex: anydoc.shared.math.tex.Tex,
+    mode: Mode,
+) {
+    let text: str = run_text(dom, r)
+    if text.is_empty() {
+        return
+    }
+    match run_value(dom, r, "nor") {
+        .Some(v) => {
+            if !(v == "0" || v == "off" || v == "false") {
+                tex.push_text_mode(text)
+                return
+            }
+        },
+        .None => {},
+    }
+    if mode == Mode.FuncName {
+        match anydoc.shared.math.tex.function_name(text) {
+            .Some(name) => {
+                tex.push_macro(name)
+                return
+            },
+            .None => {},
+        }
+    }
+    let scr: Option<str> = run_value(dom, r, "scr")
+    let sty: Option<str> = run_value(dom, r, "sty")
+    let font: Option<str> = match scr {
+        .Some("script") | .Some("1") => .Some("\\mathcal"),
+        .Some("fraktur") | .Some("2") => .Some("\\mathfrak"),
+        .Some("double-struck") | .Some("3") => .Some("\\mathbb"),
+        .Some("sans-serif") | .Some("4") => .Some("\\mathsf"),
+        .Some("monospace") | .Some("5") => .Some("\\mathtt"),
+        _ => match sty {
+            .Some("p") | .Some("0") => .Some("\\mathrm"),
+            .Some("b") | .Some("1") => .Some("\\mathbf"),
+            .Some("bi") | .Some("3") => .Some("\\boldsymbol"),
+            _ => .None,
+        },
+    }
+    let inner: anydoc.shared.math.tex.Tex = anydoc.shared.math.tex.Tex.new()
+    if mode == Mode.Array {
+        let pieces: Vec<str> = text.split("&")
+        let i: u64 = 0u64
+        for piece in pieces {
+            if i > 0u64 {
+                inner.push_str(" & ")
+            }
+            inner.push_math_text(piece)
+            i = i + 1u64
+        }
+    } else {
+        inner.push_math_text(text)
+    }
+    match font {
+        .Some(cmd) => tex.push_command(cmd, inner),
+        .None => tex.push_tex(inner),
+    }
+}
+
+fn fraction(dom: anydoc.package.xml.Dom, e: u64, mut tex: anydoc.shared.math.tex.Tex) {
+    let num: anydoc.shared.math.tex.Tex = arg(dom, e, "num", Mode.Math)
+    let den: anydoc.shared.math.tex.Tex = arg(dom, e, "den", Mode.Math)
+    match prop(dom, e, "fPr", "type") {
+        .Some("lin") => {
+            tex.push_group(num)
+            tex.push_char(47u32)
+            tex.push_group(den)
+        },
+        .Some("skw") => {
+            tex.push_str("{}^")
+            tex.push_group(num)
+            tex.push_str("/_")
+            tex.push_group(den)
+        },
+        .Some("noBar") => {
+            tex.push_char(123u32)
+            tex.push_tex(num)
+            tex.push_macro("\\atop")
+            tex.push_tex(den)
+            tex.push_char(125u32)
+        },
+        _ => {
+            tex.push_macro("\\frac")
+            tex.push_group(num)
+            tex.push_group(den)
+        },
+    }
+}
+
+fn delimited(dom: anydoc.package.xml.Dom, e: u64, mut tex: anydoc.shared.math.tex.Tex) {
+    let beg: Option<u32> = match prop(dom, e, "dPr", "begChr") {
+        .Some(v) => first_char(v),
+        .None => .Some(40u32),
+    }
+    let end: Option<u32> = match prop(dom, e, "dPr", "endChr") {
+        .Some(v) => first_char(v),
+        .None => .Some(41u32),
+    }
+    let sep: Option<u32> = match prop(dom, e, "dPr", "sepChr") {
+        .Some(v) => first_char(v),
+        .None => .Some(124u32),
+    }
+    tex.push_macro("\\left")
+    match beg {
+        .Some(c) => tex.push_str(anydoc.shared.math.tex.delimiter(c)),
+        .None => tex.push_str("."),
+    }
+    let parts: Vec<u64> = dom.find_all(e, anydoc.package.xml.NS_M, "e")
+    let i: u64 = 0u64
+    for part in parts {
+        if i > 0u64 {
+            match sep {
+                .Some(s) => {
+                    tex.push_macro("\\middle")
+                    tex.push_str(anydoc.shared.math.tex.delimiter(s))
+                },
+                .None => tex.push_char(44u32),
+            }
+        }
+        let inner: anydoc.shared.math.tex.Tex = anydoc.shared.math.tex.Tex.new()
+        walk_children(dom, part, mut inner, Mode.Math)
+        tex.push_tex(inner)
+        i = i + 1u64
+    }
+    tex.push_macro("\\right")
+    match end {
+        .Some(c) => tex.push_str(anydoc.shared.math.tex.delimiter(c)),
+        .None => tex.push_str("."),
+    }
+}
+
+fn nary(dom: anydoc.package.xml.Dom, e: u64, mut tex: anydoc.shared.math.tex.Tex) {
+    let chr: u32 = match prop(dom, e, "naryPr", "chr") {
+        .Some(v) => first_char(v).unwrap_or(8747u32),
+        .None => 8747u32,
+    }
+    match anydoc.shared.math.tex.symbol(chr) {
+        .Some(op) => {
+            if op.starts_with("\\") {
+                tex.push_macro(op)
+            } else {
+                tex.push_macro("\\operatorname*")
+                let inner: anydoc.shared.math.tex.Tex = anydoc.shared.math.tex.Tex.new()
+                inner.push_math_char(chr)
+                tex.push_group(inner)
+            }
+        },
+        .None => {
+            tex.push_macro("\\operatorname*")
+            let inner: anydoc.shared.math.tex.Tex = anydoc.shared.math.tex.Tex.new()
+            inner.push_math_char(chr)
+            tex.push_group(inner)
+        },
+    }
+    let integral: bool = chr == 8747u32
+        || chr == 8748u32
+        || chr == 8749u32
+        || chr == 10764u32
+        || chr == 8750u32
+        || chr == 8751u32
+        || chr == 8752u32
+    match prop(dom, e, "naryPr", "limLoc") {
+        .Some("undOvr") => {
+            if integral {
+                tex.push_macro("\\limits")
+            }
+        },
+        .Some("subSup") => {
+            if !integral {
+                tex.push_macro("\\nolimits")
+            }
+        },
+        _ => {},
+    }
+    if flag(dom, e, "naryPr", "subHide") != .Some(true) {
+        let sub: anydoc.shared.math.tex.Tex = arg(dom, e, "sub", Mode.Math)
+        if !sub.is_empty() {
+            tex.push_char(95u32)
+            tex.push_group(sub)
+        }
+    }
+    if flag(dom, e, "naryPr", "supHide") != .Some(true) {
+        let sup: anydoc.shared.math.tex.Tex = arg(dom, e, "sup", Mode.Math)
+        if !sup.is_empty() {
+            tex.push_char(94u32)
+            tex.push_group(sup)
+        }
+    }
+    tex.push_group(arg(dom, e, "e", Mode.Math))
+}
+
+fn group_char(dom: anydoc.package.xml.Dom, e: u64, mut tex: anydoc.shared.math.tex.Tex) {
+    let chr: u32 = match prop(dom, e, "groupChrPr", "chr") {
+        .Some(v) => first_char(v).unwrap_or(9183u32),
+        .None => 9183u32,
+    }
+    let top: bool = match prop(dom, e, "groupChrPr", "pos") {
+        .Some(p) => p == "top",
+        .None => false,
+    }
+    let body: anydoc.shared.math.tex.Tex = arg(dom, e, "e", Mode.Math)
+    match anydoc.shared.math.tex.accent(chr) {
+        .Some(cmd) => tex.push_command(cmd, body),
+        .None => {
+            let mark: anydoc.shared.math.tex.Tex = anydoc.shared.math.tex.Tex.new()
+            mark.push_math_char(chr)
+            tex.push_macro(if top { "\\overset" } else { "\\underset" })
+            tex.push_group(mark)
+            tex.push_group(body)
+        },
+    }
+}
+
+fn limit(
+    dom: anydoc.package.xml.Dom,
+    e: u64,
+    mut tex: anydoc.shared.math.tex.Tex,
+    mode: Mode,
+) {
+    let upper: bool = dom.elems[e].local == "limUpp"
+    let base: anydoc.shared.math.tex.Tex = arg(dom, e, "e", mode)
+    let lim: anydoc.shared.math.tex.Tex = arg(dom, e, "lim", Mode.Math)
+    if mode == Mode.FuncName {
+        tex.push_tex(base)
+        tex.push_char(if upper { 94u32 } else { 95u32 })
+        tex.push_group(lim)
+        return
+    }
+    tex.push_macro(if upper { "\\overset" } else { "\\underset" })
+    tex.push_group(lim)
+    tex.push_group(base)
+}
+
+fn matrix(dom: anydoc.package.xml.Dom, e: u64, mut tex: anydoc.shared.math.tex.Tex) {
+    tex.push_str("\\begin{matrix}")
+    let rows: Vec<u64> = dom.find_all(e, anydoc.package.xml.NS_M, "mr")
+    let i: u64 = 0u64
+    for row in rows {
+        if i > 0u64 {
+            tex.push_str(" \\\\")
+        }
+        let cells: Vec<u64> = dom.find_all(row, anydoc.package.xml.NS_M, "e")
+        let j: u64 = 0u64
+        for cell in cells {
+            if j > 0u64 {
+                tex.push_str(" & ")
+            } else {
+                tex.push_str(" ")
+            }
+            let inner: anydoc.shared.math.tex.Tex = anydoc.shared.math.tex.Tex.new()
+            walk_children(dom, cell, mut inner, Mode.Math)
+            tex.push_tex(inner)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    tex.push_str(" \\end{matrix}")
+}
+
+fn equation_array(dom: anydoc.package.xml.Dom, e: u64, mut tex: anydoc.shared.math.tex.Tex) {
+    let rows: Vec<anydoc.shared.math.tex.Tex> = []
+    for row in dom.find_all(e, anydoc.package.xml.NS_M, "e") {
+        let inner: anydoc.shared.math.tex.Tex = anydoc.shared.math.tex.Tex.new()
+        walk_children(dom, row, mut inner, Mode.Array)
+        rows.push(inner)
+    }
+    let aligned: bool = false
+    for r in rows {
+        if r.contains(38u32) {
+            aligned = true
+            break
+        }
+    }
+    let env: str = if aligned { "aligned" } else { "gathered" }
+    tex.push_str("\\begin{${env}}")
+    let i: u64 = 0u64
+    for row in rows {
+        if i > 0u64 {
+            tex.push_str(" \\\\")
+        }
+        tex.push_char(32u32)
+        tex.push_tex(row)
+        i = i + 1u64
+    }
+    tex.push_str(" \\end{${env}}")
+}

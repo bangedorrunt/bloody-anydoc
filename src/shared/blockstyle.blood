@@ -1,0 +1,123 @@
+namespace anydoc.shared.blockstyle
+
+// Paragraph styles that name a block container, ported from
+// `src/shared/blockstyle.rs`.
+
+@derive(Copy, Eq)
+pub enum BlockStyle {
+    Quote
+    Code
+}
+
+/// The container a paragraph style name designates. ODF encodes spaces in
+/// internal style names as `_20_`.
+pub fn from_style_name(name: str) -> Option<BlockStyle> {
+    let replaced: str = name.replace("_20_", " ")
+    let lower: str = std.text.ascii_lower_str(replaced.trim())
+    match lower {
+        "quote" | "intense quote" | "block text" | "quotations" => .Some(BlockStyle.Quote),
+        "html preformatted" | "source code" | "preformatted text" => .Some(BlockStyle.Code),
+        _ => .None,
+    }
+}
+
+/// Consecutive paragraphs sharing one styled container, folded into a
+/// single block.
+pub struct StyledRun {
+    kind: Option<BlockStyle> = .None
+    quote: Vec<anydoc.model.Block> = []
+    code: Vec<str> = []
+}
+
+pub fn StyledRun.new() -> StyledRun {
+    StyledRun { kind: .None, quote: [], code: [] }
+}
+
+fn StyledRun.style(r: StyledRun) -> Option<BlockStyle> {
+    r.kind
+}
+
+/// Add one styled paragraph, closing the open container first when the
+/// style changes.
+pub fn StyledRun.push(
+    mut r: StyledRun,
+    style: BlockStyle,
+    move inlines: Vec<anydoc.model.Inline>,
+    mut out: Vec<anydoc.model.Block>,
+) {
+    let same: bool = match r.style() {
+        .Some(k) => k == style,
+        .None => false,
+    }
+    if !same {
+        r.flush(mut out)
+        match style {
+            BlockStyle.Quote => {
+                r.kind = .Some(BlockStyle.Quote)
+                r.quote = []
+                r.code = []
+            },
+            BlockStyle.Code => {
+                r.kind = .Some(BlockStyle.Code)
+                r.quote = []
+                r.code = []
+            },
+        }
+    }
+    match style {
+        BlockStyle.Code => {
+            r.code.push(anydoc.model.inlines_to_plain_text(inlines))
+        },
+        BlockStyle.Quote => {
+            if !anydoc.model.inlines_are_empty(inlines) {
+                r.quote.push(anydoc.model.Block.Paragraph(inlines))
+            }
+        },
+    }
+}
+
+/// Close the open container, if any.
+pub fn StyledRun.flush(mut r: StyledRun, mut out: Vec<anydoc.model.Block>) {
+    match r.kind {
+        .None => {},
+        .Some(BlockStyle.Quote) => {
+            if !r.quote.is_empty() {
+                out.push(anydoc.model.Block.BlockQuote(r.quote.clone()))
+            }
+            r.quote = []
+            r.kind = .None
+        },
+        .Some(BlockStyle.Code) => {
+            let lines: Vec<str> = r.code.clone()
+            let first: u64 = lines.len()
+            let last: u64 = 0u64
+            let i: u64 = 0u64
+            while i < lines.len() {
+                if !lines[i].trim().is_empty() {
+                    first = i
+                    break
+                }
+                i = i + 1u64
+            }
+            let j: u64 = lines.len()
+            while j > 0u64 {
+                if !lines[j - 1u64].trim().is_empty() {
+                    last = j - 1u64
+                    break
+                }
+                j = j - 1u64
+            }
+            if first < lines.len() && first <= last {
+                let kept: Vec<str> = []
+                let k: u64 = first
+                while k <= last {
+                    kept.push(lines[k].clone())
+                    k = k + 1u64
+                }
+                out.push(anydoc.model.Block.CodeBlock { lang: .None, text: std.text.join(kept, "\n") })
+            }
+            r.code = []
+            r.kind = .None
+        },
+    }
+}
