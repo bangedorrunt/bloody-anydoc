@@ -1,0 +1,1005 @@
+namespace anydoc.shared.html
+
+// (X)HTML element tree -> model blocks. Used by the EPUB frontend.
+// Applies a deliberately small CSS subset - the semantic properties only:
+// `font-weight`, `font-style`, `text-decoration: line-through`, and
+// `display: none` - from inline `style` attributes and element/class rules.
+
+const INLINE_PRIORITY: u32 = 100000u32
+const IMPORTANT_PRIORITY: u32 = 1000000u32
+
+/// Frontend hooks: how hrefs, image sources, and anchor ids resolve in the
+/// containing document (EPUB scopes them per chapter).
+pub struct HtmlEnv {
+    pub pkg: anydoc.package.archive.Package
+    pub assets: anydoc.shared.assets.AssetSink
+    pub chapter_path: str
+    pub spine_parts: Set<str>
+}
+
+fn scoped(chapter_path: str, fragment: Option<str>) -> str {
+    match fragment {
+        .Some(f) => {
+            if !f.is_empty() {
+                "${chapter_path}#${f}"
+            } else {
+                chapter_path.clone()
+            }
+        },
+        .None => chapter_path.clone(),
+    }
+}
+
+pub fn HtmlEnv.link_target(env: HtmlEnv, href: str) -> Option<anydoc.model.LinkTarget> {
+    if href.is_empty() {
+        return .None
+    }
+    if href.starts_with("#") {
+        let fragv: view str = href[1u64..]
+        let frag_owned: str = fragv.to_owned()
+        let fragment: str = anydoc.package.path.decode_fragment(frag_owned)
+        return .Some(anydoc.model.LinkTarget.Anchor(scoped(env.chapter_path, .Some(fragment))))
+    }
+    if anydoc.shared.uri.is_absolute_uri(href) {
+        return .Some(anydoc.model.LinkTarget.External(href.clone()))
+    }
+    match anydoc.package.path.resolve(env.chapter_path, href) {
+        .Ok(target) => {
+            if env.spine_parts.contains(target.path) {
+                .Some(anydoc.model.LinkTarget.Anchor(scoped(target.path, target.fragment)))
+            } else {
+                .Some(anydoc.model.LinkTarget.Relative(href.clone()))
+            }
+        },
+        .Err(_) => .Some(anydoc.model.LinkTarget.Relative(href.clone())),
+    }
+}
+
+pub fn HtmlEnv.image_source(mut env: HtmlEnv, src: str) -> Result<Option<anydoc.model.ImageSource>, anydoc.error.ConvertError> {
+    if src.is_empty() {
+        return .Ok(.None)
+    }
+    if anydoc.shared.uri.is_absolute_uri(src) {
+        return .Ok(.Some(anydoc.model.ImageSource.External(src.clone())))
+    }
+    let target: anydoc.package.path.Target = match anydoc.package.path.resolve(env.chapter_path, src) {
+        .Ok(t) => t,
+        .Err(_) => return .Ok(.None),
+    }
+    match env.pkg.optional_part(target.path) {
+        .Ok(.Some(bytes)) => {
+            let media: str = anydoc.shared.assets.media_type_for(target.path)
+            let id: anydoc.model.AssetId = env.assets.add(media, target.path, bytes.view_of())?
+            .Ok(.Some(anydoc.model.ImageSource.Asset(id)))
+        },
+        .Ok(.None) => .Ok(.None),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn HtmlEnv.anchor_id(env: HtmlEnv, raw: str) -> str {
+    scoped(env.chapter_path, .Some(raw.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Minimal CSS
+
+@derive(Copy, Eq)
+pub struct StyleProps {
+    pub delta: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta.empty()
+    pub hidden: Option<bool> = .None
+}
+
+pub fn StyleProps.empty() -> StyleProps {
+    StyleProps { delta: anydoc.shared.delta.StyleDelta.empty(), hidden: .None }
+}
+
+fn StyleProps.merge(base: StyleProps, over: StyleProps) -> StyleProps {
+    StyleProps {
+        delta: base.delta.merge(over.delta),
+        hidden: match over.hidden { .Some(v) => .Some(v), .None => base.hidden },
+    }
+}
+
+fn StyleProps.is_default(p: StyleProps) -> bool {
+    p.delta == anydoc.shared.delta.StyleDelta.empty() && p.hidden.is_none()
+}
+
+struct Rule {
+    tag: Option<str>
+    class: Option<str>
+    priority: u32
+    props: StyleProps
+}
+
+pub struct Stylesheet {
+    rules: Vec<Rule> = []
+}
+
+pub fn Stylesheet.new() -> Stylesheet {
+    Stylesheet { rules: [] }
+}
+
+fn split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    let idx: u64 = try { s.find(sep)? } catch { NotFound => return .None }
+    let av: view str = s[0u64..idx]
+    let bv: view str = s[idx + sep.len()..]
+    .Some((av.to_owned(), bv.to_owned()))
+}
+
+/// Add rules from one stylesheet's text.
+pub fn Stylesheet.add(mut sheet: Stylesheet, css: str) {
+    let stripped: str = strip_css_comments(css)
+    for chunk in stripped.split("}") {
+        let pair: Option<(str, str)> = split_once_str(chunk, "{")
+        let selectors: str = ""
+        let body: str = ""
+        match pair {
+            .Some((sel, b)) => {
+                selectors = sel
+                body = b
+            },
+            .None => continue,
+        }
+        let decls: DeclProps = parse_declarations(body)
+        if decls.normal.is_default() && decls.important.is_default() {
+            continue
+        }
+        for selector in selectors.split(",") {
+            let s: str = selector.trim()
+            if s.is_empty() || s.contains(" ") || s.contains(":") || s.contains("[") {
+                continue
+            }
+            let tag: Option<str> = .None
+            let class: Option<str> = .None
+            match split_once_str(s, ".") {
+                .Some((t, c)) => {
+                    if !t.is_empty() {
+                        tag = .Some(std.text.ascii_lower_str(t))
+                    }
+                    class = .Some(c)
+                },
+                .None => {
+                    tag = .Some(std.text.ascii_lower_str(s))
+                },
+            }
+            let specificity: u32 = 0u32
+            match class {
+                .Some(_) => specificity = specificity + 10u32,
+                .None => {},
+            }
+            match tag {
+                .Some(_) => specificity = specificity + 1u32,
+                .None => {},
+            }
+            if !decls.normal.is_default() {
+                sheet.rules.push(Rule { tag: tag.clone(), class: class.clone(), priority: specificity, props: decls.normal })
+            }
+            if !decls.important.is_default() {
+                sheet.rules.push(Rule { tag: tag.clone(), class: class.clone(), priority: IMPORTANT_PRIORITY + specificity, props: decls.important })
+            }
+        }
+    }
+}
+
+/// Matching rules for one element as (priority, props) pairs.
+fn Stylesheet.matching_rules(sheet: Stylesheet, tag: str, classes: Vec<str>) -> Vec<(u32, StyleProps)> {
+    let out: Vec<(u32, StyleProps)> = []
+    for rule in sheet.rules {
+        let tag_ok: bool = match rule.tag {
+            .Some(t) => t == tag,
+            .None => true,
+        }
+        let class_ok: bool = match rule.class {
+            .Some(c) => classes.contains(c),
+            .None => true,
+        }
+        if tag_ok && class_ok {
+            out.push((rule.priority, rule.props))
+        }
+    }
+    out
+}
+
+fn strip_css_comments(css: str) -> str {
+    let out: str = ""
+    let rest: str = css.clone()
+    while true {
+        let start: u64 = try { rest.find("/*")? } catch { NotFound => break }
+        let beforev: view str = rest[0u64..start]
+        out.push(beforev)
+        let rv: view str = rest[start..]
+        let after: str = rv.to_owned()
+        match split_once_str(after, "*/") {
+            .Some((_, tail)) => rest = tail,
+            .None => return out,
+        }
+    }
+    out.push(rest)
+    out
+}
+
+struct DeclProps {
+    normal: StyleProps
+    important: StyleProps
+}
+
+fn parse_declarations(body: str) -> DeclProps {
+    let out: DeclProps = DeclProps { normal: StyleProps.empty(), important: StyleProps.empty() }
+    for decl in body.split(";") {
+        let pair: Option<(str, str)> = split_once_str(decl, ":")
+        let name_raw: str = ""
+        let value_raw: str = ""
+        match pair {
+            .Some((n, v)) => {
+                name_raw = n
+                value_raw = v
+            },
+            .None => continue,
+        }
+        let name: str = std.text.ascii_lower_str(name_raw.trim())
+        let value: str = std.text.ascii_lower_str(value_raw.trim())
+        let important: bool = false
+        let bang: Option<u64> = try { .Some(value.find("!")?) } catch { NotFound => .None }
+        match bang {
+            .Some(pos) => {
+                let afterv: view str = value[pos + 1u64..]
+                let after: str = afterv.to_owned()
+                if after.trim() == "important" {
+                    important = true
+                }
+                let beforev: view str = value[0u64..pos]
+                let before: str = beforev.to_owned()
+                value = before.trim()
+            },
+            .None => {},
+        }
+        if name == "font-weight" {
+            let is_bold: bool = value == "bold" || value == "bolder" || (try { std.text.parse_u64(value)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 } >= 600u64)
+            if important {
+                out.important.delta.bold = .Some(is_bold)
+            } else {
+                out.normal.delta.bold = .Some(is_bold)
+            }
+        } else if name == "font-style" {
+            let is_italic: bool = value == "italic" || value == "oblique"
+            if important {
+                out.important.delta.italic = .Some(is_italic)
+            } else {
+                out.normal.delta.italic = .Some(is_italic)
+            }
+        } else if name == "text-decoration" || name == "text-decoration-line" {
+            if value.contains("line-through") {
+                if important {
+                    out.important.delta.strike = .Some(true)
+                } else {
+                    out.normal.delta.strike = .Some(true)
+                }
+            } else if value == "none" {
+                if important {
+                    out.important.delta.strike = .Some(false)
+                } else {
+                    out.normal.delta.strike = .Some(false)
+                }
+            }
+        } else if name == "display" {
+            let hidden: bool = value == "none"
+            if important {
+                out.important.hidden = .Some(hidden)
+            } else {
+                out.normal.hidden = .Some(hidden)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Walking
+
+struct Builder {
+    blocks: Vec<anydoc.model.Block> = []
+    inlines: Vec<anydoc.model.Inline> = []
+    start_boundary: bool = true
+}
+
+struct Ctx {
+    dom: anydoc.package.xml.Dom
+    css: Stylesheet
+}
+
+/// Content worth keeping: visible text, or an anchor node some link may
+/// target.
+fn keeps_paragraph(inlines: Vec<anydoc.model.Inline>) -> bool {
+    if !anydoc.model.inlines_are_empty(inlines) {
+        return true
+    }
+    for inline in inlines {
+        match inline {
+            anydoc.model.Inline.Anchor(_) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Whether text appended after `inlines` sits at a whitespace boundary.
+fn at_space_boundary(inlines: Vec<anydoc.model.Inline>, start: bool) -> bool {
+    let i: u64 = inlines.len()
+    while i > 0u64 {
+        let cur: anydoc.model.Inline = inlines[i - 1u64].clone()
+        match cur {
+            anydoc.model.Inline.Anchor(_) => {},
+            anydoc.model.Inline.Text { text, .. } => {
+                if text.is_empty() {
+                    i = i - 1u64
+                    continue
+                }
+                return text.trim_end().len() < text.len()
+            },
+            anydoc.model.Inline.LineBreak => return true,
+            anydoc.model.Inline.Link { content, .. } => {
+                if anydoc.model.inlines_are_empty(content) {
+                    i = i - 1u64
+                    continue
+                }
+                return at_space_boundary(content, false)
+            },
+            anydoc.model.Inline.Image { .. } | anydoc.model.Inline.NoteRef(_) | anydoc.model.Inline.Math(_) | anydoc.model.Inline.Checkbox(_) => return false,
+        }
+        i = i - 1u64
+    }
+    start
+}
+
+fn flush_paragraph(mut b: Builder) {
+    if !b.inlines.is_empty() {
+        let inlines: Vec<anydoc.model.Inline> = b.inlines.clone()
+        b.inlines = []
+        if keeps_paragraph(inlines.clone()) {
+            b.blocks.push(anydoc.model.Block.Paragraph(inlines))
+        }
+    }
+    b.start_boundary = true
+}
+
+fn finish_builder(mut b: Builder) -> Vec<anydoc.model.Block> {
+    flush_paragraph(mut b)
+    let out: Vec<anydoc.model.Block> = b.blocks.clone()
+    out
+}
+
+pub fn to_blocks(
+    move dom: anydoc.package.xml.Dom,
+    body: u64,
+    move css: Stylesheet,
+    move env: HtmlEnv,
+) -> Result<(Vec<anydoc.model.Block>, HtmlEnv), anydoc.error.ConvertError> {
+    let ctx: Ctx = Ctx { dom, css }
+    let b: Builder = Builder { blocks: [], inlines: [], start_boundary: true }
+    env = walk_children(ctx, move env, mut b, body, anydoc.shared.delta.StyleDelta.empty())?
+    let blocks: Vec<anydoc.model.Block> = finish_builder(mut b)
+    .Ok((blocks, env))
+}
+
+fn sub_blocks(
+    ctx: Ctx,
+    move env: HtmlEnv,
+    elem: u64,
+    delta: anydoc.shared.delta.StyleDelta,
+    start_boundary: bool,
+) -> Result<(Vec<anydoc.model.Block>, HtmlEnv), anydoc.error.ConvertError> {
+    let b: Builder = Builder { blocks: [], inlines: [], start_boundary }
+    env = walk_children(ctx, move env, mut b, elem, delta)?
+    let blocks: Vec<anydoc.model.Block> = finish_builder(mut b)
+    .Ok((blocks, env))
+}
+
+fn element_props(ctx: Ctx, elem: u64) -> StyleProps {
+    let classes: Vec<str> = match ctx.dom.attr_any(elem, "class") {
+        .Some(c) => c.split_whitespace(),
+        .None => [],
+    }
+    let local: str = ctx.dom.elems[elem].local.clone()
+    let matched: Vec<(u32, StyleProps)> = ctx.css.matching_rules(local, classes)
+    let entries: Vec<(u32, u64, StyleProps)> = []
+    let idx: u64 = 0u64
+    for (prio, props) in matched {
+        entries.push((prio, idx, props))
+        idx = idx + 1u64
+    }
+    match ctx.dom.attr_any(elem, "style") {
+        .Some(style) => {
+            let decls: DeclProps = parse_declarations(style)
+            entries.push((INLINE_PRIORITY, idx, decls.normal))
+            idx = idx + 1u64
+            entries.push((IMPORTANT_PRIORITY + INLINE_PRIORITY, idx, decls.important))
+        },
+        .None => {},
+    }
+    entries.sort_by({ (a: (u32, u64, StyleProps), b: (u32, u64, StyleProps)) -> Ordering => {
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    } })
+    let props: StyleProps = StyleProps.empty()
+    for (_, _, entry) in entries {
+        props = props.merge(entry)
+    }
+    props
+}
+
+fn push_anchor(mut b: Builder, env: HtmlEnv, elem: u64, dom: anydoc.package.xml.Dom) {
+    match dom.attr_any(elem, "id") {
+        .Some(id) => {
+            if !id.is_empty() {
+                b.inlines.push(anydoc.model.Inline.Anchor(env.anchor_id(id)))
+            }
+        },
+        .None => {},
+    }
+    if dom.elems[elem].local == "a" {
+        match dom.attr_any(elem, "name") {
+            .Some(name) => {
+                if !name.is_empty() {
+                    b.inlines.push(anydoc.model.Inline.Anchor(env.anchor_id(name)))
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+fn walk_children(
+    ctx: Ctx,
+    move env: HtmlEnv,
+    mut b: Builder,
+    elem: u64,
+    delta: anydoc.shared.delta.StyleDelta,
+) -> Result<HtmlEnv, anydoc.error.ConvertError> {
+    for node in ctx.dom.elems[elem].children {
+        match node {
+            anydoc.package.xml.Child.Text(t) => push_text(mut b, t, delta),
+            anydoc.package.xml.Child.Elem(cid) => env = walk_elem(ctx, move env, mut b, cid, delta)?,
+        }
+    }
+    .Ok(env)
+}
+
+fn push_text(mut b: Builder, text: str, delta: anydoc.shared.delta.StyleDelta) {
+    let collapsed: str = anydoc.shared.text.collapse_ws(anydoc.shared.text.clean_text(text))
+    if collapsed.is_empty() {
+        return
+    }
+    let boundary: bool = at_space_boundary(b.inlines.clone(), b.start_boundary)
+    let final_text: str = if boundary {
+        collapsed.trim_start().clone()
+    } else {
+        collapsed
+    }
+    if final_text.is_empty() {
+        return
+    }
+    b.inlines.push(anydoc.model.Inline.Text { text: final_text, style: delta.resolve() })
+}
+
+fn walk_elem(
+    ctx: Ctx,
+    move env: HtmlEnv,
+    mut b: Builder,
+    elem: u64,
+    delta_in: anydoc.shared.delta.StyleDelta,
+) -> Result<HtmlEnv, anydoc.error.ConvertError> {
+    let props: StyleProps = element_props(ctx, elem)
+    match props.hidden {
+        .Some(true) => return .Ok(env),
+        _ => {},
+    }
+    let delta: anydoc.shared.delta.StyleDelta = merge_inline_tag(ctx.dom, elem, delta_in).merge(props.delta)
+    let local: str = ctx.dom.elems[elem].local.clone()
+    if local == "h1" || local == "h2" || local == "h3" || local == "h4" || local == "h5" || local == "h6" {
+        flush_paragraph(mut b)
+        let lv: view str = local[1u64..]
+        let lv_owned: str = lv.to_owned()
+        let level: u8 = try { std.text.parse_u64(lv_owned)? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }.to_u8()
+        let (content, env2) = inline_children(ctx, move env, mut b, elem, delta, true)?
+        env = env2
+        let content2: Vec<anydoc.model.Inline> = content.clone()
+        anydoc.shared.delta.rebase_emphasis(mut content2, delta.resolve())
+        let anchor: Option<str> = match ctx.dom.attr_any(elem, "id") {
+            .Some(id) => .Some(env.anchor_id(id)),
+            .None => .None,
+        }
+        if !anydoc.model.inlines_are_empty(content2.clone()) {
+            b.blocks.push(anydoc.model.Block.Heading { level, anchor, content: content2 })
+        } else {
+            let kept: Vec<anydoc.model.Inline> = []
+            match anchor {
+                .Some(a) => kept.push(anydoc.model.Inline.Anchor(a)),
+                .None => {},
+            }
+            for i in move content2 {
+                match i {
+                    anydoc.model.Inline.Anchor(_) => kept.push(i),
+                    _ => {},
+                }
+            }
+            if !kept.is_empty() {
+                b.blocks.push(anydoc.model.Block.Paragraph(kept))
+            }
+        }
+    } else if local == "p" {
+        flush_paragraph(mut b)
+        push_anchor(mut b, env, elem, ctx.dom)
+        let content: Vec<anydoc.model.Inline> = b.inlines.clone()
+        b.inlines = []
+        let (more, env2) = inline_children(ctx, move env, mut b, elem, delta, true)?
+        env = env2
+        content.append_move(move more)
+        if keeps_paragraph(content.clone()) {
+            b.blocks.push(anydoc.model.Block.Paragraph(content))
+        }
+    } else if local == "ul" || local == "ol" {
+        flush_paragraph(mut b)
+        let (lists, env2) = parse_list(ctx, move env, mut b, elem, delta)?
+        env = env2
+        b.blocks.append_move(move lists)
+    } else if local == "table" {
+        flush_paragraph(mut b)
+        for cid in ctx.dom.child_elems(elem) {
+            if ctx.dom.elems[cid].local == "caption" {
+                let (content, env2) = inline_children(ctx, move env, mut b, cid, delta, true)?
+                env = env2
+                if keeps_paragraph(content.clone()) {
+                    b.blocks.push(anydoc.model.Block.Paragraph(content))
+                }
+                break
+            }
+        }
+        let (tbl, env2) = parse_table(ctx, move env, mut b, elem, delta)?
+        env = env2
+        match tbl {
+            .Some(t) => b.blocks.push(t),
+            .None => {},
+        }
+    } else if local == "blockquote" {
+        flush_paragraph(mut b)
+        let (inner, env2) = sub_blocks(ctx, move env, elem, delta, true)?
+        env = env2
+        if !inner.is_empty() {
+            b.blocks.push(anydoc.model.Block.BlockQuote(inner))
+        }
+    } else if local == "pre" {
+        flush_paragraph(mut b)
+        let text: str = ctx.dom.text(elem)
+        if !text.trim().is_empty() {
+            b.blocks.push(anydoc.model.Block.CodeBlock { lang: .None, text })
+        }
+    } else if local == "hr" {
+        flush_paragraph(mut b)
+        b.blocks.push(anydoc.model.Block.Rule)
+    } else if local == "math" {
+        let tex: str = anydoc.shared.math.mathml.mathml_to_tex(ctx.dom, elem)
+        if !tex.is_empty() {
+            if anydoc.shared.math.mathml.mathml_is_display(ctx.dom, elem) {
+                flush_paragraph(mut b)
+                b.blocks.push(anydoc.model.Block.Math(tex))
+            } else {
+                b.inlines.push(anydoc.model.Inline.Math(tex))
+            }
+        }
+    } else if is_container_tag(local) {
+        push_anchor(mut b, env, elem, ctx.dom)
+        if has_block_children(ctx.dom, elem) {
+            flush_paragraph(mut b)
+            env = walk_children(ctx, move env, mut b, elem, delta)?
+            flush_paragraph(mut b)
+        } else {
+            env = walk_children(ctx, move env, mut b, elem, delta)?
+        }
+    } else if local == "script" || local == "style" || local == "head" || local == "template" || local == "noscript" {
+        // skipped
+    } else {
+        env = walk_inline(ctx, move env, mut b, elem, delta)?
+    }
+    .Ok(env)
+}
+
+fn walk_inline(
+    ctx: Ctx,
+    move env: HtmlEnv,
+    mut b: Builder,
+    elem: u64,
+    delta: anydoc.shared.delta.StyleDelta,
+) -> Result<HtmlEnv, anydoc.error.ConvertError> {
+    push_anchor(mut b, env, elem, ctx.dom)
+    let local: str = ctx.dom.elems[elem].local.clone()
+    if local == "br" {
+        b.inlines.push(anydoc.model.Inline.LineBreak)
+        return .Ok(env)
+    }
+    if local == "img" || local == "image" {
+        let alt_raw: str = match ctx.dom.attr_any(elem, "alt") { .Some(v) => v, .None => "" }
+        let alt: str = anydoc.shared.text.clean_text(alt_raw)
+        let src: str = match ctx.dom.attr_any(elem, "src") {
+            .Some(v) => v,
+            .None => match ctx.dom.attr_any(elem, "href") { .Some(v) => v, .None => "" },
+        }
+        let source_opt: Option<anydoc.model.ImageSource> = HtmlEnv.image_source(mut env, src)?
+        if source_opt.is_some() || !alt.trim().is_empty() {
+            let source: anydoc.model.ImageSource = match source_opt {
+                .Some(s) => s,
+                .None => anydoc.model.ImageSource.Unavailable,
+            }
+            b.inlines.push(anydoc.model.Inline.Image { alt, source })
+        }
+        return .Ok(env)
+    }
+    if local == "a" {
+        let target: Option<anydoc.model.LinkTarget> = match ctx.dom.attr_any(elem, "href") {
+            .Some(href) => env.link_target(href),
+            .None => .None,
+        }
+        let boundary: bool = at_space_boundary(b.inlines.clone(), b.start_boundary)
+        let (content, env2) = inline_children(ctx, move env, mut b, elem, delta, boundary)?
+        match target {
+            .Some(t) => b.inlines.push(anydoc.model.Inline.Link { content, target: t }),
+            .None => b.inlines.append_move(move content),
+        }
+        return .Ok(env2)
+    }
+    let env2: HtmlEnv = walk_children(ctx, move env, mut b, elem, delta)?
+    .Ok(env2)
+}
+
+fn inline_children(
+    ctx: Ctx,
+    move env: HtmlEnv,
+    mut b: Builder,
+    elem: u64,
+    delta: anydoc.shared.delta.StyleDelta,
+    start_boundary: bool,
+) -> Result<(Vec<anydoc.model.Inline>, HtmlEnv), anydoc.error.ConvertError> {
+    let (blocks, env2) = sub_blocks(ctx, move env, elem, delta, start_boundary)?
+    env = env2
+    if blocks.len() == 1u64 {
+        let first: anydoc.model.Block = blocks[0].clone()
+        match first {
+            anydoc.model.Block.Paragraph(inlines) => return .Ok((inlines, env)),
+            _ => {},
+        }
+    }
+    let out: Vec<anydoc.model.Inline> = []
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        if i > 0u64 {
+            out.push(anydoc.model.Inline.LineBreak)
+        }
+        let block: anydoc.model.Block = blocks[i].clone()
+        match block {
+            anydoc.model.Block.Paragraph(inlines) => out.append_move(move inlines),
+            anydoc.model.Block.Heading { content: inlines, .. } => out.append_move(move inlines),
+            other => {
+                let text: str = anydoc.shared.text.collapse_ws(block_text(other))
+                out.push(anydoc.model.Inline.plain(text))
+            },
+        }
+        i = i + 1u64
+    }
+    .Ok((out, env))
+}
+
+/// Ordered/unordered list with `start`, `reversed`, `type`, and per-item
+/// `value`.
+fn parse_list(
+    ctx: Ctx,
+    move env: HtmlEnv,
+    mut b: Builder,
+    elem: u64,
+    delta: anydoc.shared.delta.StyleDelta,
+) -> Result<(Vec<anydoc.model.Block>, HtmlEnv), anydoc.error.ConvertError> {
+    let ordered: bool = ctx.dom.elems[elem].local == "ol"
+    let items: Vec<u64> = []
+    for cid in ctx.dom.child_elems(elem) {
+        if ctx.dom.elems[cid].local == "li" {
+            items.push(cid)
+        }
+    }
+    if items.is_empty() {
+        return .Ok(([], env))
+    }
+    if !ordered {
+        let list_items: Vec<anydoc.model.ListItem> = []
+        for li in items {
+            let (blocks, env2) = sub_blocks(ctx, move env, li, delta, true)?
+            env = env2
+            list_items.push(anydoc.model.ListItem { blocks, marker_label: .None })
+        }
+        let list: anydoc.model.List = anydoc.model.List { marker: anydoc.model.MarkerKind.Bullet, start: 1u64, items: list_items }
+        return .Ok(([anydoc.model.Block.List(list)], env))
+    }
+    let marker: anydoc.model.MarkerKind = match ctx.dom.attr_any(elem, "type") {
+        .Some(t) => {
+            if t == "a" {
+                anydoc.model.MarkerKind.LowerAlpha
+            } else if t == "A" {
+                anydoc.model.MarkerKind.UpperAlpha
+            } else if t == "i" {
+                anydoc.model.MarkerKind.LowerRoman
+            } else if t == "I" {
+                anydoc.model.MarkerKind.UpperRoman
+            } else {
+                anydoc.model.MarkerKind.Decimal
+            }
+        },
+        .None => anydoc.model.MarkerKind.Decimal,
+    }
+    let reversed: bool = ctx.dom.attr_any(elem, "reversed").is_some()
+    let start: i64 = match ctx.dom.attr_any(elem, "start") {
+        .Some(v) => try { std.text.parse_i64(v)? } catch { std.Malformed { .. } => if reversed { items.len().to_i64() } else { 1i64 }, std.Overflow { .. } => if reversed { items.len().to_i64() } else { 1i64 } },
+        .None => if reversed { items.len().to_i64() } else { 1i64 },
+    }
+    let numbers: Vec<i64> = []
+    let next: i64 = start
+    for li in items {
+        match ctx.dom.attr_any(li, "value") {
+            .Some(v) => {
+                let parsed: Option<i64> = try { .Some(std.text.parse_i64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                match parsed {
+                    .Some(n) => next = n,
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        numbers.push(next)
+        next = if reversed { std.i64.saturating_sub(next, 1i64) } else { std.i64.saturating_add(next, 1i64) }
+    }
+    let has_nonpositive: bool = false
+    for n in numbers {
+        if n < 1i64 {
+            has_nonpositive = true
+            break
+        }
+    }
+    if has_nonpositive {
+        let list_items: Vec<anydoc.model.ListItem> = []
+        let i: u64 = 0u64
+        while i < items.len() {
+            let (blocks, env2) = sub_blocks(ctx, move env, items[i], delta, true)?
+            env = env2
+            list_items.push(anydoc.model.ListItem { blocks, marker_label: .Some("${numbers[i]}.") })
+            i = i + 1u64
+        }
+        let list: anydoc.model.List = anydoc.model.List { marker, start: 1u64, items: list_items }
+        return .Ok(([anydoc.model.Block.List(list)], env))
+    }
+    let out: Vec<anydoc.model.Block> = []
+    let current: Option<anydoc.model.List> = .None
+    let last_number: i64 = 0i64
+    let i: u64 = 0u64
+    while i < items.len() {
+        let (blocks, env2) = sub_blocks(ctx, move env, items[i], delta, true)?
+        env = env2
+        let item: anydoc.model.ListItem = anydoc.model.ListItem { blocks, marker_label: .None }
+        let number: i64 = numbers[i]
+        let contiguous: bool = current.is_some() && last_number < std.i64.MAX && last_number + 1i64 == number
+        if !contiguous {
+            match current {
+                .Some(list) => out.push(anydoc.model.Block.List(list)),
+                .None => {},
+            }
+            current = .Some(anydoc.model.List { marker, start: number.to_u64(), items: [] })
+        }
+        match current {
+            .Some(list) => {
+                let items2: Vec<anydoc.model.ListItem> = list.items.clone()
+                items2.push(item)
+                current = .Some(anydoc.model.List { marker: list.marker, start: list.start, items: items2 })
+            },
+            .None => {},
+        }
+        last_number = number
+        i = i + 1u64
+    }
+    match current {
+        .Some(list) => out.push(anydoc.model.Block.List(list)),
+        .None => {},
+    }
+    .Ok((out, env))
+}
+
+fn parse_table(
+    ctx: Ctx,
+    move env: HtmlEnv,
+    mut b: Builder,
+    elem: u64,
+    delta: anydoc.shared.delta.StyleDelta,
+) -> Result<(Option<anydoc.model.Block>, HtmlEnv), anydoc.error.ConvertError> {
+    let row_elems: Vec<(u64, bool, u64)> = []
+    let group: u64 = 0u64
+    let in_implicit_group: bool = false
+    for child in ctx.dom.child_elems(elem) {
+        let cl: str = ctx.dom.elems[child].local.clone()
+        if cl == "thead" || cl == "tbody" || cl == "tfoot" {
+            if in_implicit_group {
+                in_implicit_group = false
+                group = group + 1u64
+            }
+            let in_head: bool = cl == "thead"
+            for tr in ctx.dom.child_elems(child) {
+                if ctx.dom.elems[tr].local == "tr" {
+                    row_elems.push((tr, in_head, group))
+                }
+            }
+            group = group + 1u64
+        } else if cl == "tr" {
+            in_implicit_group = true
+            row_elems.push((child, false, group))
+        }
+    }
+    if row_elems.is_empty() {
+        return .Ok((.None, env))
+    }
+    let group_end: Map<u64, u64> = Map.new<u64, u64>()
+    let i: u64 = 0u64
+    while i < row_elems.len() {
+        group_end.insert(row_elems[i].2, i)
+        i = i + 1u64
+    }
+    let builder: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    let header_rows: u64 = 0u64
+    let i2: u64 = 0u64
+    while i2 < row_elems.len() {
+        let tr: u64 = row_elems[i2].0
+        let in_head: bool = row_elems[i2].1
+        let grp: u64 = row_elems[i2].2
+        builder.next_row()
+        let all_th: bool = true
+        let any_cell: bool = false
+        for cell in ctx.dom.child_elems(tr) {
+            let cl: str = ctx.dom.elems[cell].local.clone()
+            if cl != "td" && cl != "th" {
+                continue
+            }
+            any_cell = true
+            if cl != "th" {
+                all_th = false
+            }
+            let col_span: u32 = match ctx.dom.attr_any(cell, "colspan") {
+                .Some(v) => {
+                    let parsed: Option<u64> = try { .Some(std.text.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                    match parsed {
+                        .Some(n) => {
+                            let c: u64 = if n < 1u64 { 1u64 } else if n > 1000u64 { 1000u64 } else { n }
+                            c.to_u32()
+                        },
+                        .None => 1u32,
+                    }
+                },
+                .None => 1u32,
+            }
+            let row_span: u32 = match ctx.dom.attr_any(cell, "rowspan") {
+                .Some(v) => {
+                    let parsed: Option<u64> = try { .Some(std.text.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                    match parsed {
+                        .Some(0u64) => {
+                            let ge: u64 = match group_end.lookup(grp) { .Some(g) => g, .None => i2 }
+                            (ge - i2 + 1u64).to_u32()
+                        },
+                        .Some(n) => {
+                            let c: u64 = if n < 1u64 { 1u64 } else if n > 65534u64 { 65534u64 } else { n }
+                            c.to_u32()
+                        },
+                        .None => 1u32,
+                    }
+                },
+                .None => 1u32,
+            }
+            let (blocks, env2) = sub_blocks(ctx, move env, cell, delta, true)?
+            env = env2
+            let placed: anydoc.model.Cell = anydoc.model.Cell.spanning(blocks, col_span, row_span)
+            builder.place(move placed)?
+        }
+        if i2 == header_rows && (in_head || (all_th && any_cell)) {
+            header_rows = header_rows + 1u64
+        }
+        i2 = i2 + 1u64
+    }
+    let table: anydoc.model.Table = anydoc.model.GridBuilder.finish(move builder, anydoc.model.TableKind.Data)
+    if table.grid.is_empty() {
+        return .Ok((.None, env))
+    }
+    table.header_rows = anydoc.shared.header.resolve_header_rows(table.clone(), header_rows)
+    .Ok((.Some(anydoc.model.Block.Table(table)), env))
+}
+
+fn merge_inline_tag(dom: anydoc.package.xml.Dom, elem: u64, delta_in: anydoc.shared.delta.StyleDelta) -> anydoc.shared.delta.StyleDelta {
+    let delta: anydoc.shared.delta.StyleDelta = delta_in
+    let local: str = dom.elems[elem].local.clone()
+    if local == "b" || local == "strong" {
+        delta.bold = .Some(true)
+    } else if local == "i" || local == "em" || local == "cite" || local == "dfn" || local == "var" {
+        delta.italic = .Some(true)
+    } else if local == "s" || local == "del" || local == "strike" {
+        delta.strike = .Some(true)
+    } else if local == "code" || local == "kbd" || local == "samp" || local == "tt" {
+        delta.code = .Some(true)
+    }
+    delta
+}
+
+fn block_text(move block: anydoc.model.Block) -> str {
+    match block {
+        anydoc.model.Block.Paragraph(i) => anydoc.model.inlines_to_plain_text(i),
+        anydoc.model.Block.Heading { content: i, .. } => anydoc.model.inlines_to_plain_text(i),
+        anydoc.model.Block.List(list) => {
+            let parts: Vec<str> = []
+            let items: Vec<anydoc.model.ListItem> = list.items.clone()
+            for it in move items {
+                let bs: Vec<anydoc.model.Block> = it.blocks.clone()
+                for b in move bs {
+                    parts.push(block_text(move b))
+                }
+            }
+            std.text.join(parts, " ")
+        },
+        anydoc.model.Block.BlockQuote(blocks) => {
+            let parts: Vec<str> = []
+            let bs: Vec<anydoc.model.Block> = blocks.clone()
+            for b in move bs {
+                parts.push(block_text(move b))
+            }
+            std.text.join(parts, " ")
+        },
+        anydoc.model.Block.CodeBlock { text, .. } => text,
+        anydoc.model.Block.Math(text) => text,
+        anydoc.model.Block.Table(table) => {
+            let parts: Vec<str> = []
+            let grid: Vec<Vec<anydoc.model.CellSlot>> = table.grid.clone()
+            for row in move grid {
+                for slot in move row {
+                    match slot {
+                        anydoc.model.CellSlot.Origin(cell) => {
+                            let inner: Vec<str> = []
+                            let bs: Vec<anydoc.model.Block> = cell.blocks.clone()
+                            for b in move bs {
+                                inner.push(block_text(move b))
+                            }
+                            parts.push(std.text.join(inner, " "))
+                        },
+                        anydoc.model.CellSlot.Covered { .. } => {},
+                    }
+                }
+            }
+            std.text.join(parts, " ")
+        },
+        anydoc.model.Block.Rule => "",
+    }
+}
+
+/// Elements that only group other content, walked through transparently.
+fn is_container_tag(name: str) -> bool {
+    name == "div" || name == "section" || name == "article" || name == "aside" || name == "main" || name == "nav" || name == "header" || name == "footer" || name == "figure" || name == "figcaption" || name == "center" || name == "details" || name == "summary" || name == "li" || name == "dl" || name == "dt" || name == "dd" || name == "body"
+}
+
+fn is_block_tag(name: str) -> bool {
+    is_container_tag(name) || name == "p" || name == "ul" || name == "ol" || name == "table" || name == "blockquote" || name == "pre" || name == "hr" || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+}
+
+fn has_block_children(dom: anydoc.package.xml.Dom, elem: u64) -> bool {
+    for cid in dom.child_elems(elem) {
+        if is_block_tag(dom.elems[cid].local.clone()) {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,9 @@
+.blood/
+/anydoc
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

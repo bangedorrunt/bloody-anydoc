@@ -1,0 +1,837 @@
+namespace anydoc.package.xml
+
+// Namespace-aware DOM over XML bytes. Element and attribute names carry
+// their resolved namespace URI; depth and node caps are enforced during
+// parsing; recoverable malformations (unclosed or mismatched tags) are
+// repaired deliberately.
+
+/// Well-known namespace URIs.
+pub const NS_W: str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+pub const NS_R: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+pub const NS_A: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+pub const NS_PIC: str = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+pub const NS_WP: str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+pub const NS_MC: str = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+pub const NS_CHART: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+pub const NS_DGM: str = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+pub const NS_P: str = "http://schemas.openxmlformats.org/presentationml/2006/main"
+pub const NS_SML: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+pub const NS_PKG_RELS: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+pub const NS_OFFICE: str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+pub const NS_TEXT: str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+pub const NS_TABLE: str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+pub const NS_DRAW: str = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+pub const NS_STYLE: str = "urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+pub const NS_FO: str = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+pub const NS_PRESENTATION: str = "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
+pub const NS_MANIFEST: str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"
+pub const NS_XLINK: str = "http://www.w3.org/1999/xlink"
+pub const NS_XML: str = "http://www.w3.org/XML/1998/namespace"
+pub const NS_SVG_COMPAT: str = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+pub const NS_FORM: str = "urn:oasis:names:tc:opendocument:xmlns:form:1.0"
+pub const NS_VML: str = "urn:schemas-microsoft-com:vml"
+pub const NS_O_VML: str = "urn:schemas-microsoft-com:office:office"
+pub const NS_X_VML: str = "urn:schemas-microsoft-com:office:excel"
+pub const NS_WPS: str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+pub const NS_WPG: str = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
+pub const NS_A14: str = "http://schemas.microsoft.com/office/drawing/2010/main"
+pub const NS_M: str = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+pub const NS_MATHML: str = "http://www.w3.org/1998/Math/MathML"
+
+pub struct Attr {
+    pub ns: Option<str>
+    pub local: str
+    pub value: str
+}
+
+pub enum Child {
+    Elem(u64)
+    Text(str)
+}
+
+pub struct DomElem {
+    pub ns: Option<str>
+    pub local: str
+    pub attrs: Vec<Attr>
+    pub children: Vec<Child>
+}
+
+/// Arena DOM; element 0 is the synthetic root containing top-level nodes.
+pub struct Dom {
+    pub elems: Vec<DomElem>
+}
+
+pub fn Dom.is(dom: Dom, id: u64, ns: str, local: str) -> bool {
+    let e: DomElem = dom.elems[id].clone()
+    if e.local != local {
+        return false
+    }
+    match e.ns {
+        .Some(n) => n == ns,
+        .None => false,
+    }
+}
+
+/// Same-vocabulary attribute lookup: the qualified attribute wins, and an
+/// explicitly unqualified one with the same local name is accepted.
+pub fn Dom.attr(dom: Dom, id: u64, ns: str, local: str) -> Option<str> {
+    match dom.attr_qualified(id, ns, local) {
+        .Some(v) => .Some(v),
+        .None => dom.attr_unqualified(id, local),
+    }
+}
+
+pub fn Dom.attr_qualified(dom: Dom, id: u64, ns: str, local: str) -> Option<str> {
+    for a in dom.elems[id].attrs {
+        if a.local == local {
+            match a.ns {
+                .Some(n) => {
+                    if n == ns {
+                        return .Some(a.value.clone())
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    .None
+}
+
+pub fn Dom.attr_unqualified(dom: Dom, id: u64, local: str) -> Option<str> {
+    for a in dom.elems[id].attrs {
+        if a.local == local {
+            match a.ns {
+                .None => return .Some(a.value.clone()),
+                .Some(_) => {},
+            }
+        }
+    }
+    .None
+}
+
+/// Attribute by local name regardless of namespace.
+pub fn Dom.attr_any(dom: Dom, id: u64, local: str) -> Option<str> {
+    for a in dom.elems[id].attrs {
+        if a.local == local {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Dom.child_elems(dom: Dom, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in dom.elems[id].children {
+        match c {
+            Child.Elem(eid) => out.push(eid),
+            Child.Text(_) => {},
+        }
+    }
+    out
+}
+
+pub fn Dom.find(dom: Dom, id: u64, ns: str, local: str) -> Option<u64> {
+    for cid in dom.child_elems(id) {
+        if dom.is(cid, ns, local) {
+            return .Some(cid)
+        }
+    }
+    .None
+}
+
+pub fn Dom.find_all(dom: Dom, id: u64, ns: str, local: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for cid in dom.child_elems(id) {
+        if dom.is(cid, ns, local) {
+            out.push(cid)
+        }
+    }
+    out
+}
+
+/// All descendant elements, depth-first in document order.
+pub fn Dom.descendant_elems(dom: Dom, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = []
+    let kids: Vec<u64> = dom.child_elems(id)
+    let i: u64 = kids.len()
+    while i > 0u64 {
+        stack.push(kids[i - 1u64])
+        i = i - 1u64
+    }
+    while !stack.is_empty() {
+        let cur: u64 = stack.pop() ?? 0u64
+        out.push(cur)
+        let ck: Vec<u64> = dom.child_elems(cur)
+        let j: u64 = ck.len()
+        while j > 0u64 {
+            stack.push(ck[j - 1u64])
+            j = j - 1u64
+        }
+    }
+    out
+}
+
+pub fn Dom.first_descendant(dom: Dom, id: u64, ns: str, local: str) -> Option<u64> {
+    for d in dom.descendant_elems(id) {
+        if dom.is(d, ns, local) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+pub fn Dom.descendants(dom: Dom, id: u64, ns: str, local: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for d in dom.descendant_elems(id) {
+        if dom.is(d, ns, local) {
+            out.push(d)
+        }
+    }
+    out
+}
+
+pub fn Dom.descendants_any(dom: Dom, id: u64, local: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for d in dom.descendant_elems(id) {
+        if dom.elems[d].local == local {
+            out.push(d)
+        }
+    }
+    out
+}
+
+/// Concatenated text of all descendant text nodes.
+pub fn Dom.text(dom: Dom, id: u64) -> str {
+    let out: str = ""
+    let stack: Vec<Child> = []
+    let kids: Vec<Child> = dom.elems[id].children.clone()
+    let i: u64 = kids.len()
+    while i > 0u64 {
+        stack.push(kids[i - 1u64].clone())
+        i = i - 1u64
+    }
+    while !stack.is_empty() {
+        let cur: Child = stack.pop() ?? Child.Text("")
+        match cur {
+            Child.Text(t) => out.push(t),
+            Child.Elem(eid) => {
+                let ck: Vec<Child> = dom.elems[eid].children.clone()
+                let j: u64 = ck.len()
+                while j > 0u64 {
+                    stack.push(ck[j - 1u64].clone())
+                    j = j - 1u64
+                }
+            },
+        }
+    }
+    out
+}
+
+/// ISO/IEC 29500 Strict namespace and relationship-type URIs normalize to
+/// the Transitional family.
+pub fn normalize_ooxml_uri(uri: str) -> Option<str> {
+    let prefix: str = "http://purl.oclc.org/ooxml/"
+    if !uri.starts_with(prefix) {
+        return .None
+    }
+    let rest: view str = uri[prefix.len()..]
+    let slash: u64 = try { rest.find("/")? } catch { NotFound => return .None }
+    let famv: view str = rest[0u64..slash]
+    let tailv: view str = rest[slash + 1u64..]
+    let family: str = famv.to_owned()
+    let tail: str = tailv.to_owned()
+    .Some("http://schemas.openxmlformats.org/${family}/2006/${tail}")
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn starts_with_at(s: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > s.len() {
+        return false
+    }
+    std.text.matches_at(s, at, pat)
+}
+
+fn find_from(s: str, pat: str, from: u64) -> Option<u64> {
+    if from > s.len() {
+        return .None
+    }
+    let r: Option<u64> = try { .Some(s.find_from(pat, from)?) } catch { NotFound => .None }
+    r
+}
+
+fn find_byte_from(s: str, b: u8, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == b {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Transcode an XML part to UTF-8 based on its BOM or encoding declaration.
+fn to_utf8(bytes: Vec<u8>) -> str {
+    if bytes.len() >= 2u64 && bytes[0] == 255u8 && bytes[1] == 254u8 {
+        let units: Vec<u16> = []
+        let i: u64 = 2u64
+        while i + 1u64 < bytes.len() {
+            units.push(bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u8))
+            i = i + 2u64
+        }
+        return std.utf16.utf16_to_utf8_lossy(units.view_of())
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 254u8 && bytes[1] == 255u8 {
+        let units: Vec<u16> = []
+        let i: u64 = 2u64
+        while i + 1u64 < bytes.len() {
+            units.push((bytes[i].to_u16() << 8u8) | bytes[i + 1u64].to_u16())
+            i = i + 2u64
+        }
+        return std.utf16.utf16_to_utf8_lossy(units.view_of())
+    }
+    if bytes.len() >= 3u64 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 {
+        return std.text.from_utf8_lossy(bytes.view_of()[3u64..])
+    }
+    let head_len: u64 = if bytes.len() < 200u64 { bytes.len() } else { 200u64 }
+    let head: str = std.text.from_utf8_lossy(bytes.view_of()[0u64..head_len])
+    match declared_encoding(head) {
+        .Some(label) => {
+            let lower: str = std.text.ascii_lower_str(label)
+            if lower == "windows-1252" || lower == "iso-8859-1" || lower == "latin1" || lower == "cp1252" {
+                return std.text.from_windows_1252(bytes.view_of())
+            }
+            std.text.from_utf8_lossy(bytes.view_of())
+        },
+        .None => std.text.from_utf8_lossy(bytes.view_of()),
+    }
+}
+
+fn declared_encoding(head: str) -> Option<str> {
+    let idx: u64 = try { head.find("encoding")? } catch { NotFound => return .None }
+    let rest: view str = head[idx + 8u64..]
+    let trimmed: view str = rest.trim_start_view()
+    if !trimmed.starts_with("=") {
+        return .None
+    }
+    let after_eq: view str = trimmed[1u64..]
+    let after: view str = after_eq.trim_start_view()
+    if after.is_empty() {
+        return .None
+    }
+    let q: u8 = after.byte(0u64)
+    if q != 34u8 && q != 39u8 {
+        return .None
+    }
+    let body: view str = after[1u64..]
+    let end: u64 = try { body.find(if q == 34u8 { "\"" } else { "'" })? } catch { NotFound => return .None }
+    let val: view str = body[0u64..end]
+    .Some(val.to_owned())
+}
+
+fn hex_val(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 97u8).to_u32() + 10u32
+    } else {
+        (b - 65u8).to_u32() + 10u32
+    }
+}
+
+fn resolve_entity(name: str) -> Option<str> {
+    if name.starts_with("#") {
+        let num: view str = name[1u64..]
+        let code: u32 = if num.starts_with("x") || num.starts_with("X") {
+            let hex: view str = num[1u64..]
+            if hex.is_empty() {
+                return .None
+            }
+            let v: u32 = 0u32
+            for c in hex.chars() {
+                if c > 127u32 || !std.text.is_ascii_hexdigit(c.to_u8()) {
+                    return .None
+                }
+                v = v * 16u32 + hex_val(c.to_u8())
+            }
+            v
+        } else {
+            if num.is_empty() {
+                return .None
+            }
+            let v: u32 = 0u32
+            for c in num.chars() {
+                if c < 48u32 || c > 57u32 {
+                    return .None
+                }
+                v = v * 10u32 + (c - 48u32)
+            }
+            v
+        }
+        if code >= 1114112u32 || (code >= 55296u32 && code <= 57343u32) {
+            return .None
+        }
+        return .Some(std.text.from_scalar(code))
+    }
+    let ch: str = match name {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "apos" => "'",
+        "quot" => "\"",
+        "nbsp" => "\u{a0}",
+        "shy" => "\u{ad}",
+        "mdash" => "\u{2014}",
+        "ndash" => "\u{2013}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "ldquo" => "\u{201c}",
+        "rdquo" => "\u{201d}",
+        "hellip" => "\u{2026}",
+        "copy" => "\u{a9}",
+        "reg" => "\u{ae}",
+        "trade" => "\u{2122}",
+        "deg" => "\u{b0}",
+        "middot" => "\u{b7}",
+        "bull" => "\u{2022}",
+        "sect" => "\u{a7}",
+        "para" => "\u{b6}",
+        "laquo" => "\u{ab}",
+        "raquo" => "\u{bb}",
+        "times" => "\u{d7}",
+        "divide" => "\u{f7}",
+        "plusmn" => "\u{b1}",
+        "frac12" => "\u{bd}",
+        "frac14" => "\u{bc}",
+        "eacute" => "\u{e9}",
+        "egrave" => "\u{e8}",
+        "agrave" => "\u{e0}",
+        "ccedil" => "\u{e7}",
+        "uuml" => "\u{fc}",
+        "ouml" => "\u{f6}",
+        "auml" => "\u{e4}",
+        "szlig" => "\u{df}",
+        "aring" => "\u{e5}",
+        "oslash" => "\u{f8}",
+        "aelig" => "\u{e6}",
+        "euro" => "\u{20ac}",
+        "pound" => "\u{a3}",
+        "yen" => "\u{a5}",
+        "cent" => "\u{a2}",
+        _ => return .None,
+    };
+    .Some(ch)
+}
+
+/// Decode XML entities in a text slice.
+fn decode_entities(raw: view str) -> str {
+    if !raw.contains("&") {
+        return raw.to_owned()
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 38u8 {
+            match find_byte_from(raw, 59u8, i + 1u64) {
+                .Some(semi) => {
+                    if semi - i <= 40u64 {
+                        let namev: view str = raw[i + 1u64..semi]
+                        let name: str = namev.to_owned()
+                        match resolve_entity(name) {
+                            .Some(rep) => {
+                                out.push(rep)
+                                i = semi + 1u64
+                                continue
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        let start: u64 = i
+        i = i + 1u64
+        while i < raw.len() && raw.byte(i) != 38u8 {
+            i = i + 1u64
+        }
+        let seg: view str = raw[start..i]
+        out.push(seg)
+    }
+    out
+}
+
+struct RawAttr {
+    name: str
+    value: str
+}
+
+fn split_qname(name: str) -> (Option<str>, str) {
+    let colon: u64 = try { name.find(":")? } catch { NotFound => return (.None, name.clone()) }
+    let pv: view str = name[0u64..colon]
+    let lv: view str = name[colon + 1u64..]
+    (Option.Some(pv.to_owned()), lv.to_owned())
+}
+
+fn resolve_prefix(scopes: Vec<Map<str, str>>, scope_id: u64, prefix: str) -> Option<str> {
+    let scope: Map<str, str> = scopes[scope_id].clone()
+    match scope.lookup(prefix) {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+fn resolve_elem_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (Option<str>, str) {
+    let colon: u64 = try { name.find(":")? } catch { NotFound => {
+        let scope: Map<str, str> = scopes[scope_id].clone()
+        let ns: Option<str> = match scope.lookup("") {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        }
+        return (ns, name.clone())
+    } }
+    let pv: view str = name[0u64..colon]
+    let lv: view str = name[colon + 1u64..]
+    let prefix: str = pv.to_owned()
+    let local: str = lv.to_owned()
+    let scope: Map<str, str> = scopes[scope_id].clone()
+    let ns: Option<str> = match scope.lookup(prefix) {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    (ns, local)
+}
+
+fn resolve_attr_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (Option<str>, str) {
+    let colon: u64 = try { name.find(":")? } catch { NotFound => return (.None, name.clone()) }
+    let pv: view str = name[0u64..colon]
+    let lv: view str = name[colon + 1u64..]
+    let prefix: str = pv.to_owned()
+    let local: str = lv.to_owned()
+    let scope: Map<str, str> = scopes[scope_id].clone()
+    let ns: Option<str> = match scope.lookup(prefix) {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    (ns, local)
+}
+
+fn bump_nodes(nodes: u64) -> Result<u64, anydoc.error.ConvertError> {
+    let n: u64 = nodes + 1u64
+    if n > anydoc.package.limits.MAX_XML_NODES {
+        return .Err(anydoc.error.ConvertError.ResourceLimit {
+            limit: "max_xml_nodes",
+            detail: "part exceeds ${anydoc.package.limits.MAX_XML_NODES} xml nodes",
+        })
+    }
+    .Ok(n)
+}
+
+fn push_text(mut dom: Dom, parent: u64, text: str) {
+    let kids: Vec<Child> = dom.elems[parent].children.clone()
+    if !kids.is_empty() {
+        let last_idx: u64 = kids.len() - 1u64
+        match kids[last_idx] {
+            Child.Text(prev) => {
+                let merged: str = "${prev}${text}"
+                dom.elems[parent].children[last_idx] = Child.Text(merged)
+                return
+            },
+            Child.Elem(_) => {},
+        }
+    }
+    dom.elems[parent].children.push(Child.Text(text.clone()))
+}
+
+/// Parse an XML part into a synthetic root element containing the top-level
+/// nodes.
+pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
+    let s: str = to_utf8(bytes)
+    let dom: Dom = Dom { elems: [DomElem { ns: .None, local: "", attrs: [], children: [] }] }
+    let scopes: Vec<Map<str, str>> = [Map.new<str, str>()]
+    let scope_ids: Vec<u64> = [0u64]
+    let stack: Vec<u64> = [0u64]
+    let nodes: u64 = 0u64
+    let recovered: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) != 60u8 {
+            let next_lt: u64 = match find_byte_from(s, 60u8, i) {
+                .Some(p) => p,
+                .None => s.len(),
+            }
+            let raw: view str = s[i..next_lt]
+            let text: str = decode_entities(raw)
+            if !text.is_empty() {
+                nodes = bump_nodes(nodes)?
+                let parent: u64 = stack[stack.len() - 1u64]
+                push_text(mut dom, parent, text)
+            }
+            i = next_lt
+            continue
+        }
+        if starts_with_at(s, i, "<!--") {
+            match find_from(s, "-->", i + 4u64) {
+                .Some(p) => i = p + 3u64,
+                .None => i = s.len(),
+            }
+            continue
+        }
+        if starts_with_at(s, i, "<![CDATA[") {
+            let body_start: u64 = i + 9u64
+            let end: u64 = match find_from(s, "]]>", body_start) {
+                .Some(p) => p,
+                .None => s.len(),
+            }
+            let rawv: view str = s[body_start..end]
+            let text: str = rawv.to_owned()
+            if !text.is_empty() {
+                nodes = bump_nodes(nodes)?
+                let parent: u64 = stack[stack.len() - 1u64]
+                push_text(mut dom, parent, text)
+            }
+            i = if end < s.len() { end + 3u64 } else { s.len() }
+            continue
+        }
+        if starts_with_at(s, i, "<?") {
+            match find_from(s, "?>", i + 2u64) {
+                .Some(p) => i = p + 2u64,
+                .None => i = s.len(),
+            }
+            continue
+        }
+        if starts_with_at(s, i, "<!") {
+            let j: u64 = i + 2u64
+            let bracket: u64 = 0u64
+            while j < s.len() {
+                let b: u8 = s.byte(j)
+                if b == 91u8 {
+                    bracket = bracket + 1u64
+                } else if b == 93u8 && bracket > 0u64 {
+                    bracket = bracket - 1u64
+                } else if b == 62u8 && bracket == 0u64 {
+                    j = j + 1u64
+                    break
+                }
+                j = j + 1u64
+            }
+            i = j
+            continue
+        }
+        if starts_with_at(s, i, "</") {
+            let j: u64 = i + 2u64
+            while j < s.len() && s.byte(j) != 62u8 {
+                j = j + 1u64
+            }
+            let namev: view str = s[i + 2u64..j]
+            let name: str = namev.trim()
+            let end_local: str = match split_qname(name) {
+                (_, l) => l,
+            }
+            if stack.len() > 1u64 {
+                let popped: u64 = stack.pop() ?? 0u64
+                if dom.elems[popped].local != end_local {
+                    recovered = true
+                }
+            } else {
+                recovered = true
+            }
+            i = if j < s.len() { j + 1u64 } else { s.len() }
+            continue
+        }
+        // Start or empty tag.
+        let j: u64 = i + 1u64
+        let name_start: u64 = j
+        while j < s.len() {
+            let b: u8 = s.byte(j)
+            if is_ws(b) || b == 47u8 || b == 62u8 {
+                break
+            }
+            j = j + 1u64
+        }
+        let namev: view str = s[name_start..j]
+        let tag_name: str = namev.to_owned()
+        let raw_attrs: Vec<RawAttr> = []
+        let self_closing: bool = false
+        let closed: bool = false
+        while j < s.len() {
+            while j < s.len() && is_ws(s.byte(j)) {
+                j = j + 1u64
+            }
+            if j >= s.len() {
+                break
+            }
+            let b: u8 = s.byte(j)
+            if b == 62u8 {
+                j = j + 1u64
+                closed = true
+                break
+            }
+            if b == 47u8 {
+                if j + 1u64 < s.len() && s.byte(j + 1u64) == 62u8 {
+                    self_closing = true
+                    j = j + 2u64
+                    closed = true
+                    break
+                }
+                j = j + 1u64
+                continue
+            }
+            let an_start: u64 = j
+            while j < s.len() {
+                let ab: u8 = s.byte(j)
+                if is_ws(ab) || ab == 61u8 || ab == 62u8 || ab == 47u8 {
+                    break
+                }
+                j = j + 1u64
+            }
+            let anv: view str = s[an_start..j]
+            let aname: str = anv.to_owned()
+            while j < s.len() && is_ws(s.byte(j)) {
+                j = j + 1u64
+            }
+            let aval: str = ""
+            if j < s.len() && s.byte(j) == 61u8 {
+                j = j + 1u64
+                while j < s.len() && is_ws(s.byte(j)) {
+                    j = j + 1u64
+                }
+                if j < s.len() {
+                    let q: u8 = s.byte(j)
+                    if q == 34u8 || q == 39u8 {
+                        j = j + 1u64
+                        let vstart: u64 = j
+                        while j < s.len() && s.byte(j) != q {
+                            j = j + 1u64
+                        }
+                        let vv: view str = s[vstart..j]
+                        aval = decode_entities(vv)
+                        if j < s.len() {
+                            j = j + 1u64
+                        }
+                    }
+                }
+            }
+            if !aname.is_empty() {
+                raw_attrs.push(RawAttr { name: aname, value: aval })
+            }
+        }
+        if !closed {
+            // Truncated tag: stop parsing.
+            break
+        }
+        // Build namespace scope for this element.
+        let parent_scope: u64 = scope_ids[scope_ids.len() - 1u64]
+        let has_ns_decl: bool = false
+        for ra in raw_attrs {
+            if ra.name == "xmlns" || ra.name.starts_with("xmlns:") {
+                has_ns_decl = true
+            }
+        }
+        let my_scope: u64 = if has_ns_decl {
+            let base: Map<str, str> = scopes[parent_scope].clone()
+            let new_scope: Map<str, str> = Map.new<str, str>()
+            for (k, v) in base.into_entries() {
+                new_scope.insert(k.clone(), v.clone())
+            }
+            for ra in raw_attrs {
+                if ra.name == "xmlns" {
+                    new_scope.insert("", ra.value.clone())
+                } else if ra.name.starts_with("xmlns:") {
+                    let pv: view str = ra.name[6u64..]
+                    let p: str = pv.to_owned()
+                    new_scope.insert(p, ra.value.clone())
+                }
+            }
+            scopes.push(new_scope)
+            scopes.len() - 1u64
+        } else {
+            parent_scope
+        }
+        let (raw_ns, local) = resolve_elem_name(scopes, my_scope, tag_name)
+        let ns: Option<str> = match raw_ns {
+            .Some(u) => match normalize_ooxml_uri(u) {
+                .Some(n) => .Some(n),
+                .None => .Some(u),
+            },
+            .None => .None,
+        }
+        let attrs: Vec<Attr> = []
+        for ra in raw_attrs {
+            if ra.name == "xmlns" || ra.name.starts_with("xmlns:") {
+                continue
+            }
+            let (ans_raw, alocal) = resolve_attr_name(scopes, my_scope, ra.name)
+            let ans: Option<str> = match ans_raw {
+                .Some(u) => match normalize_ooxml_uri(u) {
+                    .Some(n) => .Some(n),
+                    .None => .Some(u),
+                },
+                .None => .None,
+            }
+            attrs.push(Attr { ns: ans, local: alocal, value: ra.value.clone() })
+        }
+        // Resolve mc:Choice/@Requires prefixes in this element's lexical scope.
+        let is_mc_choice: bool = false
+        match ns {
+            .Some(n) => {
+                if n == NS_MC && local == "Choice" {
+                    is_mc_choice = true
+                }
+            },
+            .None => {},
+        }
+        if is_mc_choice {
+            let idx: u64 = 0u64
+            while idx < attrs.len() {
+                if attrs[idx].local == "Requires" {
+                    let parts: Vec<str> = attrs[idx].value.split_whitespace()
+                    let resolved_parts: Vec<str> = []
+                    for p in parts {
+                        let probe: str = "${p}:x"
+                        let (rns, _) = resolve_elem_name(scopes, my_scope, probe)
+                        match rns {
+                            .Some(u) => match normalize_ooxml_uri(u) {
+                                .Some(n) => resolved_parts.push(n),
+                                .None => resolved_parts.push(u),
+                            },
+                            .None => resolved_parts.push(p.clone()),
+                        }
+                    }
+                    attrs[idx].value = std.text.join(resolved_parts, " ")
+                }
+                idx = idx + 1u64
+            }
+        }
+        if !self_closing {
+            if stack.len() - 1u64 >= anydoc.package.limits.MAX_XML_DEPTH {
+                return .Err(anydoc.error.ConvertError.ResourceLimit {
+                    limit: "max_xml_depth",
+                    detail: "element nesting exceeds ${anydoc.package.limits.MAX_XML_DEPTH}",
+                })
+            }
+        }
+        nodes = bump_nodes(nodes)?
+        let eid: u64 = dom.elems.len()
+        dom.elems.push(DomElem { ns, local, attrs, children: [] })
+        let parent: u64 = stack[stack.len() - 1u64]
+        dom.elems[parent].children.push(Child.Elem(eid))
+        if !self_closing {
+            stack.push(eid)
+            scope_ids.push(my_scope)
+        }
+        i = j
+    }
+    if stack.len() > 1u64 {
+        recovered = true
+    }
+    if recovered {
+        // Recovery is logged in the Rust reference; behavior is unchanged.
+    }
+    .Ok(dom)
+}

@@ -1,0 +1,20 @@
+namespace anydoc.formats.parse
+
+// One frontend per input format; each parses bytes into the document model.
+
+pub fn parse(bytes: Vec<u8>, format: anydoc.Format) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    match format {
+        anydoc.Format.Csv => anydoc.formats.csv.parse(bytes),
+        anydoc.Format.Epub => anydoc.formats.epub.parse(bytes),
+        anydoc.Format.Pdf => .Err(anydoc.error.ConvertError.Unsupported("PDF converts directly to Markdown; use to_markdown or to_markdown_bytes")),
+        anydoc.Format.Docx => .Err(anydoc.error.ConvertError.Unsupported("docx parser is not ported yet")),
+        anydoc.Format.Odt => .Err(anydoc.error.ConvertError.Unsupported("odt parser is not ported yet")),
+        anydoc.Format.Ods => .Err(anydoc.error.ConvertError.Unsupported("ods parser is not ported yet")),
+        anydoc.Format.Odp => .Err(anydoc.error.ConvertError.Unsupported("odp parser is not ported yet")),
+        anydoc.Format.Pptx => .Err(anydoc.error.ConvertError.Unsupported("pptx parser is not ported yet")),
+        anydoc.Format.Rtf => .Err(anydoc.error.ConvertError.Unsupported("rtf parser is not ported yet")),
+        anydoc.Format.Doc => .Err(anydoc.error.ConvertError.Unsupported("doc parser is not ported yet")),
+        anydoc.Format.Ppt => .Err(anydoc.error.ConvertError.Unsupported("ppt parser is not ported yet")),
+        anydoc.Format.Excel => .Err(anydoc.error.ConvertError.Unsupported("excel parser is not ported yet")),
+    }
+}

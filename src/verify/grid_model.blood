@@ -1,0 +1,720 @@
+namespace anydoc.verify.grid_model
+
+// Abstract state of the table GridBuilder protocol: rows, a 4x4 grid of
+// origin/covered cells, pending covered positions, expansion budget, and the
+// exactly-once grid invariant. The model is bounded to 4x4 cells and a budget
+// of 8 expansion positions so exhaustive exploration stays small.
+
+const MAX_ROWS: u8 = 3u8
+const MAX_COLS: u8 = 3u8
+const BUDGET: u8 = 4u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct GridState {
+    pub rows: u8
+    pub lens: [u8; 4]
+    pub cells: [u8; 16]
+    pub pending: [u8; 16]
+    pub expansion: u8
+    pub phase: u8
+    pub placed: u8
+    pub covered: u8
+    pub ok: bool
+    pub budget_ok: bool
+    pub spans_ok: bool
+    pub trimmed: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum GridAct {
+    NextRow
+    Place { col_span: u8, row_span: u8 }
+    Covered
+    Finish
+}
+
+/// `bug` 0 honest; 1 skip_pending consumes only one pending slot;
+/// 2 ignores the expansion budget; 3 skips trailing-row trimming;
+/// 4 skips span clamping; 5 skips pending materialization in finish.
+@derive(Copy)
+pub struct GridModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> GridState {
+    GridState {
+        rows: 0u8,
+        lens: [0u8; 4],
+        cells: [0u8; 16],
+        pending: [0u8; 16],
+        expansion: 0u8,
+        phase: 0u8,
+        placed: 0u8,
+        covered: 0u8,
+        ok: true,
+        budget_ok: true,
+        spans_ok: true,
+        trimmed: true,
+    }
+}
+
+fn action_name(a: GridAct) -> str {
+    match a {
+        GridAct.NextRow => "next-row",
+        GridAct.Place { col_span, row_span } => "place ${col_span}x${row_span}",
+        GridAct.Covered => "covered",
+        GridAct.Finish => "finish",
+    }
+}
+
+impl verify.Named<GridAct> for GridModel {
+    fn action_name(_m: Self, a: GridAct) -> str { action_name(a) }
+}
+
+fn origin_val(cs: u8, rs: u8) -> u8 {
+    1u8 + (cs - 1u8) + (rs - 1u8) * 3u8
+}
+
+fn val_cs(v: u8) -> u8 {
+    ((v - 1u8) % 3u8) + 1u8
+}
+
+fn val_rs(v: u8) -> u8 {
+    ((v - 1u8) / 3u8) + 1u8
+}
+
+fn idx(r: u8, c: u8) -> u8 {
+    r * 4u8 + c
+}
+
+/// Compute the column the next placement lands on after skipping pending
+/// covered positions at the cursor.
+fn next_col(s: GridState) -> u8 {
+    let row: u8 = s.rows - 1u8
+    let col: u8 = s.lens[row]
+    let c: u8 = col
+    while c < 4u8 && s.pending[idx(row, c)] != 0u8 {
+        c = c + 1u8
+    }
+    c
+}
+
+fn check_grid(rows: u8, lens: [u8; 4], cells: [u8; 16]) -> (bool, bool) {
+    let spans_ok: bool = true
+    let r: u8 = 0u8
+    while r < rows {
+        let c: u8 = 0u8
+        while c < lens[r] {
+            let v: u8 = cells[idx(r, c)]
+            if v == 0u8 {
+                // empty origin (stray covered or gap fill)
+            } else if v >= 1u8 && v <= 9u8 {
+                let cs: u8 = val_cs(v)
+                let rs: u8 = val_rs(v)
+                let dr: u8 = 0u8
+                while dr < rs {
+                    let dc: u8 = 0u8
+                    while dc < cs {
+                        if !(dr == 0u8 && dc == 0u8) {
+                            let rr: u8 = r + dr
+                            let cc: u8 = c + dc
+                            if rr >= rows || cc >= lens[rr] {
+                                spans_ok = false
+                            } else {
+                                let vv: u8 = cells[idx(rr, cc)]
+                                if vv < 10u8 || vv != 10u8 + idx(r, c) {
+                                    spans_ok = false
+                                }
+                            }
+                        }
+                        dc = dc + 1u8
+                    }
+                    dr = dr + 1u8
+                }
+            } else if v >= 10u8 {
+                let oi: u8 = v - 10u8
+                let orow: u8 = oi / 4u8
+                let ocol: u8 = oi % 4u8
+                if orow >= rows || ocol >= lens[orow] {
+                    spans_ok = false
+                } else {
+                    let ov: u8 = cells[idx(orow, ocol)]
+                    if ov < 1u8 || ov > 9u8 {
+                        spans_ok = false
+                    } else {
+                        let ocs: u8 = val_cs(ov)
+                        let ors: u8 = val_rs(ov)
+                        if !(r >= orow && r < orow + ors && c >= ocol && c < ocol + ocs) {
+                            spans_ok = false
+                        }
+                    }
+                }
+            }
+            c = c + 1u8
+        }
+        r = r + 1u8
+    }
+    let trimmed: bool = true
+    if rows > 0u8 {
+        let last: u8 = rows - 1u8
+        let any: bool = false
+        let c2: u8 = 0u8
+        while c2 < lens[last] {
+            let v2: u8 = cells[idx(last, c2)]
+            if v2 >= 1u8 && v2 <= 9u8 {
+                any = true
+                break
+            }
+            c2 = c2 + 1u8
+        }
+        if !any {
+            trimmed = false
+        }
+    }
+    (spans_ok, trimmed)
+}
+
+fn model_step(m: GridModel, s: GridState, a: GridAct) -> Option<GridState> {
+    match a {
+        GridAct.NextRow => {
+            if s.phase != 0u8 || s.rows >= MAX_ROWS {
+                return .None
+            }
+            let lens: [u8; 4] = s.lens
+            lens[s.rows] = 0u8
+            .Some(GridState { rows: s.rows + 1u8, lens, ..s })
+        },
+        GridAct.Place { col_span, row_span } => {
+            if s.phase != 0u8 || s.rows == 0u8 || col_span < 1u8 || col_span > 2u8 || row_span < 1u8 || row_span > 2u8 {
+                return .None
+            }
+            let row: u8 = s.rows - 1u8
+            let cells: [u8; 16] = s.cells
+            let lens: [u8; 4] = s.lens
+            let pending: [u8; 16] = s.pending
+            let covered: u8 = s.covered
+            // skip_pending
+            let guard: u8 = 0u8
+            while guard < 8u8 {
+                guard = guard + 1u8
+                let c: u8 = lens[row]
+                if c >= 4u8 || pending[idx(row, c)] == 0u8 {
+                    break
+                }
+                cells[idx(row, c)] = 10u8 + pending[idx(row, c)] - 1u8
+                pending[idx(row, c)] = 0u8
+                lens[row] = c + 1u8
+                covered = covered + 1u8
+                if m.bug == 1u8 {
+                    break
+                }
+            }
+            let col: u8 = lens[row]
+            if col >= 4u8 {
+                return .None
+            }
+            let area: u8 = col_span * row_span
+            let add: u8 = area - 1u8
+            let new_exp: u8 = s.expansion + add
+            let budget_ok: bool = new_exp <= BUDGET
+            if m.bug != 2u8 && !budget_ok {
+                return .None
+            }
+            let capped: u8 = if new_exp > 15u8 { 15u8 } else { new_exp }
+            let cs: u8 = col_span
+            let rs: u8 = row_span
+            let dc: u8 = 1u8
+            while dc < cs {
+                if col + dc < 4u8 && pending[idx(row, col + dc)] != 0u8 {
+                    cs = dc
+                    break
+                }
+                dc = dc + 1u8
+            }
+            let dr: u8 = 1u8
+            let stop: bool = false
+            while dr < rs && !stop {
+                let dc2: u8 = 0u8
+                while dc2 < cs {
+                    if row + dr < 4u8 && col + dc2 < 4u8 && pending[idx(row + dr, col + dc2)] != 0u8 {
+                        rs = dr
+                        stop = true
+                        break
+                    }
+                    dc2 = dc2 + 1u8
+                }
+                dr = dr + 1u8
+            }
+            let origin_idx: u8 = idx(row, col)
+            cells[origin_idx] = origin_val(cs, rs)
+            lens[row] = col + 1u8
+            let r2: u8 = 0u8
+            while r2 < rs {
+                let c2: u8 = 0u8
+                while c2 < cs {
+                    if !(r2 == 0u8 && c2 == 0u8) {
+                        if row + r2 < 4u8 && col + c2 < 4u8 {
+                            pending[idx(row + r2, col + c2)] = origin_idx + 1u8
+                        }
+                    }
+                    c2 = c2 + 1u8
+                }
+                r2 = r2 + 1u8
+            }
+            .Some(GridState {
+                cells,
+                lens,
+                pending,
+                expansion: capped,
+                placed: s.placed + 1u8,
+                covered,
+                budget_ok,
+                ..s
+            })
+        },
+        GridAct.Covered => {
+            if s.phase != 0u8 || s.rows == 0u8 {
+                return .None
+            }
+            let row: u8 = s.rows - 1u8
+            let col: u8 = s.lens[row]
+            if col >= 4u8 {
+                return .None
+            }
+            let cells: [u8; 16] = s.cells
+            let lens: [u8; 4] = s.lens
+            let pending: [u8; 16] = s.pending
+            let covered: u8 = s.covered
+            let placed: u8 = s.placed
+            if pending[idx(row, col)] != 0u8 {
+                cells[idx(row, col)] = 10u8 + pending[idx(row, col)] - 1u8
+                pending[idx(row, col)] = 0u8
+                covered = covered + 1u8
+            } else {
+                cells[idx(row, col)] = 0u8
+                placed = placed + 1u8
+            }
+            lens[row] = col + 1u8
+            .Some(GridState { cells, lens, pending, covered, placed, ..s })
+        },
+        GridAct.Finish => {
+            if s.phase != 0u8 {
+                return .None
+            }
+            let cells: [u8; 16] = s.cells
+            let lens: [u8; 4] = s.lens
+            let pending: [u8; 16] = s.pending
+            let rows: u8 = s.rows
+            let placed: u8 = s.placed
+            let covered: u8 = s.covered
+            if m.bug != 5u8 {
+                let r: u8 = 0u8
+                while r < rows {
+                    let c: u8 = 0u8
+                    while c < 4u8 {
+                        if pending[idx(r, c)] != 0u8 {
+                            while lens[r] < c {
+                                cells[idx(r, lens[r])] = 0u8
+                                lens[r] = lens[r] + 1u8
+                                placed = placed + 1u8
+                            }
+                            cells[idx(r, c)] = 10u8 + pending[idx(r, c)] - 1u8
+                            pending[idx(r, c)] = 0u8
+                            covered = covered + 1u8
+                            if lens[r] <= c {
+                                lens[r] = c + 1u8
+                            }
+                        }
+                        c = c + 1u8
+                    }
+                    r = r + 1u8
+                }
+            }
+            if m.bug != 3u8 {
+                while rows > 0u8 {
+                    let last: u8 = rows - 1u8
+                    let all_empty: bool = true
+                    let c: u8 = 0u8
+                    while c < lens[last] {
+                        let v: u8 = cells[idx(last, c)]
+                        if v >= 1u8 && v <= 9u8 {
+                            all_empty = false
+                            break
+                        }
+                        c = c + 1u8
+                    }
+                    if all_empty {
+                        rows = rows - 1u8
+                        lens[rows] = 0u8
+                    } else {
+                        break
+                    }
+                }
+            }
+            if m.bug != 4u8 {
+                let r: u8 = 0u8
+                while r < rows {
+                    let c: u8 = 0u8
+                    while c < lens[r] {
+                        let v: u8 = cells[idx(r, c)]
+                        if v >= 1u8 && v <= 9u8 {
+                            let cs: u8 = val_cs(v)
+                            let rs: u8 = val_rs(v)
+                            let max_cs: u8 = lens[r] - c
+                            let max_rs: u8 = rows - r
+                            if cs > max_cs {
+                                cs = max_cs
+                            }
+                            if rs > max_rs {
+                                rs = max_rs
+                            }
+                            cells[idx(r, c)] = origin_val(cs, rs)
+                        }
+                        c = c + 1u8
+                    }
+                    r = r + 1u8
+                }
+            }
+            let final_cells: [u8; 16] = [0u8; 16]
+            let final_placed: u8 = 0u8
+            let final_covered: u8 = 0u8
+            let r3: u8 = 0u8
+            while r3 < rows {
+                let c3: u8 = 0u8
+                while c3 < lens[r3] {
+                    let v: u8 = cells[idx(r3, c3)]
+                    final_cells[idx(r3, c3)] = v
+                    if v <= 9u8 {
+                        final_placed = final_placed + 1u8
+                    } else {
+                        final_covered = final_covered + 1u8
+                    }
+                    c3 = c3 + 1u8
+                }
+                r3 = r3 + 1u8
+            }
+            let (spans_ok, trimmed) = check_grid(rows, lens, final_cells)
+            let ok: bool = s.budget_ok && spans_ok && trimmed
+            .Some(GridState {
+                rows,
+                lens,
+                cells: final_cells,
+                pending: [0u8; 16],
+                phase: 1u8,
+                placed: final_placed,
+                covered: final_covered,
+                spans_ok,
+                trimmed,
+                ok,
+                ..s
+            })
+        },
+    }
+}
+
+fn model_check(s: GridState, mut broken: Vec<verify.FailureId>) {
+    if !s.budget_ok {
+        broken.push(verify.FailureId.invariant("expansion-budget", verify.FailureKind.Custom("over-budget")))
+    }
+    if s.phase == 0u8 {
+        let r: u8 = 0u8
+        while r < s.rows {
+            let c: u8 = 0u8
+            while c < 4u8 {
+                let pv: u8 = s.pending[idx(r, c)]
+                if pv != 0u8 {
+                    let oi: u8 = pv - 1u8
+                    let orow: u8 = oi / 4u8
+                    let ocol: u8 = oi % 4u8
+                    if orow >= s.rows || ocol >= s.lens[orow] {
+                        broken.push(verify.FailureId.invariant("pending-origins", verify.FailureKind.Custom("dangling-pending")))
+                    } else {
+                        let ov: u8 = s.cells[idx(orow, ocol)]
+                        if ov < 1u8 || ov > 9u8 {
+                            broken.push(verify.FailureId.invariant("pending-origins", verify.FailureKind.Custom("dangling-pending")))
+                        } else {
+                            let ocs: u8 = val_cs(ov)
+                            let ors: u8 = val_rs(ov)
+                            if !(r >= orow && r < orow + ors && c >= ocol && c < ocol + ocs) {
+                                broken.push(verify.FailureId.invariant("pending-origins", verify.FailureKind.Custom("dangling-pending")))
+                            }
+                        }
+                    }
+                }
+                c = c + 1u8
+            }
+            r = r + 1u8
+        }
+    }
+    if s.phase == 1u8 {
+        if !s.spans_ok {
+            broken.push(verify.FailureId.invariant("spans-backed", verify.FailureKind.Custom("unbacked-span")))
+        }
+        if !s.trimmed {
+            broken.push(verify.FailureId.invariant("trailing-rows-trimmed", verify.FailureKind.Custom("trailing-empty-row")))
+        }
+        if !s.ok {
+            broken.push(verify.FailureId.invariant("grid-invariant", verify.FailureKind.Custom("broken-grid")))
+        }
+    }
+}
+
+impl verify.Model<GridState, GridAct> for GridModel {
+    fn init(_m: Self, mut out: Vec<GridState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: GridState, mut out: Vec<GridAct>) {
+        if s.phase != 0u8 {
+            return
+        }
+        let cands: Vec<GridAct> = []
+        if s.rows < MAX_ROWS {
+            cands.push(GridAct.NextRow)
+        }
+        if s.rows > 0u8 {
+            let row: u8 = s.rows - 1u8
+            let col: u8 = next_col(s)
+            for cs in 1..=2u8 {
+                for rs in 1..=2u8 {
+                    if col + cs <= MAX_COLS && row + rs <= MAX_ROWS {
+                        cands.push(GridAct.Place { col_span: cs, row_span: rs })
+                    }
+                }
+            }
+            if s.lens[row] < MAX_COLS {
+                cands.push(GridAct.Covered)
+            }
+        }
+        cands.push(GridAct.Finish)
+        for a in cands {
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: GridState, a: GridAct) -> Option<GridState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: GridState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real GridBuilder
+// ---------------------------------------------------------------------------
+
+pub struct GridSut {
+    pub builder: anydoc.model.GridBuilder
+    pub table: anydoc.model.Table
+    pub phase: u8
+    pub expansion: u8
+    pub bug: u8
+}
+
+pub fn new_sut() -> GridSut {
+    GridSut {
+        builder: anydoc.model.GridBuilder.new(),
+        table: anydoc.model.Table { grid: [], header_rows: 0u64, kind: anydoc.model.TableKind.Data },
+        phase: 0u8,
+        expansion: 0u8,
+        bug: 0u8,
+    }
+}
+
+fn encode_slots(grid: Vec<Vec<anydoc.model.CellSlot>>) -> (u8, [u8; 4], [u8; 16]) {
+    let lens: [u8; 4] = [0u8; 4]
+    let cells: [u8; 16] = [0u8; 16]
+    let rows: u8 = if grid.len() > 4u64 { 4u8 } else { grid.len().to_u8() }
+    let r: u8 = 0u8
+    while r < rows {
+        let row: Vec<anydoc.model.CellSlot> = grid[r.to_u64()].clone()
+        let n: u8 = if row.len() > 4u64 { 4u8 } else { row.len().to_u8() }
+        lens[r] = n
+        let c: u8 = 0u8
+        while c < n {
+            match row[c.to_u64()].clone() {
+                anydoc.model.CellSlot.Origin(cell) => {
+                    if cell.is_empty() {
+                        cells[idx(r, c)] = 0u8
+                    } else {
+                        let cs: u8 = if cell.col_span > 3u32 { 3u8 } else { cell.col_span.to_u8() }
+                        let rs: u8 = if cell.row_span > 3u32 { 3u8 } else { cell.row_span.to_u8() }
+                        cells[idx(r, c)] = origin_val(cs, rs)
+                    }
+                },
+                anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+                    let oi: u8 = (origin_row * 4u64 + origin_col).to_u8()
+                    cells[idx(r, c)] = 10u8 + oi
+                },
+            }
+            c = c + 1u8
+        }
+        r = r + 1u8
+    }
+    (rows, lens, cells)
+}
+
+fn observe_sut(sut: GridSut) -> GridState {
+    if sut.phase == 0u8 {
+        let grid: Vec<Vec<anydoc.model.CellSlot>> = anydoc.model.GridBuilder.grid_rows(sut.builder)
+        let (rows, lens, cells) = encode_slots(grid)
+        let pending: [u8; 16] = [0u8; 16]
+        for (r, c, orow, ocol) in anydoc.model.GridBuilder.pending_entries(sut.builder) {
+            if r < 4u64 && c < 4u64 {
+                pending[idx(r.to_u8(), c.to_u8())] = (orow * 4u64 + ocol).to_u8() + 1u8
+            }
+        }
+        let placed: u8 = 0u8
+        let covered: u8 = 0u8
+        let r2: u8 = 0u8
+        while r2 < rows {
+            let c2: u8 = 0u8
+            while c2 < lens[r2] {
+                let v: u8 = cells[idx(r2, c2)]
+                if v <= 9u8 {
+                    placed = placed + 1u8
+                } else {
+                    covered = covered + 1u8
+                }
+                c2 = c2 + 1u8
+            }
+            r2 = r2 + 1u8
+        }
+        let exp_raw: u64 = anydoc.model.GridBuilder.expansion_used(sut.builder)
+        let exp: u8 = if exp_raw > 15u64 { 15u8 } else { exp_raw.to_u8() }
+        GridState {
+            rows,
+            lens,
+            cells,
+            pending,
+            expansion: exp,
+            phase: 0u8,
+            placed,
+            covered,
+            ok: true,
+            budget_ok: true,
+            spans_ok: true,
+            trimmed: true,
+        }
+    } else {
+        let grid: Vec<Vec<anydoc.model.CellSlot>> = sut.table.grid.clone()
+        let (rows, lens, cells) = encode_slots(grid)
+        let placed: u8 = 0u8
+        let covered: u8 = 0u8
+        let r: u8 = 0u8
+        while r < rows {
+            let c: u8 = 0u8
+            while c < lens[r] {
+                let v: u8 = cells[idx(r, c)]
+                if v <= 9u8 {
+                    placed = placed + 1u8
+                } else {
+                    covered = covered + 1u8
+                }
+                c = c + 1u8
+            }
+            r = r + 1u8
+        }
+        let (spans_ok, trimmed) = check_grid(rows, lens, cells)
+        let exp: u8 = if sut.expansion > 15u8 { 15u8 } else { sut.expansion }
+        let budget_ok: bool = exp <= BUDGET
+        GridState {
+            rows,
+            lens,
+            cells,
+            pending: [0u8; 16],
+            expansion: exp,
+            phase: 1u8,
+            placed,
+            covered,
+            ok: budget_ok && spans_ok && trimmed,
+            budget_ok,
+            spans_ok,
+            trimmed,
+        }
+    }
+}
+
+impl verify.Sut<GridState, GridAct> for GridSut {
+    fn reset(mut sut: Self) {
+        sut.builder = anydoc.model.GridBuilder.new()
+        sut.table = anydoc.model.Table { grid: [], header_rows: 0u64, kind: anydoc.model.TableKind.Data }
+        sut.phase = 0u8
+        sut.expansion = 0u8
+    }
+
+    fn apply(mut sut: Self, a: GridAct) fails { verify.Refused } {
+        match a {
+            GridAct.NextRow => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                sut.builder.next_row()
+            },
+            GridAct.Place { col_span, row_span } => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                let cell: anydoc.model.Cell = anydoc.model.Cell.spanning([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("x")])], col_span.to_u32(), row_span.to_u32())
+                match sut.builder.place(move cell) {
+                    .Ok(_) => {},
+                    .Err(_) => fail verify.Refused {},
+                }
+            },
+            GridAct.Covered => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                let _ = sut.builder.covered()
+            },
+            GridAct.Finish => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                let exp: u64 = anydoc.model.GridBuilder.expansion_used(sut.builder)
+                sut.expansion = if exp > 15u64 { 15u8 } else { exp.to_u8() }
+                let b: anydoc.model.GridBuilder = std.mem.replace(mut sut.builder, anydoc.model.GridBuilder.new())
+                let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+                if sut.bug == 1u8 {
+                    // drop covered markers
+                    let r: u64 = 0u64
+                    while r < t.grid.len() {
+                        let c: u64 = 0u64
+                        while c < t.grid[r].len() {
+                            match t.grid[r][c].clone() {
+                                anydoc.model.CellSlot.Covered { .. } => {
+                                    t.grid[r][c] = anydoc.model.CellSlot.Origin(anydoc.model.Cell { blocks: [], col_span: 1u32, row_span: 1u32 })
+                                },
+                                _ => {},
+                            }
+                            c = c + 1u64
+                        }
+                        r = r + 1u64
+                    }
+                } else if sut.bug == 2u8 {
+                    // keep a trailing empty row
+                    t.grid.push([anydoc.model.CellSlot.Origin(anydoc.model.Cell { blocks: [], col_span: 1u32, row_span: 1u32 })])
+                } else if sut.bug == 3u8 {
+                    // flatten every origin span to 1x1
+                    let r: u64 = 0u64
+                    while r < t.grid.len() {
+                        let c: u64 = 0u64
+                        while c < t.grid[r].len() {
+                            match t.grid[r][c].clone() {
+                                anydoc.model.CellSlot.Origin(cell) => {
+                                    t.grid[r][c] = anydoc.model.CellSlot.Origin(anydoc.model.Cell { blocks: cell.blocks.clone(), col_span: 1u32, row_span: 1u32 })
+                                },
+                                _ => {},
+                            }
+                            c = c + 1u64
+                        }
+                        r = r + 1u64
+                    }
+                }
+                sut.table = t
+                sut.phase = 1u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> GridState {
+        observe_sut(sut)
+    }
+}

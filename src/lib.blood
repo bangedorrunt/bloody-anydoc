@@ -1,0 +1,100 @@
+namespace anydoc
+
+// anydoc converts documents to GitHub-Flavored Markdown. Ported from
+// firecrawl/anydoc (MIT) at 6feb6c2aedd69b97fa8af112ffeb187dcf79986e.
+
+/// Input format. Selects the parser.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Doc
+    Docx
+    Odt
+    Pdf
+    Ppt
+    Pptx
+    Rtf
+    Epub
+    Excel
+    Ods
+    Odp
+    Csv
+}
+
+pub fn Format.from_bytes(bytes: Vec<u8>) -> Option<Format> {
+    anydoc.formats.detect.from_bytes(bytes)
+}
+
+/// The format a bare extension names (no leading dot), matched
+/// case-insensitively.
+pub fn Format.from_extension(ext: str) -> Option<Format> {
+    let lower: str = std.text.ascii_lower_str(ext)
+    match lower {
+        "doc" => .Some(Format.Doc),
+        "docx" | "docm" => .Some(Format.Docx),
+        "odt" => .Some(Format.Odt),
+        "pdf" => .Some(Format.Pdf),
+        "pptx" | "pptm" | "ppsx" | "ppsm" => .Some(Format.Pptx),
+        "ppt" | "pps" | "pot" => .Some(Format.Ppt),
+        "rtf" => .Some(Format.Rtf),
+        "epub" => .Some(Format.Epub),
+        "xlsx" | "xlsm" | "xlsb" | "xls" => .Some(Format.Excel),
+        "ods" => .Some(Format.Ods),
+        "odp" => .Some(Format.Odp),
+        "csv" => .Some(Format.Csv),
+        _ => .None,
+    }
+}
+
+/// The format a path's extension names.
+pub fn Format.from_path(path: str) -> Option<Format> {
+    let slash: u64 = try { path.rfind("/")? } catch { NotFound => 0u64 }
+    let basev: view str = path[slash..]
+    let base: str = basev.to_owned()
+    let dot: u64 = try { base.rfind(".")? } catch { NotFound => return .None }
+    if dot == 0u64 || dot + 1u64 >= base.len() {
+        return .None
+    }
+    let extv: view str = base[dot + 1u64..]
+    let ext: str = extv.to_owned()
+    Format.from_extension(ext)
+}
+
+/// Convert a document file to Markdown.
+pub fn to_markdown(path: str) -> Result<str, anydoc.error.ConvertError> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err(anydoc.error.ConvertError.Io("failed to read ${path}")) }
+    let format: Option<Format> = match Format.from_bytes(bytes.clone()) {
+        .Some(f) => .Some(f),
+        .None => Format.from_path(path),
+    }
+    let fmt: Format = match format {
+        .Some(f) => f,
+        .None => return .Err(anydoc.error.ConvertError.Unsupported("unrecognized file content and extension: ${path}")),
+    }
+    to_markdown_bytes(bytes, .Some(fmt))
+}
+
+/// Convert an in-memory document to Markdown.
+pub fn to_markdown_bytes(bytes: Vec<u8>, format: Option<Format>) -> Result<str, anydoc.error.ConvertError> {
+    let fmt: Format = resolve_format(bytes.clone(), format)?
+    if fmt == Format.Pdf {
+        return anydoc.formats.pdf.to_markdown(bytes)
+    }
+    let doc: anydoc.model.Document = to_document(bytes, .Some(fmt))?
+    .Ok(anydoc.render.markdown.document_to_markdown(doc))
+}
+
+/// Parse an in-memory document into the document model.
+pub fn to_document(bytes: Vec<u8>, format: Option<Format>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let fmt: Format = resolve_format(bytes.clone(), format)?
+    anydoc.formats.parse.parse(bytes, fmt)
+}
+
+fn resolve_format(bytes: Vec<u8>, format: Option<Format>) -> Result<Format, anydoc.error.ConvertError> {
+    match format {
+        .Some(f) => .Ok(f),
+        .None => match Format.from_bytes(bytes) {
+            .Some(f) => .Ok(f),
+            .None => .Err(anydoc.error.ConvertError.Unsupported("unrecognized file content: name the format explicitly")),
+        },
+    }
+}

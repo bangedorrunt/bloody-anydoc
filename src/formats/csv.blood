@@ -1,0 +1,169 @@
+namespace anydoc.formats.csv
+
+// CSV and friends (semicolon, tab, pipe delimited).
+
+fn decode(bytes: Vec<u8>) -> str {
+    if bytes.len() >= 2u64 && bytes[0] == 255u8 && bytes[1] == 254u8 {
+        let units: Vec<u16> = []
+        let i: u64 = 2u64
+        while i + 1u64 < bytes.len() {
+            units.push(bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u8))
+            i = i + 2u64
+        }
+        return std.utf16.utf16_to_utf8_lossy(units.view_of())
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 254u8 && bytes[1] == 255u8 {
+        let units: Vec<u16> = []
+        let i: u64 = 2u64
+        while i + 1u64 < bytes.len() {
+            units.push((bytes[i].to_u16() << 8u8) | bytes[i + 1u64].to_u16())
+            i = i + 2u64
+        }
+        return std.utf16.utf16_to_utf8_lossy(units.view_of())
+    }
+    let body: [u8] = if bytes.len() >= 3u64 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 {
+        bytes.view_of()[3u64..]
+    } else {
+        bytes.view_of()
+    }
+    let parsed: Option<str> = try { .Some(std.text.from_utf8_slice(body)?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .Some(s) => s,
+        .None => std.text.from_windows_1252(body),
+    }
+}
+
+fn csv_opts(delimiter: u8) -> csv.Options {
+    csv.Options {
+        delimiter,
+        quote: 34u8,
+        strict_quotes: false,
+        max_field_bytes: 16777216u64,
+        max_fields_per_row: 65536u64,
+        track_lines: false,
+    }
+}
+
+/// Trial-parse each candidate over the leading records and score by field
+/// consistency; comma wins ties.
+pub fn sniff_delimiter(text: str) -> u8 {
+    let candidates: [u8; 4] = [44u8, 59u8, 9u8, 124u8]
+    let best_d: u8 = 44u8
+    let best_score: u64 = 0u64
+    for d in candidates {
+        let opts: csv.Options = csv_opts(d)
+        let data: [u8] = std.bytes.of_str(text).view_of()
+        let c: csv.Cursor = csv.Cursor.new(0u64, 1u64)
+        let rec: csv.OwnedRecord = csv.OwnedRecord.new()
+        let counts: Vec<u64> = []
+        while counts.len() < 20u64 {
+            let step: Result<Option<csv.Row>, csv.Error> = try {
+                .Ok(csv.Cursor.next_record(mut c, data, opts, mut rec)?)
+            } catch {
+                e => .Err(e),
+            }
+            match step {
+                .Ok(.Some(row)) => counts.push(row.fields),
+                .Ok(.None) => break,
+                .Err(_) => break,
+            }
+        }
+        if counts.is_empty() {
+            continue
+        }
+        let tally: Map<u64, u64> = Map.new<u64, u64>()
+        for cnt in counts {
+            match tally.lookup(cnt) {
+                .Some(n) => tally.insert(cnt, n + 1u64),
+                .None => tally.insert(cnt, 1u64),
+            }
+        }
+        let modal: u64 = 0u64
+        let freq: u64 = 0u64
+        for (cnt, f) in tally.into_entries() {
+            if f > freq || (f == freq && cnt > modal) {
+                modal = cnt
+                freq = f
+            }
+        }
+        if modal < 2u64 {
+            continue
+        }
+        let capped: u64 = if modal < 500u64 { modal } else { 500u64 }
+        let score: u64 = freq * 1000u64 + capped
+        if score > best_score {
+            best_d = d
+            best_score = score
+        }
+    }
+    best_d
+}
+
+pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let text: str = decode(bytes)
+    let delimiter: u8 = sniff_delimiter(text)
+    let opts: csv.Options = csv_opts(delimiter)
+    let data: [u8] = std.bytes.of_str(text).view_of()
+    let c: csv.Cursor = csv.Cursor.new(0u64, 1u64)
+    let rec: csv.OwnedRecord = csv.OwnedRecord.new()
+    let rows: Vec<Vec<anydoc.model.Cell>> = []
+    while true {
+        let step: Result<Option<csv.Row>, csv.Error> = try {
+            .Ok(csv.Cursor.next_record(mut c, data, opts, mut rec)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(.None) => break,
+            .Ok(.Some(row)) => {
+                let cells: Vec<anydoc.model.Cell> = []
+                let valid_utf8: bool = true
+                let fi: u64 = 0u64
+                while fi < row.fields {
+                    let field: [u8] = csv.OwnedRecord.field(rec, fi)
+                    let fparsed: Option<str> = try { .Some(std.text.from_utf8_slice(field)?) } catch { std.Malformed { .. } => .None }
+                    match fparsed {
+                        .Some(f) => {
+                            let cleaned: str = anydoc.shared.text.clean_text(f)
+                            cells.push(anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(cleaned)]))
+                        },
+                        .None => {
+                            valid_utf8 = false
+                            break
+                        },
+                    }
+                    fi = fi + 1u64
+                }
+                if valid_utf8 {
+                    rows.push(cells)
+                }
+            },
+            .Err(_) => {
+                // Skip the unreadable record: advance past the next line break.
+                let at: u64 = c.at
+                let found: bool = false
+                while at < data.len() {
+                    if data[at] == 10u8 {
+                        at = at + 1u64
+                        found = true
+                        break
+                    }
+                    at = at + 1u64
+                }
+                if !found {
+                    break
+                }
+                c.at = at
+                c.line = c.line + 1u64
+                rec.clear()
+            },
+        }
+    }
+    let doc: anydoc.model.Document = anydoc.model.Document { blocks: [], notes: [], assets: [] }
+    let table: anydoc.model.Table = anydoc.model.Table.from_rows(move rows, 0u64, anydoc.model.TableKind.Data)
+    table.header_rows = anydoc.shared.header.resolve_header_rows(table.clone(), 0u64)
+    if !table.grid.is_empty() {
+        doc.blocks.push(anydoc.model.Block.Table(table))
+    }
+    .Ok(doc)
+}

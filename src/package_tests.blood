@@ -1,0 +1,429 @@
+namespace anydoc.package_tests
+
+priv fn zip_of(parts: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { zip.Error } {
+    let za: zip.Archive = zip.Archive.new()
+    for (name, bytes) in parts {
+        za.put(name, bytes.view_of(), zip.Method.Stored)?
+    }
+    za.to_bytes()
+}
+
+priv fn one_part_zip(name: str, bytes: Vec<u8>) -> Vec<u8> fails { zip.Error } {
+    zip_of([(name.clone(), bytes.clone())])?
+}
+
+test "path: relative against base directory" {
+    assert anydoc.package.path.resolve("word/document.xml", "media/image1.png")?.path == "word/media/image1.png"
+    assert anydoc.package.path.resolve("word/document.xml", "styles.xml")?.path == "word/styles.xml"
+    assert anydoc.package.path.resolve("content.opf", "ch1.xhtml")?.path == "ch1.xhtml"
+}
+
+test "path: absolute targets resolve from root" {
+    assert anydoc.package.path.resolve("word/document.xml", "/docProps/core.xml")?.path == "docProps/core.xml"
+}
+
+test "path: dot segments resolve and clamp at root" {
+    assert anydoc.package.path.resolve("OEBPS/text/ch1.xhtml", "../images/i.png")?.path == "OEBPS/images/i.png"
+    assert anydoc.package.path.resolve("a/b.xml", "./c.xml")?.path == "a/c.xml"
+    assert anydoc.package.path.resolve("a/b.xml", "../../../x.xml")?.path == "x.xml"
+}
+
+test "path: fragments and queries split off" {
+    let t: anydoc.package.path.Target = anydoc.package.path.resolve("OEBPS/ch1.xhtml", "ch2.xhtml#sec-2")?
+    assert t.path == "OEBPS/ch2.xhtml"
+    match t.fragment {
+        .Some(f) => assert f == "sec-2",
+        .None => assert false,
+    }
+    let t2: anydoc.package.path.Target = anydoc.package.path.resolve("OEBPS/ch1.xhtml", "ch2.xhtml?x=1#f")?
+    assert t2.path == "OEBPS/ch2.xhtml"
+    match t2.fragment {
+        .Some(f) => assert f == "f",
+        .None => assert false,
+    }
+}
+
+test "path: fragments are percent decoded" {
+    let t: anydoc.package.path.Target = anydoc.package.path.resolve("OEBPS/ch1.xhtml", "ch2.xhtml#caf%C3%A9%20menu")?
+    match t.fragment {
+        .Some(f) => assert f == "café menu",
+        .None => assert false,
+    }
+    assert anydoc.package.path.decode_fragment("caf%C3%A9") == "café"
+}
+
+test "path: percent decoding within segments" {
+    assert anydoc.package.path.resolve("OEBPS/x.opf", "my%20file.xhtml")?.path == "OEBPS/my file.xhtml"
+}
+
+test "path: encoded separators rejected" {
+    let r1: bool = match anydoc.package.path.resolve("a/b.xml", "x%2Fy.xml") {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+    let r2: bool = match anydoc.package.path.resolve("a/b.xml", "x%5Cy.xml") {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+    assert r1 && r2
+}
+
+test "path: encoded traversal rejected" {
+    let r1: bool = match anydoc.package.path.resolve("a/b.xml", "%2E%2E/secret.xml") {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+    let r2: bool = match anydoc.package.path.resolve("a/b.xml", "%2e%2e/secret.xml") {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+    assert r1 && r2
+}
+
+test "path: plain fragment only reference" {
+    let t: anydoc.package.path.Target = anydoc.package.path.resolve("OEBPS/ch1.xhtml", "#local")?
+    assert t.path == "OEBPS/ch1.xhtml"
+    match t.fragment {
+        .Some(f) => assert f == "local",
+        .None => assert false,
+    }
+}
+
+test "xml: resolves namespaces regardless of prefix" {
+    let xml: str = "<x:root xmlns:x=\"urn:a\" xmlns:y=\"urn:b\"><y:kid x:id=\"1\" plain=\"p\"/></x:root>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.find(0u64, "urn:a", "root") ?? 0u64
+    assert r != 0u64
+    let kid: u64 = dom.find(r, "urn:b", "kid") ?? 0u64
+    assert kid != 0u64
+    match dom.attr(kid, "urn:a", "id") {
+        .Some(v) => assert v == "1",
+        .None => assert false,
+    }
+    match dom.attr(kid, "urn:whatever", "plain") {
+        .Some(v) => assert v == "p",
+        .None => assert false,
+    }
+    match dom.find(r, "urn:b", "root") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "xml: qualified and unqualified lookups are separate" {
+    let xml: str = "<x:root xmlns:x=\"urn:a\" xmlns:r=\"urn:r\"><x:kid r:id=\"rel\" id=\"plain\"/></x:root>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let kid: u64 = dom.first_descendant(0u64, "urn:a", "kid") ?? 0u64
+    assert kid != 0u64
+    match dom.attr_qualified(kid, "urn:r", "id") {
+        .Some(v) => assert v == "rel",
+        .None => assert false,
+    }
+    match dom.attr_unqualified(kid, "id") {
+        .Some(v) => assert v == "plain",
+        .None => assert false,
+    }
+    match dom.attr(kid, "urn:r", "id") {
+        .Some(v) => assert v == "rel",
+        .None => assert false,
+    }
+    match dom.attr_qualified(kid, "urn:other", "id") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "xml: strict ooxml namespaces normalize to transitional" {
+    match anydoc.package.xml.normalize_ooxml_uri("http://purl.oclc.org/ooxml/wordprocessingml/main") {
+        .Some(v) => assert v == anydoc.package.xml.NS_W,
+        .None => assert false,
+    }
+    match anydoc.package.xml.normalize_ooxml_uri("http://purl.oclc.org/ooxml/officeDocument/relationships") {
+        .Some(v) => assert v == anydoc.package.xml.NS_R,
+        .None => assert false,
+    }
+    match anydoc.package.xml.normalize_ooxml_uri("http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument") {
+        .Some(v) => assert v == "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+        .None => assert false,
+    }
+    match anydoc.package.xml.normalize_ooxml_uri(anydoc.package.xml.NS_W) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    match anydoc.package.xml.normalize_ooxml_uri("urn:schemas-microsoft-com:vml") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let xml: str = "<w:document xmlns:w=\"http://purl.oclc.org/ooxml/wordprocessingml/main\"><w:body/></w:document>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let doc: u64 = dom.find(0u64, anydoc.package.xml.NS_W, "document") ?? 0u64
+    assert doc != 0u64
+    match dom.find(doc, anydoc.package.xml.NS_W, "body") {
+        .Some(_) => {},
+        .None => assert false,
+    }
+}
+
+test "xml: default namespace applies to elements not attributes" {
+    let xml: str = "<root xmlns=\"urn:d\"><kid id=\"1\"/></root>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.find(0u64, "urn:d", "root") ?? 0u64
+    assert r != 0u64
+    let kid: u64 = dom.find(r, "urn:d", "kid") ?? 0u64
+    assert kid != 0u64
+    match dom.attr_any(kid, "id") {
+        .Some(v) => assert v == "1",
+        .None => assert false,
+    }
+}
+
+test "xml: requires prefixes resolve in their lexical scope" {
+    let xml: str = "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:z=\"urn:one\" Requires=\"z\"/><mc:Choice xmlns:z=\"urn:two\" Requires=\"z unknownprefix\"/></mc:AlternateContent>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let alt: u64 = dom.find(0u64, anydoc.package.xml.NS_MC, "AlternateContent") ?? 0u64
+    assert alt != 0u64
+    let choices: Vec<u64> = dom.find_all(alt, anydoc.package.xml.NS_MC, "Choice")
+    assert choices.len() == 2u64
+    match dom.attr_any(choices[0], "Requires") {
+        .Some(v) => assert v == "urn:one",
+        .None => assert false,
+    }
+    match dom.attr_any(choices[1], "Requires") {
+        .Some(v) => assert v == "urn:two unknownprefix",
+        .None => assert false,
+    }
+}
+
+test "xml: utf16 with bom decodes" {
+    let text: str = "<r a=\"café\">你好</r>"
+    let bytes: Vec<u8> = [255u8, 254u8]
+    for ch in text.chars() {
+        let cp: u32 = ch.to_u64().to_u32()
+        if cp < 65536u32 {
+            bytes.push(cp.to_u8())
+            bytes.push((cp >> 8u8).to_u8())
+        }
+    }
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(bytes)?
+    let kids: Vec<u64> = dom.child_elems(0u64)
+    assert kids.len() == 1u64
+    let r: u64 = kids[0]
+    match dom.attr_any(r, "a") {
+        .Some(v) => assert v == "café",
+        .None => assert false,
+    }
+    assert dom.text(r) == "你好"
+}
+
+test "xml: unclosed elements recovered" {
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str("<a><b>text"))?
+    let kids: Vec<u64> = dom.child_elems(0u64)
+    assert kids.len() == 1u64
+    let a: u64 = kids[0]
+    assert dom.elems[a].local == "a"
+    assert dom.text(a) == "text"
+}
+
+test "xml: depth limit is hard error" {
+    let xml: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < anydoc.package.limits.MAX_XML_DEPTH + 2u64 {
+        xml.push(60u8)
+        xml.push(100u8)
+        xml.push(62u8)
+        k = k + 1u64
+    }
+    let res: Result<anydoc.package.xml.Dom, anydoc.error.ConvertError> = anydoc.package.xml.parse_xml(xml)
+    match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.ResourceLimit { limit, .. } => assert limit == "max_xml_depth",
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "xml: deep dom traversal is iterative" {
+    let depth: u64 = anydoc.package.limits.MAX_XML_DEPTH - 1u64
+    let xml: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < depth {
+        xml.push(60u8)
+        xml.push(100u8)
+        xml.push(62u8)
+        k = k + 1u64
+    }
+    for b in std.bytes.of_str("leaf") {
+        xml.push(b)
+    }
+    let k2: u64 = 0u64
+    while k2 < depth {
+        xml.push(60u8)
+        xml.push(47u8)
+        xml.push(100u8)
+        xml.push(62u8)
+        k2 = k2 + 1u64
+    }
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(xml)?
+    assert dom.text(0u64) == "leaf"
+    assert dom.descendants(0u64, "", "never").len() == 0u64
+}
+
+test "xml: entities cdata and comments" {
+    let xml: str = "<r><!-- c --><a>&amp;&lt;&#65;&#x42;&unknown;</a><![CDATA[x<y]]></r>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.child_elems(0u64)[0]
+    let a: u64 = dom.child_elems(r)[0]
+    assert dom.text(a) == "&<AB&unknown;"
+    assert dom.text(r) == "&<AB&unknown;x<y"
+}
+
+test "archive: repeated reads are cached and charged once" {
+    let data: Vec<u8> = one_part_zip("media/a.bin", [7u8, 7u8, 7u8, 7u8])?
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    let k: u64 = 0u64
+    while k < 5u64 {
+        match pkg.part("media/a.bin") {
+            .Ok(.Some(bytes)) => assert bytes.len() == 4u64,
+            _ => assert false,
+        }
+        k = k + 1u64
+    }
+    assert pkg.total_read == 4u64
+}
+
+priv fn bytes_n(n: u64, v: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        out.push(v)
+        i = i + 1u64
+    }
+    out
+}
+
+test "archive: total budget exhaustion reports max_total_bytes" {
+    let data: Vec<u8> = zip_of([("a.bin", bytes_n(4096u64, 7u8)), ("b.bin", bytes_n(4096u64, 7u8))])?
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    match pkg.part("a.bin") {
+        .Ok(.Some(_)) => {},
+        _ => assert false,
+    }
+    pkg.total_read = anydoc.package.limits.MAX_TOTAL_BYTES - 100u64
+    let res: Result<Option<Vec<u8>>, anydoc.error.ConvertError> = pkg.part("b.bin")
+    match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.ResourceLimit { limit, .. } => assert limit == "max_total_bytes",
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "archive: leading slash part names normalize" {
+    let data: Vec<u8> = one_part_zip("word/document.xml", std.bytes.of_str("<x/>"))?
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    match pkg.part("/word/document.xml") {
+        .Ok(.Some(_)) => {},
+        _ => assert false,
+    }
+    assert pkg.has_part("/word/document.xml")
+    assert !pkg.has_part("missing.xml")
+}
+
+test "archive: required and optional parts" {
+    let data: Vec<u8> = one_part_zip("good.xml", std.bytes.of_str("<a/>"))?
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    match pkg.optional_part("missing.xml") {
+        .Ok(.None) => {},
+        _ => assert false,
+    }
+    match pkg.required_part("missing.xml") {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.MissingPart { part } => assert part == "missing.xml",
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+    match pkg.optional_xml_part("good.xml") {
+        .Ok(.Some(_)) => {},
+        _ => assert false,
+    }
+    match pkg.optional_xml_part("missing.xml") {
+        .Ok(.None) => {},
+        _ => assert false,
+    }
+}
+
+test "archive: probe_ole detects encrypted and legacy" {
+    let enc: Vec<u8> = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
+    for ch in "EncryptionInfo".chars() {
+        let cp: u32 = ch.to_u64().to_u32()
+        enc.push(cp.to_u8())
+        enc.push(0u8)
+    }
+    let enc_ok: bool = match anydoc.package.archive.probe_ole(enc) {
+        .Some(e) => match e {
+            anydoc.error.ConvertError.Encrypted => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    let legacy: Vec<u8> = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8, 0u8, 0u8]
+    let legacy_ok: bool = match anydoc.package.archive.probe_ole(legacy) {
+        .Some(e) => match e {
+            anydoc.error.ConvertError.Malformed { .. } => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    let not_ole: bool = match anydoc.package.archive.probe_ole(std.bytes.of_str("not ole")) {
+        .Some(_) => false,
+        .None => true,
+    }
+    assert enc_ok && legacy_ok && not_ole
+}
+
+test "relationships: read rels and pick lowest id" {
+    let rels_xml: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId1\" Type=\"http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"https://e.test/s.css\" TargetMode=\"External\"/></Relationships>"
+    let data: Vec<u8> = zip_of([("_rels/.rels", std.bytes.of_str(rels_xml)), ("word/document.xml", std.bytes.of_str("<d/>"))])?
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    let rels: anydoc.package.relationships.Relationships = anydoc.package.relationships.read_rels(mut pkg, "_rels/.rels")?
+    match rels.first_of_type(anydoc.package.relationships.REL_OFFICE_DOCUMENT) {
+        .Some(r) => {
+            assert r.target == "word/document.xml"
+            assert r.rel_type == anydoc.package.relationships.REL_OFFICE_DOCUMENT
+        },
+        .None => assert false,
+    }
+    match rels.internal_target("rId3") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    match rels.get("rId3") {
+        .Some(r) => {
+            assert r.mode == anydoc.package.relationships.TargetMode.External
+            assert r.target == "https://e.test/s.css"
+        },
+        .None => assert false,
+    }
+    match anydoc.package.relationships.rel_target_bytes(mut pkg, rels.clone(), "", "rId1")? {
+        .Some((path, bytes)) => {
+            assert path == "word/document.xml"
+            assert bytes.len() == 4u64
+        },
+        .None => assert false,
+    }
+    assert anydoc.package.relationships.rels_part_for("word/document.xml") == "word/_rels/document.xml.rels"
+    assert anydoc.package.relationships.rels_part_for("document.xml") == "_rels/document.xml.rels"
+}
+
+test "relationships: absent rels part yields empty map" {
+    let data: Vec<u8> = one_part_zip("x", std.bytes.of_str("x"))?
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    let rels: anydoc.package.relationships.Relationships = anydoc.package.relationships.read_rels(mut pkg, "_rels/.rels")?
+    match rels.get("rId1") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}

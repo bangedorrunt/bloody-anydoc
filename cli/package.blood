@@ -1,0 +1,9 @@
+Package {
+    name: "anydoc_cli"
+    version: "0.2.5"
+    src: "src"
+    entry: "anydoc.main"
+    deps: [
+        Dep { name: "anydoc", source: .Path { path: ".." } }
+    ]
+}

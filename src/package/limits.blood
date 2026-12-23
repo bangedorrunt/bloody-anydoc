@@ -1,0 +1,36 @@
+namespace anydoc.package.limits
+
+// Fixed safety limits, applied identically to every conversion.
+
+/// Maximum decompressed size of a single archive entry: 128 MiB.
+pub const MAX_ENTRY_BYTES: u64 = 134217728u64
+
+/// Maximum total decompressed bytes read from one archive: 512 MiB.
+pub const MAX_TOTAL_BYTES: u64 = 536870912u64
+
+/// Maximum number of entries in one archive.
+pub const MAX_ENTRY_COUNT: u64 = 100000u64
+
+/// Maximum XML element nesting depth.
+pub const MAX_XML_DEPTH: u64 = 256u64
+
+/// Maximum number of XML nodes (elements + text runs) in one part.
+pub const MAX_XML_NODES: u64 = 2000000u64
+
+/// Maximum grid positions one spreadsheet table may materialize: 4 million.
+pub const MAX_GRID_SLOTS: u64 = 4000000u64
+
+/// Maximum content-bearing cells a repeat expansion may produce per table.
+pub const MAX_EXPANSION: u64 = 4000000u64
+
+/// Maximum total text bytes duplicated by repeat expansion per document: 64 MiB.
+pub const MAX_EXPANSION_TEXT_BYTES: u64 = 67108864u64
+
+/// Maximum total bytes of embedded assets retained in a `Document`: 128 MiB.
+pub const MAX_ASSET_TOTAL_BYTES: u64 = 134217728u64
+
+/// Maximum nesting depth of binary record containers (legacy PPT stream).
+pub const MAX_RECORD_DEPTH: u64 = 64u64
+
+/// Maximum total binary records visited in one legacy record stream.
+pub const MAX_RECORDS: u64 = 16000000u64

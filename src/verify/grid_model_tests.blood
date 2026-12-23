@@ -1,0 +1,169 @@
+namespace anydoc.verify.grid_model
+
+test "grid model: exhaustive exploration and conformance over real GridBuilder" {
+    let model = GridModel { bug: 0 }
+    let sp = verify.spec<GridModel, GridState, GridAct>(model)
+    let found = sp.try_explore(.{ name: "grid_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "grid_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "grid model: planted skip-pending bug is caught" {
+    let mutant = verify.spec<GridModel, GridState, GridAct>(GridModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "grid_model_mutant_skip_pending" }).verdict
+    let verdict = verify.breaks("skip-pending", proof, op: .Some("spans-backed"), kind: .Some(verify.FailureKind.Custom("unbacked-span")))
+    verdict.assert_caught()
+}
+
+test "grid model: planted ignore-budget bug is caught" {
+    let mutant = verify.spec<GridModel, GridState, GridAct>(GridModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "grid_model_mutant_budget" }).verdict
+    let verdict = verify.breaks("ignore-budget", proof, op: .Some("expansion-budget"), kind: .Some(verify.FailureKind.Custom("over-budget")))
+    verdict.assert_caught()
+}
+
+test "grid model: planted no-trim bug is caught" {
+    let mutant = verify.spec<GridModel, GridState, GridAct>(GridModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "grid_model_mutant_trim" }).verdict
+    let verdict = verify.breaks("no-trim", proof, op: .Some("trailing-rows-trimmed"), kind: .Some(verify.FailureKind.Custom("trailing-empty-row")))
+    verdict.assert_caught()
+}
+
+test "grid model: planted no-clamp bug is caught" {
+    let mutant = verify.spec<GridModel, GridState, GridAct>(GridModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "grid_model_mutant_clamp" }).verdict
+    let verdict = verify.breaks("no-clamp", proof, op: .Some("spans-backed"), kind: .Some(verify.FailureKind.Custom("unbacked-span")))
+    verdict.assert_caught()
+}
+
+test "grid model: planted no-materialize bug is caught" {
+    let mutant = verify.spec<GridModel, GridState, GridAct>(GridModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "grid_model_mutant_materialize" }).verdict
+    let verdict = verify.breaks("no-materialize", proof, op: .Some("spans-backed"), kind: .Some(verify.FailureKind.Custom("unbacked-span")))
+    verdict.assert_caught()
+}
+
+test "grid model: honest proof survives the mutation gate" {
+    let honest = verify.spec<GridModel, GridState, GridAct>(GridModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "grid_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "grid model: conformance catches a broken SUT that drops covered markers" {
+    let sp = verify.spec<GridModel, GridState, GridAct>(GridModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "grid_model_sut_covered" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "grid_model_sut_covered" })
+    let verdict = verify.breaks("sut-drop-covered", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "grid model: conformance catches a broken SUT that keeps trailing rows" {
+    let sp = verify.spec<GridModel, GridState, GridAct>(GridModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "grid_model_sut_trim" })
+    let broken = new_sut()
+    broken.bug = 2u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "grid_model_sut_trim" })
+    let verdict = verify.breaks("sut-keep-trailing", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "grid model: conformance catches a broken SUT that flattens spans" {
+    let sp = verify.spec<GridModel, GridState, GridAct>(GridModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "grid_model_sut_spans" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "grid_model_sut_spans" })
+    let verdict = verify.breaks("sut-flatten-spans", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "grid model property: random builder sequences keep the grid invariant" {
+    verify.property(seed: 4242, trials: 200) { mut t =>
+        let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+        let steps: u64 = t.uint_span(1u64, 12u64)
+        let i: u64 = 0u64
+        while i < steps {
+            let op: u64 = t.uint_span(0u64, 3u64)
+            if op == 0u64 {
+                b.next_row()
+            } else if op == 1u64 {
+                let cs: u32 = t.uint_span(1u64, 3u64).to_u32()
+                let rs: u32 = t.uint_span(1u64, 3u64).to_u32()
+                let _ = b.place(anydoc.model.Cell.spanning([], cs, rs)).ok() ?? ()
+            } else {
+                let _ = b.covered()
+            }
+            i = i + 1u64
+        }
+        let table: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+        let ok: bool = true
+        let r: u64 = 0u64
+        while r < table.grid.len() {
+            let row: Vec<anydoc.model.CellSlot> = table.grid[r].clone()
+            let c: u64 = 0u64
+            while c < row.len() {
+                match row[c].clone() {
+                    anydoc.model.CellSlot.Origin(cell) => {
+                        let dr: u64 = 0u64
+                        while dr < cell.row_span.to_u64() {
+                            let dc: u64 = 0u64
+                            while dc < cell.col_span.to_u64() {
+                                if !(dr == 0u64 && dc == 0u64) {
+                                    let rr: u64 = r + dr
+                                    let cc: u64 = c + dc
+                                    if rr >= table.grid.len() || cc >= table.grid[rr].len() {
+                                        ok = false
+                                    } else {
+                                        match table.grid[rr][cc].clone() {
+                                            anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+                                                if origin_row != r || origin_col != c {
+                                                    ok = false
+                                                }
+                                            },
+                                            _ => ok = false,
+                                        }
+                                    }
+                                }
+                                dc = dc + 1u64
+                            }
+                            dr = dr + 1u64
+                        }
+                    },
+                    anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+                        if origin_row >= table.grid.len() || origin_col >= table.grid[origin_row].len() {
+                            ok = false
+                        } else {
+                            match table.grid[origin_row][origin_col].clone() {
+                                anydoc.model.CellSlot.Origin(cell) => {
+                                    if !(r >= origin_row && r < origin_row + cell.row_span.to_u64() && c >= origin_col && c < origin_col + cell.col_span.to_u64()) {
+                                        ok = false
+                                    }
+                                },
+                                _ => ok = false,
+                            }
+                        }
+                    },
+                }
+                c = c + 1u64
+            }
+            r = r + 1u64
+        }
+        ok
+    }
+}

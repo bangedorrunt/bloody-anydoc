@@ -1,0 +1,37 @@
+namespace anydoc.error_tests
+
+test "error: needs_ocr_names_the_pages" {
+    let scattered: anydoc.error.ConvertError = anydoc.error.ConvertError.NeedsOcr { pages: [2u32, 5u32, 6u32, 7u32, 12u32], page_count: 20u32 }
+    assert anydoc.error.ConvertError.message(scattered) == "pages 2, 5-7, 12 of 20 need OCR"
+    let all: anydoc.error.ConvertError = anydoc.error.ConvertError.NeedsOcr { pages: [1u32, 2u32], page_count: 2u32 }
+    assert anydoc.error.ConvertError.message(all) == "all 2 pages need OCR"
+    let one: anydoc.error.ConvertError = anydoc.error.ConvertError.NeedsOcr { pages: [3u32], page_count: 5u32 }
+    assert anydoc.error.ConvertError.message(one) == "page 3 of 5 needs OCR"
+}
+
+test "error: codes_name_every_variant" {
+    assert anydoc.error.ConvertError.code(anydoc.error.ConvertError.Unsupported("")) == "unsupported"
+    assert anydoc.error.ConvertError.code(anydoc.error.ConvertError.NeedsOcr { pages: [1u32], page_count: 1u32 }) == "needsOcr"
+    assert anydoc.error.ConvertError.code(anydoc.error.malformed("")) == "malformed"
+    assert anydoc.error.ConvertError.code(anydoc.error.malformed_part("word/document.xml", "")) == "malformed"
+    assert anydoc.error.ConvertError.code(anydoc.error.ConvertError.Encrypted) == "encrypted"
+    assert anydoc.error.ConvertError.code(anydoc.error.ConvertError.ResourceLimit { limit: "max_entry_bytes", detail: "" }) == "resourceLimit"
+    assert anydoc.error.ConvertError.code(anydoc.error.ConvertError.MissingPart { part: "" }) == "missingPart"
+    assert anydoc.error.ConvertError.code(anydoc.error.ConvertError.Io("")) == "io"
+}
+
+test "error: display messages" {
+    assert anydoc.error.ConvertError.message(anydoc.error.ConvertError.Unsupported("x")) == "unsupported input: x"
+    assert anydoc.error.ConvertError.message(anydoc.error.malformed("bad")) == "malformed document: bad"
+    assert anydoc.error.ConvertError.message(anydoc.error.malformed_part("p", "bad")) == "malformed document (p): bad"
+    assert anydoc.error.ConvertError.message(anydoc.error.ConvertError.Encrypted) == "document is encrypted"
+    assert anydoc.error.ConvertError.message(anydoc.error.ConvertError.ResourceLimit { limit: "l", detail: "d" }) == "resource limit exceeded (l): d"
+    assert anydoc.error.ConvertError.message(anydoc.error.ConvertError.MissingPart { part: "p" }) == "missing required part: p"
+    assert anydoc.error.ConvertError.message(anydoc.error.ConvertError.Io("e")) == "io error: e"
+}
+
+test "error: fatal is only resource limit" {
+    assert anydoc.error.ConvertError.is_fatal(anydoc.error.ConvertError.ResourceLimit { limit: "l", detail: "d" })
+    assert !anydoc.error.ConvertError.is_fatal(anydoc.error.malformed("x"))
+    assert !anydoc.error.ConvertError.is_fatal(anydoc.error.ConvertError.Encrypted)
+}

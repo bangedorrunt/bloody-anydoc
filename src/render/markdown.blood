@@ -1,0 +1,386 @@
+namespace anydoc.render.markdown
+
+// GitHub-Flavored Markdown serializer for the document model.
+
+pub fn document_to_markdown(doc: anydoc.model.Document) -> str {
+    let rc: anydoc.render.ctx.Ctx = anydoc.render.ctx.Ctx {
+        nums: number_notes(doc.clone()),
+        anchors: anydoc.render.anchors.resolve_anchors(doc.clone()),
+    }
+    let parts: Vec<str> = []
+    for b in doc.blocks.clone() {
+        match render_block(b, rc) {
+            .Some(s) => parts.push(s),
+            .None => {},
+        }
+    }
+    let rendered_defs: Set<u64> = Set.new<u64>()
+    let ordered: Vec<(anydoc.model.Note, u64)> = []
+    let notes: Vec<anydoc.model.Note> = doc.notes.clone()
+    for n in move notes {
+        match rc.nums.lookup(n.id) {
+            .Some(num) => ordered.push((n, num)),
+            .None => {},
+        }
+    }
+    ordered.sort_by({ (a: (anydoc.model.Note, u64), b: (anydoc.model.Note, u64)) -> Ordering => {
+        if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    } })
+    for (note, num) in ordered {
+        let body: str = render_blocks(note.blocks.clone(), rc)
+        if body.is_empty() {
+            continue
+        }
+        if !rendered_defs.insert(num) {
+            continue
+        }
+        let lines: Vec<str> = body.lines()
+        let first: str = if lines.is_empty() { "" } else { lines[0].clone() }
+        let s: str = "[^${num}]: ${first}"
+        let i: u64 = 1u64
+        while i < lines.len() {
+            let line: str = lines[i].clone()
+            s.push("\n")
+            if !line.is_empty() {
+                s.push("    ")
+                s.push(line)
+            }
+            i = i + 1u64
+        }
+        parts.push(s)
+    }
+    let out: str = std.text.join(parts, "\n\n")
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out
+}
+
+/// Number notes in first-reference order; unreferenced notes follow at the
+/// end.
+fn number_notes(doc: anydoc.model.Document) -> Map<str, u64> {
+    let valid: Map<str, anydoc.model.Note> = Map.new<str, anydoc.model.Note>()
+    for note in doc.notes.clone() {
+        let blank: bool = true
+        for b in note.blocks.clone() {
+            if !block_is_blank(b) {
+                blank = false
+                break
+            }
+        }
+        if !blank && !valid.contains(note.id) {
+            valid.insert(note.id.clone(), note.clone())
+        }
+    }
+    let order: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    collect_note_refs(doc.blocks.clone(), valid, mut order, mut seen)
+    for note in doc.notes.clone() {
+        if valid.contains(note.id) && seen.insert(note.id.clone()) {
+            order.push(note.id.clone())
+        }
+    }
+    let out: Map<str, u64> = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < order.len() {
+        out.insert(order[i].clone(), i + 1u64)
+        i = i + 1u64
+    }
+    out
+}
+
+fn block_is_blank(block: anydoc.model.Block) -> bool {
+    match block {
+        anydoc.model.Block.Paragraph(inlines) => anydoc.model.inlines_are_empty(inlines),
+        _ => false,
+    }
+}
+
+fn collect_note_refs(
+    blocks: Vec<anydoc.model.Block>,
+    valid: Map<str, anydoc.model.Note>,
+    mut order: Vec<str>,
+    mut seen: Set<str>,
+) {
+    let items: Vec<anydoc.model.Block> = blocks.clone()
+    for block in move items {
+        match block {
+            anydoc.model.Block.Paragraph(i) => walk_note_inlines(i, valid, mut order, mut seen),
+            anydoc.model.Block.Heading { content: i, .. } => walk_note_inlines(i, valid, mut order, mut seen),
+            anydoc.model.Block.List(list) => {
+                let its: Vec<anydoc.model.ListItem> = list.items.clone()
+                for item in move its {
+                    collect_note_refs(item.blocks, valid, mut order, mut seen)
+                }
+            },
+            anydoc.model.Block.Table(t) => {
+                let grid: Vec<Vec<anydoc.model.CellSlot>> = t.grid.clone()
+                for row in move grid {
+                    for slot in move row {
+                        match slot {
+                            anydoc.model.CellSlot.Origin(cell) => collect_note_refs(cell.blocks, valid, mut order, mut seen),
+                            anydoc.model.CellSlot.Covered { .. } => {},
+                        }
+                    }
+                }
+            },
+            anydoc.model.Block.BlockQuote(inner) => collect_note_refs(inner, valid, mut order, mut seen),
+            _ => {},
+        }
+    }
+}
+
+fn walk_note_inlines(
+    inlines: Vec<anydoc.model.Inline>,
+    valid: Map<str, anydoc.model.Note>,
+    mut order: Vec<str>,
+    mut seen: Set<str>,
+) {
+    let items: Vec<anydoc.model.Inline> = inlines.clone()
+    for inline in move items {
+        match inline {
+            anydoc.model.Inline.NoteRef(id) => {
+                match valid.lookup(id) {
+                    .Some(note) => {
+                        if seen.insert(id.clone()) {
+                            order.push(id.clone())
+                            collect_note_refs(note.blocks.clone(), valid, mut order, mut seen)
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            anydoc.model.Inline.Link { content, .. } => walk_note_inlines(content, valid, mut order, mut seen),
+            _ => {},
+        }
+    }
+}
+
+fn render_blocks(blocks: Vec<anydoc.model.Block>, rc: anydoc.render.ctx.Ctx) -> str {
+    let parts: Vec<str> = []
+    for b in blocks {
+        match render_block(b, rc) {
+            .Some(s) => parts.push(s),
+            .None => {},
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+fn render_block(block: anydoc.model.Block, rc: anydoc.render.ctx.Ctx) -> Option<str> {
+    match block {
+        anydoc.model.Block.Heading { level, content, .. } => {
+            let text: str = anydoc.render.inline.render_inlines(content, anydoc.render.escape.InlineContext.Heading, rc)
+            let trimmed: str = text.trim()
+            if trimmed.is_empty() {
+                return .None
+            }
+            let lv: u64 = level.to_u64()
+            let clamped: u64 = if lv < 1u64 { 1u64 } else if lv > 6u64 { 6u64 } else { lv }
+            .Some("${std.text.repeat("#", clamped)} ${trimmed}")
+        },
+        anydoc.model.Block.Paragraph(inlines) => {
+            let text: str = anydoc.render.inline.render_inlines(inlines, anydoc.render.escape.InlineContext.Block, rc)
+            let trimmed: str = trim_paragraph(text)
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed)
+            }
+        },
+        anydoc.model.Block.List(list) => render_list(list, rc),
+        anydoc.model.Block.Table(t) => {
+            if t.kind == anydoc.model.TableKind.Layout && t.is_single_cell() {
+                match t.grid[0][0].clone() {
+                    anydoc.model.CellSlot.Origin(cell) => {
+                        let inner: str = render_blocks(cell.blocks, rc)
+                        if inner.is_empty() {
+                            .None
+                        } else {
+                            .Some(inner)
+                        }
+                    },
+                    _ => .None,
+                }
+            } else {
+                anydoc.render.table.render_table(t, rc)
+            }
+        },
+        anydoc.model.Block.BlockQuote(blocks) => {
+            let inner: str = render_blocks(blocks, rc)
+            if inner.is_empty() {
+                return .None
+            }
+            let quoted: Vec<str> = []
+            for l in inner.lines() {
+                if l.is_empty() {
+                    quoted.push(">")
+                } else {
+                    quoted.push("> ${l}")
+                }
+            }
+            .Some(std.text.join(quoted, "\n"))
+        },
+        anydoc.model.Block.CodeBlock { lang, text } => {
+            let fence: str = anydoc.render.escape.backtick_fence(text, 3u64)
+            let lang_str: str = match lang {
+                .Some(l) => l,
+                .None => "",
+            }
+            let body: str = strip_trailing_newlines(text)
+            .Some("${fence}${lang_str}\n${body}\n${fence}")
+        },
+        anydoc.model.Block.Rule => .Some("---"),
+        anydoc.model.Block.Math(tex) => {
+            let t: str = tex.trim()
+            if t.is_empty() {
+                return .None
+            }
+            let source: str = ""
+            let backslashes: u64 = 0u64
+            for ch in t.chars() {
+                let c: u32 = ch.to_u64().to_u32()
+                if c == 36u32 && backslashes % 2u64 == 0u64 {
+                    source.push("\\")
+                }
+                source.push(std.text.from_scalar(c))
+                if c == 92u32 {
+                    backslashes = backslashes + 1u64
+                } else {
+                    backslashes = 0u64
+                }
+            }
+            {
+                let block: str = "$$$$"
+                block.push("\n")
+                block.push(source)
+                block.push("\n$$$$")
+                .Some(block)
+            }
+        },
+    }
+}
+
+fn strip_trailing_newlines(text: str) -> str {
+    let end: u64 = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == 10u8 {
+        end = end - 1u64
+    }
+    let v: view str = text[0u64..end]
+    v.to_owned()
+}
+
+fn render_list(list: anydoc.model.List, rc: anydoc.render.ctx.Ctx) -> Option<str> {
+    if list.items.is_empty() {
+        return .None
+    }
+    let rendered_items: Vec<str> = []
+    let loose: bool = false
+    let items: Vec<anydoc.model.ListItem> = list.items.clone()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item: anydoc.model.ListItem = items[i].clone()
+        let marker: str = match item.marker_label {
+            .Some(label) => "- ${anydoc.render.escape.escape_marker_label(label, anydoc.render.escape.InlineContext.Block)} ",
+            .None => match list.marker {
+                anydoc.model.MarkerKind.Bullet => "- ",
+                anydoc.model.MarkerKind.Decimal => "${std.u64.saturating_add(list.start, i)}. ",
+                kind => "- ${kind.label(std.u64.saturating_add(list.start, i))} ",
+            },
+        }
+        let body: str = render_blocks(item.blocks.clone(), rc)
+        if item.blocks.len() > 1u64 {
+            loose = true
+        }
+        let indent: str = std.text.repeat(" ", std.text.char_count(marker))
+        let lines: Vec<str> = body.lines()
+        let first: str = if lines.is_empty() { "" } else { lines[0].clone() }
+        let s: str = "${marker}${first}"
+        let li: u64 = 1u64
+        while li < lines.len() {
+            let line: str = lines[li].clone()
+            s.push("\n")
+            if line.is_empty() {
+                loose = true
+            } else {
+                s.push(indent)
+                s.push(line)
+            }
+            li = li + 1u64
+        }
+        rendered_items.push(s)
+        i = i + 1u64
+    }
+    let sep: str = if loose { "\n\n" } else { "\n" }
+    .Some(std.text.join(rendered_items, sep))
+}
+
+/// Trim paragraph lines, keeping hard-break backslashes intact.
+fn trim_paragraph(text: str) -> str {
+    let lines: Vec<str> = []
+    for l in text.lines() {
+        let t0: str = l.trim_start()
+        let t: str = if ends_with_hard_break(t0) { t0 } else { t0.trim_end() }
+        if strip_trailing_backslashes(t).trim().is_empty() {
+            lines.push("")
+        } else {
+            lines.push(t)
+        }
+    }
+    let start: Option<u64> = .None
+    let end: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if !lines[i].is_empty() {
+            if start.is_none() {
+                start = .Some(i)
+            }
+            end = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match start {
+        .Some(s) => match end {
+            .Some(e) => {
+                let slice: Vec<str> = lines[s..e + 1u64].to_vec()
+                let out: str = std.text.join(slice, "\n")
+                if ends_with_hard_break(out) {
+                    let n: u64 = out.len()
+                    let tv: view str = out[0u64..n - 1u64]
+                    let trimmed: str = tv.to_owned()
+                    let t2: str = trimmed.trim_end()
+                    t2
+                } else {
+                    out
+                }
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+fn ends_with_hard_break(line: str) -> bool {
+    let count: u64 = 0u64
+    let i: u64 = line.len()
+    while i > 0u64 && line.byte(i - 1u64) == 92u8 {
+        count = count + 1u64
+        i = i - 1u64
+    }
+    count % 2u64 == 1u64
+}
+
+fn strip_trailing_backslashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 92u8 {
+        end = end - 1u64
+    }
+    let v: view str = s[0u64..end]
+    v.to_owned()
+}

@@ -1,0 +1,212 @@
+namespace anydoc.render.table
+
+// Table rendering over the canonical grid. Covered positions render as
+// blank cells (GFM has no span syntax).
+
+struct RenderedCell {
+    text: str
+    covered_span: bool
+}
+
+pub fn render_table(table: anydoc.model.Table, rc: anydoc.render.ctx.Ctx) -> Option<str> {
+    if table.grid.is_empty() {
+        return .None
+    }
+    let width: u64 = 0u64
+    for row in table.grid.clone() {
+        if row.len() > width {
+            width = row.len()
+        }
+    }
+    let rendered: Vec<Vec<RenderedCell>> = []
+    for row in table.grid.clone() {
+        let cells: Vec<RenderedCell> = []
+        for slot in row {
+            match slot {
+                anydoc.model.CellSlot.Origin(cell) => cells.push(RenderedCell { text: render_cell(cell, rc), covered_span: false }),
+                anydoc.model.CellSlot.Covered { .. } => cells.push(RenderedCell { text: "", covered_span: true }),
+            }
+        }
+        while cells.len() < width {
+            cells.push(RenderedCell { text: "", covered_span: false })
+        }
+        rendered.push(cells)
+    }
+    while rendered.len() > 1u64 {
+        let last: Vec<RenderedCell> = rendered[rendered.len() - 1u64].clone()
+        let all_blank: bool = true
+        for c in last {
+            if !(c.text.is_empty() && !c.covered_span) {
+                all_blank = false
+                break
+            }
+        }
+        if all_blank {
+            rendered.truncate(rendered.len() - 1u64)
+        } else {
+            break
+        }
+    }
+    let final_width: u64 = 0u64
+    for row in rendered.clone() {
+        let i: u64 = row.len()
+        while i > 0u64 {
+            let c: RenderedCell = row[i - 1u64].clone()
+            if !c.text.is_empty() || c.covered_span {
+                if i > final_width {
+                    final_width = i
+                }
+                break
+            }
+            i = i - 1u64
+        }
+    }
+    if final_width == 0u64 {
+        return .None
+    }
+    for row in mut rendered {
+        row.truncate(final_width)
+    }
+    let out: str = ""
+    let header: Vec<str> = []
+    if table.header_rows >= 1u64 && !rendered.is_empty() {
+        let first: Vec<RenderedCell> = rendered[0].clone()
+        for c in move first {
+            header.push(c.text)
+        }
+        let rest: Vec<Vec<RenderedCell>> = rendered[1u64..].to_vec()
+        rendered = rest
+    } else {
+        let k: u64 = 0u64
+        while k < final_width {
+            header.push("")
+            k = k + 1u64
+        }
+    }
+    out.push(format_row(header))
+    out.push("\n")
+    let sep: Vec<str> = []
+    let k2: u64 = 0u64
+    while k2 < final_width {
+        sep.push("---")
+        k2 = k2 + 1u64
+    }
+    out.push(format_row(sep))
+    for row in move rendered {
+        out.push("\n")
+        let texts: Vec<str> = []
+        for c in move row {
+            texts.push(c.text)
+        }
+        out.push(format_row(texts))
+    }
+    .Some(out)
+}
+
+fn format_row(cells: Vec<str>) -> str {
+    let s: str = "|"
+    let items: Vec<str> = cells.clone()
+    for cell in move items {
+        s.push(" ")
+        s.push(cell)
+        s.push(" |")
+    }
+    s
+}
+
+/// Flatten arbitrary block content into a single table-cell line.
+pub fn render_cell(cell: anydoc.model.Cell, rc: anydoc.render.ctx.Ctx) -> str {
+    let parts: Vec<str> = []
+    for block in cell.blocks.clone() {
+        cell_block_text(block, rc, mut parts)
+    }
+    let joined: str = std.text.join(parts, "<br>")
+    let out_lines: Vec<str> = []
+    for line in joined.lines() {
+        if !line.trim().is_empty() {
+            out_lines.push(line.trim().clone())
+        }
+    }
+    std.text.join(out_lines, "<br>")
+}
+
+fn cell_block_text(block: anydoc.model.Block, rc: anydoc.render.ctx.Ctx, mut parts: Vec<str>) {
+    match block {
+        anydoc.model.Block.Heading { content, .. } => {
+            let t: str = anydoc.render.inline.render_inlines(content, anydoc.render.escape.InlineContext.TableCell, rc)
+            if !t.trim().is_empty() {
+                parts.push("**${t.trim()}**")
+            }
+        },
+        anydoc.model.Block.Paragraph(inlines) => {
+            let t: str = anydoc.render.inline.render_inlines(inlines, anydoc.render.escape.InlineContext.TableCell, rc)
+            if !t.trim().is_empty() {
+                parts.push(t)
+            }
+        },
+        anydoc.model.Block.List(list) => {
+            let items: Vec<anydoc.model.ListItem> = list.items.clone()
+            let i: u64 = 0u64
+            while i < items.len() {
+                let item: anydoc.model.ListItem = items[i].clone()
+                let inner: Vec<str> = []
+                for b in item.blocks {
+                    cell_block_text(b, rc, mut inner)
+                }
+                let marker: str = match item.marker_label {
+                    .Some(label) => "${anydoc.render.escape.escape_marker_label(label, anydoc.render.escape.InlineContext.TableCell)} ",
+                    .None => match list.marker {
+                        anydoc.model.MarkerKind.Bullet => "• ",
+                        kind => "${kind.label(std.u64.saturating_add(list.start, i))} ",
+                    },
+                }
+                if !inner.is_empty() {
+                    parts.push("${marker}${std.text.join(inner, " ")}")
+                }
+                i = i + 1u64
+            }
+        },
+        anydoc.model.Block.Table(table) => {
+            for row in table.grid {
+                let cells: Vec<str> = []
+                for slot in row {
+                    match slot {
+                        anydoc.model.CellSlot.Origin(cell) => cells.push(render_cell(cell, rc)),
+                        anydoc.model.CellSlot.Covered { .. } => cells.push(""),
+                    }
+                }
+                let any_nonempty: bool = false
+                for c in cells.clone() {
+                    if !c.is_empty() {
+                        any_nonempty = true
+                        break
+                    }
+                }
+                if any_nonempty {
+                    parts.push(std.text.join(cells, " / "))
+                }
+            }
+        },
+        anydoc.model.Block.BlockQuote(blocks) => {
+            for b in blocks {
+                cell_block_text(b, rc, mut parts)
+            }
+        },
+        anydoc.model.Block.CodeBlock { text, .. } => {
+            let t: str = text.trim()
+            if !t.is_empty() {
+                let s: str = ""
+                anydoc.render.inline.push_code_span(t, anydoc.render.escape.InlineContext.TableCell, mut s)
+                parts.push(s)
+            }
+        },
+        anydoc.model.Block.Math(tex) => {
+            if !tex.trim().is_empty() {
+                let s: str = ""
+                anydoc.render.inline.push_math_span(tex, anydoc.render.escape.InlineContext.TableCell, mut s)
+                parts.push(s)
+            }
+        },
+        anydoc.model.Block.Rule => {},
+    }
+}

@@ -1,0 +1,94 @@
+namespace anydoc.differential_tests
+
+// Differential tests against the Rust reference `examples/convert` binary.
+// Gated by ANYDOC_DIFF=1; build ./anydoc (`blood build`) and point
+// ANYDOC_REF_BIN at the reference binary (default
+// reference/anydoc/target/debug/examples/convert).
+
+priv fn exit_code(out: std.sys.Output) -> i32 {
+    match out.status {
+        .Code { code } => code.to_i32(),
+        .Signal { .. } => -1i32,
+        .Unknown => -1i32,
+    }
+}
+
+priv fn run_bin(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = [program.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn compare_case(label: str, ref_bin: str, our_bin: str, path: str) -> str needs { std.sys.Process } {
+    let r_res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(run_bin(ref_bin, [path.clone()])?) } catch { e => .Err(e) }
+    let r: std.sys.Output = match r_res {
+        .Ok(o) => o,
+        .Err(_) => return "io error running reference on ${label}",
+    }
+    let b_res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(run_bin(our_bin, [path.clone()])?) } catch { e => .Err(e) }
+    let b: std.sys.Output = match b_res {
+        .Ok(o) => o,
+        .Err(_) => return "io error running blood on ${label}",
+    }
+    let rc: i32 = exit_code(r)
+    let bc: i32 = exit_code(b)
+    let stderr_ok: bool = if rc != 0i32 { r.stderr == b.stderr } else { true }
+    if rc != bc || r.stdout != b.stdout || !stderr_ok {
+        return "differential mismatch for ${label}: exit ${rc} vs ${bc}\n--- rust stdout ---\n${r.stdout}\n--- blood stdout ---\n${b.stdout}\n--- rust stderr ---\n${r.stderr}\n--- blood stderr ---\n${b.stderr}\n"
+    }
+    ""
+}
+
+test "differential: csv, epub and pdf OCR errors match Rust anydoc (ANYDOC_DIFF=1)" {
+    provide { std.sys.Host } {
+        let gate: Option<str> = std.sys.Env.var("ANYDOC_DIFF")
+        if gate == .Some("1") {
+            let ref_bin: str = std.sys.Env.var("ANYDOC_REF_BIN") ?? "reference/anydoc/target/debug/examples/convert"
+            let our_bin: str = std.sys.Env.var("ANYDOC_BLOOD_BIN") ?? "./anydoc"
+            let failures: Vec<str> = []
+            let dirs: [str; 2] = ["csv", "epub"]
+            for dir in dirs {
+                let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("reference/anydoc/tests/fixtures/${dir}")?
+                for e in entries {
+                    let path: str = "reference/anydoc/tests/fixtures/${dir}/${e.name}"
+                    let msg: str = compare_case("${dir}/${e.name}", ref_bin, our_bin, path)
+                    if !msg.is_empty() {
+                        failures.push(msg)
+                    }
+                }
+            }
+            let pdf_cases: [str; 2] = ["handmade-mixed.pdf", "handmade-scanned.pdf"]
+            for name in pdf_cases {
+                let path: str = "reference/anydoc/tests/fixtures/pdf/${name}"
+                let msg: str = compare_case("pdf/${name}", ref_bin, our_bin, path)
+                if !msg.is_empty() {
+                    failures.push(msg)
+                }
+            }
+            // text.pdf: pkg/pdf extracts raw text while pdf-inspector emits
+            // Markdown; both must succeed, bytes are a documented gap.
+            let text_pdf: str = "reference/anydoc/tests/fixtures/pdf/text.pdf"
+            let r: std.sys.Output = run_bin(ref_bin, [text_pdf.clone()])?
+            let b: std.sys.Output = run_bin(our_bin, [text_pdf.clone()])?
+            if exit_code(r) != 0i32 || exit_code(b) != 0i32 || b.stdout.is_empty() {
+                failures.push("pdf/text.pdf: expected both converters to succeed with non-empty output")
+            }
+            if !failures.is_empty() {
+                let msg: str = ""
+                for f in failures {
+                    msg.push(f)
+                    msg.push("\n")
+                }
+                let _ = dbg(msg.clone())
+                assert false
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}
