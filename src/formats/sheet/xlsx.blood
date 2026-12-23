@@ -1,0 +1,1042 @@
+namespace anydoc.formats.sheet.xlsx
+
+// In-house SpreadsheetML reader (.xlsx / .xlsm): the workbook's visible
+// sheets, shared strings, cell number formats from `xl/styles.xml`, and
+// merge regions. Rows, columns, and sheets the source hides are omitted,
+// and merge regions are remapped onto the surviving grid. Ported from
+// `src/formats/sheet/xlsx.rs`.
+
+pub const SHARED_STRINGS_REL: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"
+
+/// The grid bounds the format defines; a reference outside them is not a
+/// real cell.
+pub const MAX_ROWS: u32 = 1048576u32
+pub const MAX_COLS: u32 = 16384u32
+
+fn slice_owned(s: str, a: u64, b: u64) -> str {
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+fn parse_u32_opt(s: str) -> Option<u32> {
+    match parse_u64_opt(s) {
+        .Some(n) => {
+            if n <= 4294967295u64 { .Some(n.to_u32()) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn parse(
+    mut pkg: anydoc.package.archive.Package,
+    wb_part: str,
+) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let workbook: anydoc.package.xml.Dom = pkg.required_xml_part(wb_part)?
+    // Any OOXML main part resolves here; a document or presentation would
+    // otherwise convert to an empty workbook.
+    let kids: Vec<u64> = workbook.child_elems(0u64)
+    let is_workbook: bool = !kids.is_empty()
+        && workbook.is(kids[0], anydoc.package.xml.NS_SML, "workbook")
+    if !is_workbook {
+        return .Err(anydoc.error.malformed("main part is not a workbook"))
+    }
+    let wb_rels: anydoc.package.relationships.Relationships =
+        anydoc.package.relationships.read_rels(
+            mut pkg,
+            anydoc.package.relationships.rels_part_for(wb_part),
+        )?
+    let date1904: bool = match workbook.first_descendant(0u64, anydoc.package.xml.NS_SML, "workbookPr") {
+        .Some(e) => match workbook.attr_unqualified(e, "date1904") {
+            .Some(v) => bool_attr(v),
+            .None => false,
+        },
+        .None => false,
+    }
+
+    let shared: Vec<str> = match sibling_part(
+        mut pkg,
+        wb_rels,
+        wb_part,
+        SHARED_STRINGS_REL,
+        "sharedStrings.xml",
+    )? {
+        .Some(root) => shared_strings(root),
+        .None => [],
+    }
+    let styles: Styles = Styles.read(sibling_part(
+        mut pkg,
+        wb_rels,
+        wb_part,
+        anydoc.package.relationships.REL_STYLES,
+        "styles.xml",
+    )?)
+
+    // Visible sheets in workbook order; hidden and veryHidden sheets are
+    // omitted entirely, heading included.
+    let sheets: Vec<(str, str)> = []
+    let sheets_el_opt: Option<u64> =
+        workbook.first_descendant(0u64, anydoc.package.xml.NS_SML, "sheets")
+    match sheets_el_opt {
+        .Some(sheets_el) => {
+            for sheet in workbook.find_all(sheets_el, anydoc.package.xml.NS_SML, "sheet") {
+                let hidden: bool = match workbook.attr_unqualified(sheet, "state") {
+                    .Some(st) => st == "hidden" || st == "veryHidden",
+                    .None => false,
+                }
+                if hidden {
+                    continue
+                }
+                let name: str = workbook.attr_unqualified(sheet, "name") ?? ""
+                let target_opt: Option<str> = match workbook.attr_qualified(
+                    sheet,
+                    anydoc.package.xml.NS_R,
+                    "id",
+                ) {
+                    .Some(rid) => wb_rels.internal_target(rid),
+                    .None => .None,
+                }
+                let target: str = match target_opt {
+                    .Some(t) => t,
+                    .None => continue,
+                }
+                match anydoc.package.path.resolve(wb_part, target) {
+                    .Ok(t) => sheets.push((name, t.path)),
+                    .Err(_) => {},
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let multi_sheet: bool = sheets.len() > 1u64
+    let doc: anydoc.model.Document =
+        anydoc.model.Document { blocks: [], notes: [], assets: [] }
+    let failed: u64 = 0u64
+    // One budget for the workbook, so sheets cannot multiply the cap.
+    let slots: u64 = 0u64
+    for (name, part) in sheets {
+        let worksheet_opt: Option<anydoc.package.xml.Dom> = pkg.optional_xml_part(part)?
+        let worksheet_id: Option<u64> = match worksheet_opt {
+            .Some(r) => r.find(0u64, anydoc.package.xml.NS_SML, "worksheet"),
+            .None => .None,
+        }
+        let worksheet: u64 = match worksheet_id {
+            .Some(w) => w,
+            .None => {
+                failed = failed + 1u64
+                continue
+            },
+        }
+        let dom: anydoc.package.xml.Dom = match worksheet_opt {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let content: SheetContent = read_sheet(dom, worksheet, shared, styles, date1904)
+        let boxes: Map<u64, Vec<anydoc.formats.sheet.controls.Checkbox>> =
+            anydoc.formats.sheet.controls.read_vml_checkboxes(mut pkg, part)?
+        content.checkboxes = boxes
+        let table_opt: Option<anydoc.model.Table> = build_table(mut content, mut slots)?
+        let table: anydoc.model.Table = match table_opt {
+            .Some(t) => t,
+            .None => continue,
+        }
+        if multi_sheet {
+            doc.blocks.push(anydoc.model.Block.heading(
+                2u8,
+                [anydoc.model.Inline.plain(name)],
+            ))
+        }
+        doc.blocks.push(anydoc.model.Block.Table(table))
+    }
+    if !sheets.is_empty() && failed == sheets.len() {
+        return .Err(anydoc.error.malformed("no sheet in the workbook could be read"))
+    }
+    .Ok(doc)
+}
+
+/// Part name for a workbook-level sibling: the relationship of the given
+/// type when present, else the conventional name next to the workbook part.
+pub fn sibling_part_name(
+    rels: anydoc.package.relationships.Relationships,
+    base: str,
+    rel: str,
+    conventional: str,
+) -> str {
+    match rels.first_of_type(rel) {
+        .Some(r) => match anydoc.package.path.resolve(base, r.target) {
+            .Ok(t) => return t.path,
+            .Err(_) => {},
+        },
+        .None => {},
+    }
+    let slash: Option<u64> = try { .Some(base.rfind("/")?) } catch { NotFound => .None }
+    match slash {
+        .Some(idx) => {
+            let dir: str = slice_owned(base, 0u64, idx)
+            "${dir}/${conventional}"
+        },
+        .None => conventional.clone(),
+    }
+}
+
+/// Load a workbook-level XML part by relationship type, falling back to the
+/// conventional name next to the workbook part.
+fn sibling_part(
+    mut pkg: anydoc.package.archive.Package,
+    rels: anydoc.package.relationships.Relationships,
+    base: str,
+    rel: str,
+    conventional: str,
+) -> Result<Option<anydoc.package.xml.Dom>, anydoc.error.ConvertError> {
+    let name: str = sibling_part_name(rels, base, rel, conventional)
+    pkg.optional_xml_part(name)
+}
+
+/// The shared string table, one cleaned entry per `si` in order.
+fn shared_strings(root: anydoc.package.xml.Dom) -> Vec<str> {
+    let sst_opt: Option<u64> = root.find(0u64, anydoc.package.xml.NS_SML, "sst")
+    let sst: u64 = match sst_opt {
+        .Some(s) => s,
+        .None => return [],
+    }
+    let out: Vec<str> = []
+    for si in root.find_all(sst, anydoc.package.xml.NS_SML, "si") {
+        let raw: str = rich_text(root, si)
+        out.push(anydoc.shared.text.clean_text(raw))
+    }
+    out
+}
+
+/// Text of an `si` or `is`: a single `t`, or rich-text `r` runs
+/// concatenated. Phonetic guides (`rPh`) are not content.
+fn rich_text(dom: anydoc.package.xml.Dom, item: u64) -> str {
+    let out: str = ""
+    for child in dom.child_elems(item) {
+        if dom.is(child, anydoc.package.xml.NS_SML, "t") {
+            out.push(dom.text(child))
+        } else if dom.is(child, anydoc.package.xml.NS_SML, "r") {
+            match dom.find(child, anydoc.package.xml.NS_SML, "t") {
+                .Some(t) => out.push(dom.text(t)),
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+/// A cell's resolved number format: General, or a parsed format code.
+pub enum CellFormat {
+    General
+    Fmt(anydoc.formats.sheet.numfmt.NumberFormat)
+}
+
+/// `xl/styles.xml` reduced to what rendering needs: the ordered `cellXfs`
+/// list, each entry's numFmtId resolved to a parsed format.
+pub struct Styles {
+    xfs: Vec<CellFormat>
+}
+
+pub fn Styles.read(root: Option<anydoc.package.xml.Dom>) -> Styles {
+    let dom: anydoc.package.xml.Dom = match root {
+        .Some(r) => r,
+        .None => return Styles { xfs: [] },
+    }
+    let custom: Map<u32, str> = Map.new<u32, str>()
+    for fmts in dom.descendants(0u64, anydoc.package.xml.NS_SML, "numFmts") {
+        for nf in dom.find_all(fmts, anydoc.package.xml.NS_SML, "numFmt") {
+            let id_opt: Option<u32> = match dom.attr_unqualified(nf, "numFmtId") {
+                .Some(v) => parse_u32_opt(v),
+                .None => .None,
+            }
+            let code_opt: Option<str> = dom.attr_unqualified(nf, "formatCode")
+            match (id_opt, code_opt) {
+                (.Some(id), .Some(code)) => custom.insert(id, code),
+                _ => {},
+            }
+        }
+    }
+    let cache: Map<u32, CellFormat> = Map.new<u32, CellFormat>()
+    let xfs: Vec<CellFormat> = []
+    let xfs_el_opt: Option<u64> =
+        dom.first_descendant(0u64, anydoc.package.xml.NS_SML, "cellXfs")
+    match xfs_el_opt {
+        .Some(xfs_el) => {
+            for xf in dom.find_all(xfs_el, anydoc.package.xml.NS_SML, "xf") {
+                let id: u32 = match dom.attr_unqualified(xf, "numFmtId") {
+                    .Some(v) => parse_u32_opt(v) ?? 0u32,
+                    .None => 0u32,
+                }
+                match cache.lookup(id) {
+                    .Some(cf) => xfs.push(cf),
+                    .None => {
+                        let cf: CellFormat = resolve_format(id, custom)
+                        cache.insert(id, cf.clone())
+                        xfs.push(cf)
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    Styles { xfs }
+}
+
+/// The format for a cell's `s` attribute, an index into `cellXfs`
+/// (default 0).
+pub fn Styles.for_cell(styles: Styles, s: Option<str>) -> CellFormat {
+    let i: u64 = match s {
+        .Some(v) => parse_u64_opt(v) ?? 0u64,
+        .None => 0u64,
+    }
+    if i < styles.xfs.len() {
+        return styles.xfs[i].clone()
+    }
+    CellFormat.General
+}
+
+/// A numFmtId's format: the file's own `numFmt` entries first, then the
+/// built-in table. Unknown ids and unsupported codes fall back to General -
+/// never to a guess.
+pub fn resolve_format(id: u32, custom: Map<u32, str>) -> CellFormat {
+    let code_opt: Option<str> = match custom.lookup(id) {
+        .Some(c) => .Some(c),
+        .None => anydoc.formats.sheet.numfmt.builtin_code(id),
+    }
+    match code_opt {
+        .Some(code) => match anydoc.formats.sheet.numfmt.NumberFormat.parse(code) {
+            .Some(f) => CellFormat.Fmt(f),
+            .None => CellFormat.General,
+        },
+        .None => CellFormat.General,
+    }
+}
+
+/// One worksheet, parsed but not yet filtered or gridded.
+pub struct SheetContent {
+    /// Rendered text by packed (row, col); empty results are absent.
+    pub cells: Map<u64, str> = Map.new<u64, str>()
+    /// Form control checkboxes by the cell they are anchored in.
+    pub checkboxes: Map<u64, Vec<anydoc.formats.sheet.controls.Checkbox>> =
+        Map.new<u64, Vec<anydoc.formats.sheet.controls.Checkbox>>()
+    pub hidden_rows: Set<u32> = Set.new<u32>()
+    /// Inclusive zero-based column ranges hidden by `cols/col` entries.
+    pub hidden_cols: Vec<(u32, u32)> = []
+    /// Inclusive zero-based merge regions (r1, c1, r2, c2), area > 1.
+    pub merges: Vec<(u32, u32, u32, u32)> = []
+}
+
+fn read_sheet(
+    dom: anydoc.package.xml.Dom,
+    worksheet: u64,
+    shared: Vec<str>,
+    styles: Styles,
+    date1904: bool,
+) -> SheetContent {
+    let out: SheetContent = SheetContent {
+        cells: Map.new<u64, str>(),
+        checkboxes: Map.new<u64, Vec<anydoc.formats.sheet.controls.Checkbox>>(),
+        hidden_rows: Set.new<u32>(),
+        hidden_cols: [],
+        merges: [],
+    }
+    for cols in dom.find_all(worksheet, anydoc.package.xml.NS_SML, "cols") {
+        for col in dom.find_all(cols, anydoc.package.xml.NS_SML, "col") {
+            let hidden: bool = match dom.attr_unqualified(col, "hidden") {
+                .Some(v) => bool_attr(v),
+                .None => false,
+            }
+            if !hidden {
+                continue
+            }
+            let min_opt: Option<u32> = match dom.attr_unqualified(col, "min") {
+                .Some(v) => match parse_u32_opt(v) {
+                    .Some(n) => if n >= 1u32 { .Some(n - 1u32) } else { .None },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let max_opt: Option<u32> = match dom.attr_unqualified(col, "max") {
+                .Some(v) => match parse_u32_opt(v) {
+                    .Some(n) => if n >= 1u32 { .Some(n - 1u32) } else { .None },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            match (min_opt, max_opt) {
+                (.Some(min), .Some(max)) => {
+                    if min <= max {
+                        let capped: u32 = if max > MAX_COLS - 1u32 { MAX_COLS - 1u32 } else { max }
+                        out.hidden_cols.push((min, capped))
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    let next_row: u32 = 0u32
+    for sd in dom.find_all(worksheet, anydoc.package.xml.NS_SML, "sheetData") {
+        for row in dom.find_all(sd, anydoc.package.xml.NS_SML, "row") {
+            let r_opt: Option<u32> = match dom.attr_unqualified(row, "r") {
+                .Some(v) => match parse_u32_opt(v) {
+                    .Some(n) => if n >= 1u32 { .Some(n - 1u32) } else { .None },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let r: u32 = r_opt ?? next_row
+            if r >= MAX_ROWS {
+                continue
+            }
+            next_row = r + 1u32
+            let row_hidden: bool = match dom.attr_unqualified(row, "hidden") {
+                .Some(v) => bool_attr(v),
+                .None => false,
+            }
+            if row_hidden {
+                out.hidden_rows.insert(r)
+            }
+            let next_col: u32 = 0u32
+            for c in dom.find_all(row, anydoc.package.xml.NS_SML, "c") {
+                // Position comes from the cell's own reference: a row may skip
+                // cells entirely, so iteration order says nothing.
+                let cr: u32 = r
+                let cc: u32 = next_col
+                match dom.attr_unqualified(c, "r") {
+                    .Some(rstr) => match parse_ref(rstr) {
+                        .Some(rc) => {
+                            cr = rc.0
+                            cc = rc.1
+                        },
+                        .None => continue,
+                    },
+                    .None => {},
+                }
+                next_col = cc + 1u32
+                if cr >= MAX_ROWS || cc >= MAX_COLS {
+                    continue
+                }
+                let text: str = cell_text(dom, c, shared, styles, date1904)
+                if !text.is_empty() {
+                    out.cells.insert(anydoc.formats.sheet.controls.cell_key(cr, cc), text)
+                }
+            }
+        }
+    }
+    for mc in dom.find_all(worksheet, anydoc.package.xml.NS_SML, "mergeCells") {
+        for merge in dom.find_all(mc, anydoc.package.xml.NS_SML, "mergeCell") {
+            let region_opt: Option<(u32, u32, u32, u32)> =
+                match dom.attr_unqualified(merge, "ref") {
+                    .Some(v) => parse_region(v),
+                    .None => .None,
+                }
+            match region_opt {
+                .Some(reg) => {
+                    let (r1, c1, r2, c2) = reg
+                    if r1 != r2 || c1 != c2 {
+                        out.merges.push(reg)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+/// A cell's rendered text, per its `t` type and resolved number format.
+fn cell_text(
+    dom: anydoc.package.xml.Dom,
+    c: u64,
+    shared: Vec<str>,
+    styles: Styles,
+    date1904: bool,
+) -> str {
+    let fmt: CellFormat = styles.for_cell(dom.attr_unqualified(c, "s"))
+    let value: str = match dom.find(c, anydoc.package.xml.NS_SML, "v") {
+        .Some(v) => dom.text(v),
+        .None => "",
+    }
+    let t: str = dom.attr_unqualified(c, "t") ?? "n"
+    match t {
+        "s" => {
+            let v: str = value
+            match parse_u64_opt(v.trim()) {
+                .Some(i) => {
+                    if i < shared.len() {
+                        format_as_text(fmt, shared[i])
+                    } else {
+                        ""
+                    }
+                },
+                .None => "",
+            }
+        },
+        "str" => {
+            let cleaned: str = anydoc.shared.text.clean_text(value)
+            format_as_text(fmt, cleaned)
+        },
+        "inlineStr" => {
+            let text: str = match dom.find(c, anydoc.package.xml.NS_SML, "is") {
+                .Some(is) => {
+                    let raw: str = rich_text(dom, is)
+                    anydoc.shared.text.clean_text(raw)
+                },
+                .None => "",
+            }
+            format_as_text(fmt, text)
+        },
+        "b" => match value.trim() {
+            "1" => "TRUE",
+            "true" => "TRUE",
+            "0" => "FALSE",
+            "false" => "FALSE",
+            _ => "",
+        },
+        "e" => anydoc.shared.text.clean_text(value),
+        "d" => anydoc.shared.text.clean_text(value),
+        _ => {
+            let v: str = value.trim()
+            if v.is_empty() {
+                return ""
+            }
+            let n: f64 = match parse_f64_opt(v) {
+                .Some(x) => x,
+                .None => return "",
+            }
+            render_number(fmt, n, date1904)
+        },
+    }
+}
+
+/// Render a numeric cell through its resolved format.
+pub fn render_number(fmt: CellFormat, n: f64, date1904: bool) -> str {
+    let text: str = match fmt {
+        CellFormat.General => anydoc.shared.floatfmt.spreadsheet(n),
+        CellFormat.Fmt(f) => match f.format_number(n) {
+            anydoc.formats.sheet.numfmt.Rendered.General { value, prefix, suffix } => {
+                "${prefix}${anydoc.shared.floatfmt.spreadsheet(value)}${suffix}"
+            },
+            anydoc.formats.sheet.numfmt.Rendered.Text(s) => s,
+            anydoc.formats.sheet.numfmt.Rendered.DateTime(parts) => {
+                render_serial(n, parts, date1904)
+            },
+        },
+    }
+    anydoc.shared.text.clean_text(text)
+}
+
+pub fn format_as_text(fmt: CellFormat, text: str) -> str {
+    match fmt {
+        CellFormat.Fmt(f) => match f.format_text(text) {
+            .Some(s) => anydoc.shared.text.clean_text(s),
+            .None => text.clone(),
+        },
+        CellFormat.General => text.clone(),
+    }
+}
+
+/// Materialize a sheet's grid: visibility filtering, the populated extent
+/// widened to cover intersecting merge regions, and merges remapped onto
+/// the surviving rows and columns.
+pub fn build_table(
+    mut sheet: SheetContent,
+    mut slots: u64,
+) -> Result<Option<anydoc.model.Table>, anydoc.error.ConvertError> {
+    // Hidden coordinates as sorted lists: lookups and first-visible scans
+    // stay logarithmic.
+    let hidden_rows: Vec<u32> = []
+    for r in sheet.hidden_rows.items_view() {
+        hidden_rows.push(r)
+    }
+    hidden_rows.sort()
+    let hidden_cols: Vec<u32> = expand_ranges(sheet.hidden_cols)
+
+    // Cell text and anchored checkboxes become one inline map; the rest of
+    // the assembly no longer cares which was which.
+    let cells: Map<u64, Vec<anydoc.model.Inline>> =
+        Map.new<u64, Vec<anydoc.model.Inline>>()
+    for (at, boxes) in sheet.checkboxes.clone().into_entries() {
+        let row: u32 = (at / 4294967296u64).to_u32()
+        let col: u32 = (at % 4294967296u64).to_u32()
+        if row < MAX_ROWS && col < MAX_COLS {
+            let text_opt: Option<str> = sheet.cells.remove(at)
+            cells.insert(at, anydoc.formats.sheet.controls.cell_inlines(text_opt, boxes))
+        }
+    }
+    for (at, text) in sheet.cells.clone().into_entries() {
+        cells.insert(at, [anydoc.model.Inline.plain(text)])
+    }
+    // A merge with no surviving row or column disappears with its content.
+    // One whose origin is hidden keeps its content at the first surviving
+    // position it covers, so the value is not lost.
+    let kept_merges: Vec<(u32, u32, u32, u32)> = []
+    for merge in sheet.merges {
+        let (r1, c1, r2, c2) = merge
+        let vr_opt: Option<u32> = first_visible(hidden_rows, r1, r2)
+        let vc_opt: Option<u32> = first_visible(hidden_cols, c1, c2)
+        match (vr_opt, vc_opt) {
+            (.Some(vr), .Some(vc)) => {
+                if vr != r1 || vc != c1 {
+                    let old_key: u64 = anydoc.formats.sheet.controls.cell_key(r1, c1)
+                    match cells.remove(old_key) {
+                        .Some(text) => {
+                            cells.insert(
+                                anydoc.formats.sheet.controls.cell_key(vr, vc),
+                                text,
+                            )
+                        },
+                        .None => {},
+                    }
+                }
+                kept_merges.push(merge)
+            },
+            _ => {},
+        }
+    }
+    sheet.merges = kept_merges
+
+    // Populated extent over visible cells only.
+    let bounds: Option<(u32, u32, u32, u32)> = .None
+    for key in cells.keys_view() {
+        let r: u32 = (key / 4294967296u64).to_u32()
+        let c: u32 = (key % 4294967296u64).to_u32()
+        if contains_sorted(hidden_rows, r) || contains_sorted(hidden_cols, c) {
+            continue
+        }
+        match bounds {
+            .None => bounds = .Some((r, c, r, c)),
+            .Some((r1, c1, r2, c2)) => {
+                let nr1: u32 = if r < r1 { r } else { r1 }
+                let nc1: u32 = if c < c1 { c } else { c1 }
+                let nr2: u32 = if r > r2 { r } else { r2 }
+                let nc2: u32 = if c > c2 { c } else { c2 }
+                bounds = .Some((nr1, nc1, nr2, nc2))
+            },
+        }
+    }
+    let (r1, c1, r2, c2) = match bounds {
+        .Some(b) => b,
+        .None => return .Ok(.None),
+    }
+    let r1v: u32 = r1
+    let c1v: u32 = c1
+    let r2v: u32 = r2
+    let c2v: u32 = c2
+    // Merge regions touching the populated extent widen it to their full
+    // size; the rest are dropped.
+    let touching: Vec<(u32, u32, u32, u32)> = []
+    for merge in sheet.merges {
+        let (mr1, mc1, mr2, mc2) = merge
+        if mr1 <= r2v && mr2 >= r1v && mc1 <= c2v && mc2 >= c1v {
+            touching.push(merge)
+        }
+    }
+    sheet.merges = touching
+    for merge in sheet.merges {
+        let (mr1, mc1, mr2, mc2) = merge
+        if mr1 < r1v { r1v = mr1 }
+        if mc1 < c1v { c1v = mc1 }
+        if mr2 > r2v { r2v = mr2 }
+        if mc2 > c2v { c2v = mc2 }
+    }
+
+    let row_map: Vec<u32> = []
+    let rr: u32 = r1v
+    while rr <= r2v {
+        if !contains_sorted(hidden_rows, rr) {
+            row_map.push(rr)
+        }
+        if rr == r2v {
+            break
+        }
+        rr = rr + 1u32
+    }
+    let col_map: Vec<u32> = []
+    let cc: u32 = c1v
+    while cc <= c2v {
+        if !contains_sorted(hidden_cols, cc) {
+            col_map.push(cc)
+        }
+        if cc == c2v {
+            break
+        }
+        cc = cc + 1u32
+    }
+    if row_map.is_empty() || col_map.is_empty() {
+        return .Ok(.None)
+    }
+    // Charged before materializing, and across the workbook rather than per
+    // sheet.
+    slots = std.u64.saturating_add(slots, row_map.len() * col_map.len())
+    if slots > anydoc.package.limits.MAX_GRID_SLOTS {
+        return .Err(anydoc.error.ConvertError.ResourceLimit {
+            limit: "max_grid_slots",
+            detail: "workbook extent covers ${slots} grid positions",
+        })
+    }
+
+    // Remap merges onto the surviving coordinates. The covered-position set
+    // is charged against the expansion budget up front.
+    let origins: Map<u64, (u32, u32)> = Map.new<u64, (u32, u32)>()
+    let covered: Set<u64> = Set.new<u64>()
+    let expansion: u64 = 0u64
+    for merge in sheet.merges {
+        let (mr1, mc1, mr2, mc2) = merge
+        let (r0, rn) = visible_span(row_map, mr1, mr2)
+        let (c0, cn) = visible_span(col_map, mc1, mc2)
+        if rn * cn <= 1u64 {
+            continue
+        }
+        expansion = std.u64.saturating_add(expansion, rn * cn - 1u64)
+        if expansion > anydoc.package.limits.MAX_EXPANSION {
+            return .Err(anydoc.error.ConvertError.ResourceLimit {
+                limit: "max_expansion",
+                detail: "merge reg expansion exceeds the content budget",
+            })
+        }
+        origins.insert(r0 * 4294967296u64 + c0, (cn.to_u32(), rn.to_u32()))
+        let r: u64 = r0
+        while r < r0 + rn {
+            let c: u64 = c0
+            while c < c0 + cn {
+                if !(r == r0 && c == c0) {
+                    covered.insert(r * 4294967296u64 + c)
+                }
+                c = c + 1u64
+            }
+            r = r + 1u64
+        }
+    }
+
+    let builder: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    // A merge is real extent: trailing rows it covers stay in the grid.
+    builder.keep_covered_tail()
+    let ri: u64 = 0u64
+    while ri < row_map.len() {
+        builder.next_row()
+        let ci: u64 = 0u64
+        while ci < col_map.len() {
+            let pos_key: u64 = ri * 4294967296u64 + ci
+            if covered.contains(pos_key) {
+                let _ = builder.covered()
+                ci = ci + 1u64
+                continue
+            }
+            let row: u32 = row_map[ri]
+            let col: u32 = col_map[ci]
+            let cell_key: u64 = anydoc.formats.sheet.controls.cell_key(row, col)
+            let cell: anydoc.model.Cell = match cells.remove(cell_key) {
+                .Some(inlines) => anydoc.model.Cell.from_inlines(inlines),
+                .None => anydoc.model.Cell.new([]),
+            }
+            match origins.lookup(pos_key) {
+                .Some(span) => {
+                    let _ = builder.place(anydoc.model.Cell.spanning(
+                        cell.blocks.clone(),
+                        span.0,
+                        span.1,
+                    ))?
+                },
+                .None => {
+                    let _ = builder.place(cell)?
+                },
+            }
+            ci = ci + 1u64
+        }
+        ri = ri + 1u64
+    }
+    // A spreadsheet marks no header row, so the shape of the data decides.
+    let table: anydoc.model.Table = builder.finish(anydoc.model.TableKind.Data)
+    if table.grid.is_empty() {
+        return .Ok(.None)
+    }
+    table.header_rows = anydoc.shared.header.resolve_header_rows(table, 0u64)
+    .Ok(.Some(table))
+}
+
+/// Flatten inclusive ranges into a sorted, deduplicated coordinate list.
+fn expand_ranges(ranges: Vec<(u32, u32)>) -> Vec<u32> {
+    let sorted: Vec<(u32, u32)> = ranges.clone()
+    sorted.sort()
+    let out: Vec<u32> = []
+    let next: u32 = 0u32
+    for pair in sorted {
+        let (a, b) = pair
+        let start: u32 = if a > next { a } else { next }
+        if start <= b {
+            let x: u32 = start
+            while x <= b {
+                out.push(x)
+                if x == b {
+                    break
+                }
+                x = x + 1u32
+            }
+        }
+        let b1: u32 = std.u32.saturating_add(b, 1u32)
+        if b1 > next {
+            next = b1
+        }
+    }
+    out
+}
+
+fn partition_point_lt(xs: Vec<u32>, lo: u32) -> u64 {
+    let a: u64 = 0u64
+    let b: u64 = xs.len()
+    while a < b {
+        let mid: u64 = (a + b) / 2u64
+        if xs[mid] < lo {
+            a = mid + 1u64
+        } else {
+            b = mid
+        }
+    }
+    a
+}
+
+fn partition_point_le(xs: Vec<u32>, hi: u32) -> u64 {
+    let a: u64 = 0u64
+    let b: u64 = xs.len()
+    while a < b {
+        let mid: u64 = (a + b) / 2u64
+        if xs[mid] <= hi {
+            a = mid + 1u64
+        } else {
+            b = mid
+        }
+    }
+    a
+}
+
+fn contains_sorted(xs: Vec<u32>, x: u32) -> bool {
+    let i: u64 = partition_point_lt(xs, x)
+    i < xs.len() && xs[i] == x
+}
+
+fn visible_span(map: Vec<u32>, lo: u32, hi: u32) -> (u64, u64) {
+    let a: u64 = partition_point_lt(map, lo)
+    let b: u64 = partition_point_le(map, hi)
+    (a, b - a)
+}
+
+/// First coordinate in `lo..=hi` absent from the sorted hidden list.
+fn first_visible(hidden: Vec<u32>, lo: u32, hi: u32) -> Option<u32> {
+    let start: u64 = partition_point_lt(hidden, lo)
+    let tail_len: u64 = hidden.len() - start
+    let a: u64 = 0u64
+    let b: u64 = tail_len
+    while a < b {
+        let mid: u64 = (a + b) / 2u64
+        if hidden[start + mid] == lo + mid.to_u32() {
+            a = mid + 1u64
+        } else {
+            b = mid
+        }
+    }
+    if a > 4294967295u64 - lo.to_u64() {
+        return .None
+    }
+    let first: u32 = lo + a.to_u32()
+    if first <= hi { .Some(first) } else { .None }
+}
+
+/// Render a date/time serial the way the crate always has: elapsed formats
+/// as a duration, sub-day serials as a time of day, everything else as an
+/// ISO-like date with the midnight time omitted.
+pub fn render_serial(
+    serial: f64,
+    parts: anydoc.formats.sheet.numfmt.DateParts,
+    date1904: bool,
+) -> str {
+    if !serial.is_finite() {
+        return anydoc.shared.floatfmt.spreadsheet(serial)
+    }
+    if parts.elapsed {
+        return anydoc.shared.floatfmt.duration_days(serial)
+    }
+    if !parts.date {
+        return anydoc.shared.floatfmt.time_of_day(serial.fract())
+    }
+    // A serial carrying no whole day has no date for a date format to show;
+    // the clock a combined format also names still renders.
+    if serial.abs() < 1.0f64 {
+        return if parts.time {
+            anydoc.shared.floatfmt.time_of_day(serial)
+        } else {
+            anydoc.shared.floatfmt.spreadsheet(serial)
+        }
+    }
+    // Out of the representable date range (through 9999-12-31): the serial
+    // is not a date, show the number.
+    if !(serial >= 0.0f64 && serial < 2958466.0f64) {
+        return anydoc.shared.floatfmt.spreadsheet(serial)
+    }
+    let days: i64 = serial.trunc().to_i64()
+    // The fictitious 1900-02-29 has no date to render and would otherwise
+    // collapse onto serial 59.
+    if !date1904 && days == 60i64 {
+        return anydoc.shared.floatfmt.spreadsheet(serial)
+    }
+    let secs: i64 = (serial.fract() * 86400.0f64).round().to_i64()
+    let secs_v: i64 = secs
+    let days_v: i64 = days
+    if secs_v >= 86400i64 {
+        secs_v = 0i64
+        days_v = days_v + 1i64
+    }
+    let civil_days: i64 = if date1904 {
+        days_v + days_from_civil(1904i64, 1u32, 1u32)
+    } else {
+        // 1900 system: serial 1 is 1900-01-01, and the fictitious
+        // 1900-02-29 (serial 60) offsets everything after it by one day.
+        let offset: i64 = if days_v >= 60i64 { 1i64 } else { 0i64 }
+        days_v - offset + days_from_civil(1899i64, 12u32, 31u32)
+    }
+    let (y, m, d) = civil_from_days(civil_days)
+    if !(y >= 1i64 && y <= 9999i64) {
+        return anydoc.shared.floatfmt.spreadsheet(serial)
+    }
+    let out: str = "${pad4(y.to_u64())}-${anydoc.shared.floatfmt.pad2(m.to_u64())}-${anydoc.shared.floatfmt.pad2(d.to_u64())}"
+    if parts.time && secs_v != 0i64 {
+        let su: u64 = secs_v.to_u64()
+        let h: u64 = su / 3600u64
+        let mi: u64 = (su % 3600u64) / 60u64
+        let s: u64 = su % 60u64
+        out.push(" ${anydoc.shared.floatfmt.pad2(h)}:${anydoc.shared.floatfmt.pad2(mi)}:${anydoc.shared.floatfmt.pad2(s)}")
+    }
+    out
+}
+
+fn pad4(n: u64) -> str {
+    if n < 10u64 {
+        "000${n}"
+    } else if n < 100u64 {
+        "00${n}"
+    } else if n < 1000u64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+/// Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y2: i64 = y - (if m <= 2u32 { 1i64 } else { 0i64 })
+    let era: i64 = div_euclid_i64(y2, 400i64)
+    let yoe: i64 = y2 - era * 400i64
+    let mp: i64 = ((m + 9u32) % 12u32).to_i64()
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d.to_i64() - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// A civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z2: i64 = z + 719468i64
+    let era: i64 = div_euclid_i64(z2, 146097i64)
+    let doe: i64 = z2 - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: u32 = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to_u32()
+    let m: u32 = (if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }).to_u32()
+    let y_out: i64 = y + (if m <= 2u32 { 1i64 } else { 0i64 })
+    (y_out, m, d)
+}
+
+/// A cell reference (`C3`) as zero-based (row, column); the column letters
+/// are bijective base-26.
+fn parse_ref(r: str) -> Option<(u32, u32)> {
+    let digits_at: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < r.len() {
+        let b: u8 = r.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            digits_at = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let da: u64 = match digits_at {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let letters: str = slice_owned(r, 0u64, da)
+    let digits: str = slice_owned(r, da, r.len())
+    if letters.is_empty() {
+        return .None
+    }
+    let col: u32 = 0u32
+    for ch in letters.chars() {
+        let cu: u32 = ch.to_u64().to_u32()
+        let is_alpha: bool = (cu >= 65u32 && cu <= 90u32) || (cu >= 97u32 && cu <= 122u32)
+        if !is_alpha {
+            return .None
+        }
+        let upper: u32 = if cu >= 97u32 && cu <= 122u32 { cu - 32u32 } else { cu }
+        let add: u32 = upper - 65u32 + 1u32
+        let next: u64 = col.to_u64() * 26u64 + add.to_u64()
+        if next > MAX_COLS.to_u64() {
+            return .None
+        }
+        col = next.to_u32()
+    }
+    let row: u64 = match parse_u64_opt(digits) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if row < 1u64 || row > MAX_ROWS.to_u64() {
+        return .None
+    }
+    .Some(((row - 1u64).to_u32(), col - 1u32))
+}
+
+/// A merge reference (`F1:O3`, or a single cell) as an inclusive normalized
+/// reg.
+fn parse_region(r: str) -> Option<(u32, u32, u32, u32)> {
+    let colon: Option<u64> = try { .Some(r.find(":")?) } catch { NotFound => .None }
+    let a: str = match colon {
+        .Some(idx) => slice_owned(r, 0u64, idx),
+        .None => r.clone(),
+    }
+    let b: str = match colon {
+        .Some(idx) => slice_owned(r, idx + 1u64, r.len()),
+        .None => r.clone(),
+    }
+    let (r1, c1) = match parse_ref(a.trim()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let (r2, c2) = match parse_ref(b.trim()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let min_r: u32 = if r1 < r2 { r1 } else { r2 }
+    let min_c: u32 = if c1 < c2 { c1 } else { c2 }
+    let max_r: u32 = if r1 > r2 { r1 } else { r2 }
+    let max_c: u32 = if c1 > c2 { c1 } else { c2 }
+    .Some((min_r, min_c, max_r, max_c))
+}
+
+/// XML schema boolean attribute.
+fn bool_attr(v: str) -> bool {
+    let t: str = v.trim()
+    t == "1" || t == "true"
+}
