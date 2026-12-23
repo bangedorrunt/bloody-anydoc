@@ -1,86 +1,82 @@
 namespace anydoc.formats.pdf
 
-// PDF via the built-in `pkg/pdf` package. This module is the seam: the
-// reference uses pdf-inspector, which emits Markdown directly; pkg/pdf
-// extracts raw text, so PDF output is plain extracted text here (documented
-// gap). Scanned or image-only pages error with `NeedsOcr` naming them.
+// PDF via the pure-Blood pdf-inspector port (`pdf_inspector`), mirroring the
+// reference `src/formats/pdf.rs`: pdf-inspector emits Markdown directly, and
+// scanned or image-only pages error with `NeedsOcr` naming them.
 
-fn map_error(e: pdf.Error) -> anydoc.error.ConvertError {
+pub fn map_error(e: pdf_inspector.PdfError) -> anydoc.error.ConvertError {
     match e {
-        pdf.Error.LimitExceeded { what } => anydoc.error.ConvertError.ResourceLimit {
-            limit: "pdf_limit",
-            detail: what.clone(),
-        },
-        pdf.Error.Unsupported { what } => anydoc.error.ConvertError.Unsupported("PDF feature: ${what}"),
-        pdf.Error.InvalidHeader => anydoc.error.malformed("not a PDF: invalid header"),
-        pdf.Error.MissingStartXref => anydoc.error.malformed("invalid PDF structure"),
-        _ => anydoc.error.malformed("invalid PDF structure: ${pdf.format_pdf_error(e)}"),
+        .Encrypted => anydoc.error.ConvertError.Encrypted,
+        .Io { message } => anydoc.error.ConvertError.Io(message.clone()),
+        .NotAPdf { hint } => anydoc.error.malformed("not a PDF: ${hint}"),
+        .InvalidStructure => anydoc.error.malformed("invalid PDF structure"),
+        .Parse { message } => anydoc.error.malformed(message.clone()),
     }
 }
 
-fn contains_encrypt(bytes: Vec<u8>) -> bool {
-    let needle: [u8; 8] = [47u8, 69u8, 110u8, 99u8, 114u8, 121u8, 112u8, 116u8]
-    if bytes.len() < 8u64 {
-        return false
+pub fn pdf_type_debug(t: pdf_inspector.PdfType) -> str {
+    match t {
+        .TextBased => "TextBased",
+        .Scanned => "Scanned",
+        .ImageBased => "ImageBased",
+        .Mixed => "Mixed",
     }
-    let i: u64 = 0u64
-    while i + 8u64 <= bytes.len() {
-        let ok: bool = true
-        let k: u64 = 0u64
-        while k < 8u64 {
-            if bytes[i + k] != needle[k] {
-                ok = false
-                break
+}
+
+/// Decide whether flagged pages still need OCR after extraction. Detection
+/// samples content streams and over-reports short or image-heavy text pages;
+/// extraction knows which of them yielded no text.
+pub fn ocr_decision(flagged: Vec<u32>, extracted: Vec<u32>, page_count: u32) -> Result<(), anydoc.error.ConvertError> {
+    if flagged.is_empty() {
+        return .Ok(())
+    }
+    if extracted.is_empty() {
+        return .Ok(())
+    }
+    .Err(anydoc.error.ConvertError.NeedsOcr { pages: extracted.clone(), page_count })
+}
+
+/// Finalize pdf-inspector Markdown: non-empty output gets exactly one trailing
+/// newline; missing or whitespace-only output is unsupported with the PDF type
+/// and page count in the reference's Debug format.
+pub fn finalize_markdown(markdown: Option<str>, pdf_type: pdf_inspector.PdfType, page_count: u32) -> Result<str, anydoc.error.ConvertError> {
+    match markdown {
+        .Some(md) if !md.trim().is_empty() => {
+            let out: str = md.clone()
+            if !out.ends_with("\n") {
+                out.push("\n")
             }
-            k = k + 1u64
-        }
-        if ok {
-            return true
-        }
-        i = i + 1u64
+            .Ok(out)
+        },
+        _ => .Err(anydoc.error.ConvertError.Unsupported("PDF has no extractable text (${pdf_type_debug(pdf_type)}, ${page_count} pages)")),
     }
-    false
 }
 
 pub fn to_markdown(bytes: Vec<u8>) -> Result<str, anydoc.error.ConvertError> {
-    if contains_encrypt(bytes.clone()) {
-        return .Err(anydoc.error.ConvertError.Encrypted)
-    }
-    let doc_res: Result<pdf.Doc, pdf.Error> = try { .Ok(pdf.parse_doc(bytes.view_of())?) } catch { e => .Err(e) }
-    let doc: pdf.Doc = match doc_res {
-        .Ok(d) => d,
+    let res: Result<pdf_inspector.PdfProcessResult, pdf_inspector.PdfError> = pdf_inspector.process_pdf_mem(bytes.view_of())
+    let result: pdf_inspector.PdfProcessResult = match res {
+        .Ok(r) => r,
         .Err(e) => return .Err(map_error(e)),
     }
-    let pages_res: Result<Vec<pdf.PageInfo>, pdf.Error> = try { .Ok(pdf.collect_pages(bytes.view_of(), mut doc)?) } catch { e => .Err(e) }
-    let pages: Vec<pdf.PageInfo> = match pages_res {
-        .Ok(p) => p,
-        .Err(e) => return .Err(map_error(e)),
+    let flagged: Vec<u32> = []
+    for i in 0..result.pages_needing_ocr.len() {
+        flagged.push(result.pages_needing_ocr[i] - 1u32)
     }
-    let page_count: u32 = pages.len().to_u32()
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let text_res: Result<(), pdf.Error> = try { .Ok(pdf.extract_all_text(bytes.view_of(), mut doc, pages.view_of(), mut out)?) } catch { e => .Err(e) }
-    match text_res {
-        .Ok(_) => {},
-        .Err(e) => return .Err(map_error(e)),
-    }
-    let text: str = std.text.from_utf8_lossy(out.view_of())
-    let segments: Vec<str> = text.split("\u{c}")
-    let needs_ocr: Vec<u32> = []
-    let pi: u64 = 0u64
-    while pi < page_count.to_u64() {
-        let seg: str = if pi < segments.len() { segments[pi].clone() } else { "" }
-        if seg.trim().is_empty() {
-            needs_ocr.push((pi + 1u64).to_u32())
+    let extracted: Vec<u32> = []
+    if !flagged.is_empty() {
+        let ext_res: Result<pdf_inspector.PagesExtractionResult, pdf_inspector.PdfError> = pdf_inspector.extract_pages_markdown_mem(bytes.view_of(), .Some(flagged.clone()))
+        match ext_res {
+            .Ok(x) => {
+                for i in 0..x.pages_needing_ocr.len() {
+                    extracted.push(x.pages_needing_ocr[i])
+                }
+            },
+            .Err(e) => return .Err(map_error(e)),
         }
-        pi = pi + 1u64
     }
-    if !needs_ocr.is_empty() {
-        return .Err(anydoc.error.ConvertError.NeedsOcr { pages: needs_ocr, page_count })
+    match ocr_decision(flagged, extracted, result.page_count) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
     }
-    let trimmed: str = text.trim_end()
-    if trimmed.is_empty() {
-        return .Err(anydoc.error.ConvertError.Unsupported("PDF has no extractable text (${page_count} pages)"))
-    }
-    let result: str = "${trimmed}\n"
-    .Ok(result)
+    finalize_markdown(result.markdown.clone(), result.pdf_type, result.page_count)
 }

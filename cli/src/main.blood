@@ -7,6 +7,39 @@ fn write_stdout(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } 
     std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
 }
 
+priv fn file_stem(path: str) -> str {
+    let base_start: u64 = 0u64
+    if path.contains("/") {
+        let slash: u64 = try { path.rfind("/")? } catch { NotFound => 0u64 }
+        base_start = slash + 1u64
+    }
+    let base: str = path[base_start..].clone()
+    let dot: u64 = try { base.rfind(".")? } catch { NotFound => return base }
+    if dot == 0u64 {
+        return base
+    }
+    base[0..dot].clone()
+}
+
+priv fn split_media_type(media: str) -> (str, str) {
+    let idx: u64 = try { media.find("/")? } catch { NotFound => return ("", "") }
+    (media[0..idx].clone(), media[idx + 1u64..].clone())
+}
+
+priv fn asset_extension(media: str) -> str {
+    let (kind, subtype) = split_media_type(media)
+    if kind == "image" {
+        let out: str = ""
+        for c in subtype.chars() {
+            if (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) {
+                std.text.push_char(mut out, c)
+            }
+        }
+        return out
+    }
+    "bin"
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args: Vec<str> = std.os.args()
@@ -19,7 +52,7 @@ pub fn main() -> u8 {
             }
         }
         if first == "--help" || first == "-h" {
-            let help: str = "usage: anydoc <file> [-f <format>] [-o <output>] [--assets <dir>]\n\nConvert a document to GitHub-Flavored Markdown.\n\nOptions:\n  -f, --format <format>   force input format (doc, docx, odt, pdf, ppt, pptx, rtf, epub, xlsx, ods, odp, csv)\n  -o, --output <file>     write Markdown to a file instead of stdout\n  --assets <dir>          accepted for compatibility (ignored)\n  -h, --help              show this help\n  -V, --version           show version\n"
+            let help: str = "usage: anydoc <file> [-f <format>] [-o <output>] [--assets <dir>]\n\nConvert a document to GitHub-Flavored Markdown.\n\nOptions:\n  -f, --format <format>   force input format (doc, docx, odt, pdf, ppt, pptx, rtf, epub, xlsx, ods, odp, csv)\n  -o, --output <file>     write Markdown to a file instead of stdout\n  --assets <dir>          write embedded assets to a directory\n  -h, --help              show this help\n  -V, --version           show version\n"
             let w: Result<(), std.sys.IoError> = try { .Ok(write_stdout(help)?) } catch { e => .Err(e) }
             match w {
                 .Ok(_) => return 0u8,
@@ -29,7 +62,7 @@ pub fn main() -> u8 {
         let input: str = ""
         let output: Option<str> = .None
         let format: Option<anydoc.Format> = .None
-        let bad_format: str = ""
+        let assets: Option<str> = .None
         let i: u64 = 0u64
         while i < args.len() {
             let a: str = args[i].clone()
@@ -43,22 +76,24 @@ pub fn main() -> u8 {
                 if i < args.len() {
                     match anydoc.Format.from_extension(args[i]) {
                         .Some(f) => format = .Some(f),
-                        .None => bad_format = args[i].clone(),
+                        .None => {
+                            std.sys.Stdio.eprintln("error: unknown format: ${args[i]}")
+                            return 1u8
+                        },
                     }
                 }
             } else if a == "--assets" {
                 i = i + 1u64
+                if i < args.len() {
+                    assets = .Some(args[i].clone())
+                }
             } else {
                 input = a
             }
             i = i + 1u64
         }
-        if !bad_format.is_empty() {
-            std.sys.Stdio.eprintln("error: unknown format: ${bad_format}")
-            return 1u8
-        }
         if input.is_empty() {
-            std.sys.Stdio.eprintln("usage: anydoc <file> [-f csv] [-o out.md]")
+            std.sys.Stdio.eprintln("usage: anydoc <file> [-f csv] [-o out.md] [--assets dir]")
             return 1u8
         }
         let bytes: Vec<u8> = try { std.sys.Fs.read(input)? } catch {
@@ -81,31 +116,70 @@ pub fn main() -> u8 {
                 return 1u8
             },
         }
-        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(fmt))
+        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes.clone(), .Some(fmt))
         match res {
             .Ok(md) => {
+                let write_ok: bool = true
                 match output {
                     .Some(out) => {
                         let w: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(out, std.bytes.of_str(md))?) } catch { e => .Err(e) }
                         match w {
-                            .Ok(_) => 0u8,
+                            .Ok(_) => {},
                             .Err(_) => {
                                 std.sys.Stdio.eprintln("error: io error: failed to write ${out}")
-                                1u8
+                                write_ok = false
                             },
                         }
                     },
                     .None => {
                         let w: Result<(), std.sys.IoError> = try { .Ok(write_stdout(md)?) } catch { e => .Err(e) }
                         match w {
-                            .Ok(_) => 0u8,
+                            .Ok(_) => {},
                             .Err(_) => {
                                 std.sys.Stdio.eprintln("error: io error: failed to write stdout")
-                                1u8
+                                write_ok = false
                             },
                         }
                     },
                 }
+                if !write_ok {
+                    return 1u8
+                }
+                if assets is .Some(dir) {
+                    let doc_res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.to_document(bytes, .Some(fmt))
+                    let doc: anydoc.model.Document = match doc_res {
+                        .Ok(d) => d,
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("error: ${anydoc.error.ConvertError.message(e)}")
+                            return 1u8
+                        },
+                    }
+                    let mk: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.make_dir_all(dir)?) } catch { e => .Err(e) }
+                    match mk {
+                        .Ok(_) => {},
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("error: io error: failed to create ${dir}")
+                            return 1u8
+                        },
+                    }
+                    let stem: str = file_stem(input)
+                    let count: u64 = doc.assets.len()
+                    for asset in doc.assets {
+                        let ext: str = asset_extension(asset.media_type)
+                        let name: str = "${stem}-${asset.id.index}.${ext}"
+                        let target: str = std.path.join(dir, name)
+                        let w: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(target, asset.bytes.clone())?) } catch { e => .Err(e) }
+                        match w {
+                            .Ok(_) => {},
+                            .Err(_) => {
+                                std.sys.Stdio.eprintln("error: io error: failed to write ${target}")
+                                return 1u8
+                            },
+                        }
+                    }
+                    std.sys.Stdio.eprintln("wrote ${count} assets to ${dir}")
+                }
+                0u8
             },
             .Err(e) => {
                 std.sys.Stdio.eprintln("error: ${anydoc.error.ConvertError.message(e)}")

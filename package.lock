@@ -19,6 +19,15 @@ Lock {
       path: "pkg/pdf"
     }
     LockedDep {
+      name: "pdf_inspector"
+      url: "https://github.com/bangedorrunt/bloody-pdf-inspector.git"
+      version: "0.1.0"
+      commit: "e58a130f5e356e2eb8d1cc3644275e2035ea1976"
+      hash: "blake3:fc872c656f590cf32aa718af22f923a11d45be4c33d64594e7b7270e66f648cc"
+      deps: ["pdf"]
+      caps: [.Fs]
+    }
+    LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

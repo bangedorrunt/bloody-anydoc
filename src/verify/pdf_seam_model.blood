@@ -1,0 +1,473 @@
+namespace anydoc.verify.pdf_seam_model
+
+// Abstract state of the PDF seam protocol: process_pdf_mem result (type,
+// flagged pages, markdown shape, page count), optional per-page extraction
+// when pages are flagged, OCR decision, and final Markdown/error outcome.
+// The model is bounded to 4 PDF types, 2 page counts, 4 markdown shapes, and
+// 5 PDF error kinds so exhaustive exploration stays small.
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct PdfState {
+    pub phase: u8
+    pub pdf_type: u8
+    pub page_count: u8
+    pub flagged: u8
+    pub md_kind: u8
+    pub extracted: u8
+    pub outcome: u8
+    pub pages_ok: bool
+    pub newline_ok: bool
+    pub mapping_ok: bool
+    pub ocr_ok: bool
+    pub unsupported_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PdfAct {
+    ProcessOk { pdf_type: u8, flagged: u8, md_kind: u8, page_count: u8 }
+    ProcessErr { err_kind: u8 }
+    ExtractOk { extracted: u8 }
+    ExtractErr { err_kind: u8 }
+    Finalize
+}
+
+/// `bug` 0 honest; 1 skips the extraction OCR check; 2 maps Encrypted to
+/// Malformed; 3 drops the trailing newline; 4 uses a wrong PDF type name in
+/// the unsupported message; 5 treats empty Markdown as success.
+@derive(Copy)
+pub struct PdfModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> PdfState {
+    PdfState {
+        phase: 0u8,
+        pdf_type: 0u8,
+        page_count: 0u8,
+        flagged: 0u8,
+        md_kind: 0u8,
+        extracted: 0u8,
+        outcome: 0u8,
+        pages_ok: true,
+        newline_ok: true,
+        mapping_ok: true,
+        ocr_ok: true,
+        unsupported_ok: true,
+    }
+}
+
+fn action_name(a: PdfAct) -> str {
+    match a {
+        PdfAct.ProcessOk { pdf_type, flagged, md_kind, page_count } => "process-ok t${pdf_type} f${flagged} m${md_kind} p${page_count}",
+        PdfAct.ProcessErr { err_kind } => "process-err e${err_kind}",
+        PdfAct.ExtractOk { extracted } => "extract-ok x${extracted}",
+        PdfAct.ExtractErr { err_kind } => "extract-err e${err_kind}",
+        PdfAct.Finalize => "finalize",
+    }
+}
+
+impl verify.Named<PdfAct> for PdfModel {
+    fn action_name(_m: Self, a: PdfAct) -> str { action_name(a) }
+}
+
+fn error_outcome(err_kind: u8) -> u8 {
+    match err_kind {
+        0u8 => 4u8,
+        1u8 => 6u8,
+        _ => 5u8,
+    }
+}
+
+fn finalize_outcome(m: PdfModel, s: PdfState) -> PdfState {
+    let outcome: u8 = 0u8
+    let newline_ok: bool = s.newline_ok
+    let unsupported_ok: bool = s.unsupported_ok
+    if s.md_kind == 0u8 || s.md_kind == 1u8 {
+        if m.bug == 5u8 && s.md_kind == 1u8 {
+            outcome = 1u8
+            unsupported_ok = false
+        } else {
+            outcome = 3u8
+            if m.bug == 4u8 {
+                unsupported_ok = false
+            }
+        }
+    } else {
+        outcome = 1u8
+        if m.bug == 3u8 && s.md_kind == 2u8 {
+            newline_ok = false
+        }
+    }
+    PdfState { phase: 3u8, outcome, newline_ok, unsupported_ok, ..s }
+}
+
+fn model_step(m: PdfModel, s: PdfState, a: PdfAct) -> Option<PdfState> {
+    match a {
+        PdfAct.ProcessOk { pdf_type, flagged, md_kind, page_count } => {
+            if s.phase != 0u8 || pdf_type > 3u8 || flagged > 1u8 || md_kind > 3u8 || page_count < 1u8 || page_count > 2u8 {
+                return .None
+            }
+            .Some(PdfState {
+                phase: 1u8,
+                pdf_type,
+                page_count,
+                flagged,
+                md_kind,
+                extracted: 0u8,
+                outcome: 0u8,
+                ..s
+            })
+        },
+        PdfAct.ProcessErr { err_kind } => {
+            if s.phase != 0u8 || err_kind > 4u8 {
+                return .None
+            }
+            let outcome: u8 = error_outcome(err_kind)
+            let mapping_ok: bool = true
+            if m.bug == 2u8 && err_kind == 0u8 {
+                outcome = 5u8
+                mapping_ok = false
+            }
+            .Some(PdfState { phase: 4u8, outcome, mapping_ok, ..s })
+        },
+        PdfAct.ExtractOk { extracted } => {
+            if s.phase != 1u8 || s.flagged == 0u8 || extracted > 1u8 {
+                return .None
+            }
+            .Some(PdfState { phase: 2u8, extracted, ..s })
+        },
+        PdfAct.ExtractErr { err_kind } => {
+            if s.phase != 1u8 || s.flagged == 0u8 || err_kind > 4u8 {
+                return .None
+            }
+            let outcome: u8 = error_outcome(err_kind)
+            let mapping_ok: bool = true
+            if m.bug == 2u8 && err_kind == 0u8 {
+                outcome = 5u8
+                mapping_ok = false
+            }
+            .Some(PdfState { phase: 4u8, outcome, mapping_ok, ..s })
+        },
+        PdfAct.Finalize => {
+            if s.phase == 1u8 && s.flagged == 1u8 {
+                return .None
+            }
+            if s.phase != 1u8 && s.phase != 2u8 {
+                return .None
+            }
+            if s.phase == 2u8 && s.extracted == 1u8 && m.bug != 1u8 {
+                return .Some(PdfState { phase: 3u8, outcome: 2u8, ocr_ok: true, pages_ok: true, ..s })
+            }
+            let next = finalize_outcome(m, s)
+            if s.phase == 2u8 && s.extracted == 1u8 && m.bug == 1u8 {
+                .Some(PdfState { ocr_ok: false, ..next })
+            } else {
+                .Some(next)
+            }
+        },
+    }
+}
+
+fn model_check(s: PdfState, mut broken: Vec<verify.FailureId>) {
+    if s.outcome == 2u8 && !s.ocr_ok {
+        broken.push(verify.FailureId.invariant("ocr-routing", verify.FailureKind.Custom("needs-ocr-missing")))
+    }
+    if s.phase == 3u8 && s.flagged == 1u8 && s.extracted == 1u8 && s.outcome != 2u8 {
+        broken.push(verify.FailureId.invariant("ocr-routing", verify.FailureKind.Custom("needs-ocr-missing")))
+    }
+    if s.outcome == 1u8 && !s.newline_ok {
+        broken.push(verify.FailureId.invariant("trailing-newline", verify.FailureKind.Custom("missing-newline")))
+    }
+    if s.outcome == 3u8 && !s.unsupported_ok {
+        broken.push(verify.FailureId.invariant("unsupported-message", verify.FailureKind.Custom("wrong-unsupported")))
+    }
+    if (s.outcome == 4u8 || s.outcome == 5u8 || s.outcome == 6u8) && !s.mapping_ok {
+        broken.push(verify.FailureId.invariant("error-mapping", verify.FailureKind.Custom("wrong-error-mapping")))
+    }
+    if s.outcome == 1u8 && (s.md_kind == 0u8 || s.md_kind == 1u8) {
+        broken.push(verify.FailureId.invariant("empty-markdown", verify.FailureKind.Custom("ok-without-markdown")))
+    }
+    if s.outcome == 2u8 && s.extracted == 0u8 {
+        broken.push(verify.FailureId.invariant("ocr-routing", verify.FailureKind.Custom("needs-ocr-without-extracted")))
+    }
+    if s.outcome == 2u8 && !s.pages_ok {
+        broken.push(verify.FailureId.invariant("ocr-pages", verify.FailureKind.Custom("wrong-ocr-pages")))
+    }
+    if s.phase == 3u8 && s.outcome == 0u8 {
+        broken.push(verify.FailureId.invariant("terminal-outcome", verify.FailureKind.Custom("missing-outcome")))
+    }
+    if s.phase == 4u8 && s.outcome == 0u8 {
+        broken.push(verify.FailureId.invariant("terminal-outcome", verify.FailureKind.Custom("missing-outcome")))
+    }
+    if s.phase == 0u8 && s.outcome != 0u8 {
+        broken.push(verify.FailureId.invariant("premature-outcome", verify.FailureKind.Custom("outcome-before-process")))
+    }
+    if s.phase == 1u8 && s.outcome != 0u8 {
+        broken.push(verify.FailureId.invariant("premature-outcome", verify.FailureKind.Custom("outcome-before-finalize")))
+    }
+    if s.phase == 2u8 && s.outcome != 0u8 {
+        broken.push(verify.FailureId.invariant("premature-outcome", verify.FailureKind.Custom("outcome-before-finalize")))
+    }
+}
+
+impl verify.Model<PdfState, PdfAct> for PdfModel {
+    fn init(_m: Self, mut out: Vec<PdfState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: PdfState, mut out: Vec<PdfAct>) {
+        if s.phase == 0u8 {
+            for pdf_type in 0..4u8 {
+                for flagged in 0..2u8 {
+                    for md_kind in 0..4u8 {
+                        for page_count in 1..3u8 {
+                            let a = PdfAct.ProcessOk { pdf_type, flagged, md_kind, page_count }
+                            match model_step(m, s, a) {
+                                .Some(_) => out.push(a),
+                                .None => {},
+                            }
+                        }
+                    }
+                }
+            }
+            for err_kind in 0..5u8 {
+                let a = PdfAct.ProcessErr { err_kind }
+                match model_step(m, s, a) {
+                    .Some(_) => out.push(a),
+                    .None => {},
+                }
+            }
+        } else if s.phase == 1u8 {
+            if s.flagged == 0u8 {
+                let a = PdfAct.Finalize
+                match model_step(m, s, a) {
+                    .Some(_) => out.push(a),
+                    .None => {},
+                }
+            } else {
+                for extracted in 0..2u8 {
+                    let a = PdfAct.ExtractOk { extracted }
+                    match model_step(m, s, a) {
+                        .Some(_) => out.push(a),
+                        .None => {},
+                    }
+                }
+                for err_kind in 0..5u8 {
+                    let a = PdfAct.ExtractErr { err_kind }
+                    match model_step(m, s, a) {
+                        .Some(_) => out.push(a),
+                        .None => {},
+                    }
+                }
+            }
+        } else if s.phase == 2u8 {
+            let a = PdfAct.Finalize
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: PdfState, a: PdfAct) -> Option<PdfState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: PdfState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real PDF seam helpers
+// ---------------------------------------------------------------------------
+
+pub struct PdfSut {
+    pub state: PdfState,
+    pub bug: u8,
+}
+
+pub fn new_sut() -> PdfSut {
+    PdfSut { state: initial_state(), bug: 0u8 }
+}
+
+fn real_error(err_kind: u8) -> pdf_inspector.PdfError {
+    match err_kind {
+        0u8 => pdf_inspector.PdfError.Encrypted,
+        1u8 => pdf_inspector.PdfError.Io { message: "disk" },
+        2u8 => pdf_inspector.PdfError.NotAPdf { hint: "file is empty" },
+        3u8 => pdf_inspector.PdfError.InvalidStructure,
+        _ => pdf_inspector.PdfError.Parse { message: "bad xref" },
+    }
+}
+
+fn real_pdf_type(code: u8) -> pdf_inspector.PdfType {
+    match code {
+        0u8 => pdf_inspector.PdfType.TextBased,
+        1u8 => pdf_inspector.PdfType.Scanned,
+        2u8 => pdf_inspector.PdfType.ImageBased,
+        _ => pdf_inspector.PdfType.Mixed,
+    }
+}
+
+fn md_option(md_kind: u8) -> Option<str> {
+    match md_kind {
+        0u8 => .None,
+        1u8 => .Some("   "),
+        2u8 => .Some("x"),
+        _ => .Some("x\n"),
+    }
+}
+
+fn outcome_of(e: anydoc.error.ConvertError) -> u8 {
+    match e {
+        anydoc.error.ConvertError.Encrypted => 4u8,
+        anydoc.error.ConvertError.Malformed { .. } => 5u8,
+        anydoc.error.ConvertError.Io(_) => 6u8,
+        anydoc.error.ConvertError.NeedsOcr { .. } => 2u8,
+        anydoc.error.ConvertError.Unsupported(_) => 3u8,
+        _ => 7u8,
+    }
+}
+
+fn expected_error_outcome(err_kind: u8) -> u8 {
+    match err_kind {
+        0u8 => 4u8,
+        1u8 => 6u8,
+        _ => 5u8,
+    }
+}
+
+impl verify.Sut<PdfState, PdfAct> for PdfSut {
+    fn reset(mut sut: Self) {
+        sut.state = initial_state()
+    }
+
+    fn apply(mut sut: PdfSut, a: PdfAct) fails { verify.Refused } {
+        let s: PdfState = sut.state
+        match a {
+            PdfAct.ProcessOk { pdf_type, flagged, md_kind, page_count } => {
+                if s.phase != 0u8 || pdf_type > 3u8 || flagged > 1u8 || md_kind > 3u8 || page_count < 1u8 || page_count > 2u8 {
+                    fail verify.Refused {}
+                }
+                sut.state = PdfState {
+                    phase: 1u8,
+                    pdf_type,
+                    page_count,
+                    flagged,
+                    md_kind,
+                    extracted: 0u8,
+                    outcome: 0u8,
+                    ..s
+                }
+            },
+            PdfAct.ProcessErr { err_kind } => {
+                if s.phase != 0u8 || err_kind > 4u8 {
+                    fail verify.Refused {}
+                }
+                let e: pdf_inspector.PdfError = if sut.bug == 2u8 && err_kind == 0u8 {
+                    pdf_inspector.PdfError.InvalidStructure
+                } else {
+                    real_error(err_kind)
+                }
+                let mapped = anydoc.formats.pdf.map_error(e)
+                let outcome: u8 = outcome_of(mapped)
+                let mapping_ok: bool = outcome == expected_error_outcome(err_kind)
+                sut.state = PdfState { phase: 4u8, outcome, mapping_ok, ..s }
+            },
+            PdfAct.ExtractOk { extracted } => {
+                if s.phase != 1u8 || s.flagged == 0u8 || extracted > 1u8 {
+                    fail verify.Refused {}
+                }
+                sut.state = PdfState { phase: 2u8, extracted, ..s }
+            },
+            PdfAct.ExtractErr { err_kind } => {
+                if s.phase != 1u8 || s.flagged == 0u8 || err_kind > 4u8 {
+                    fail verify.Refused {}
+                }
+                let e: pdf_inspector.PdfError = if sut.bug == 2u8 && err_kind == 0u8 {
+                    pdf_inspector.PdfError.InvalidStructure
+                } else {
+                    real_error(err_kind)
+                }
+                let mapped = anydoc.formats.pdf.map_error(e)
+                let outcome: u8 = outcome_of(mapped)
+                let mapping_ok: bool = outcome == expected_error_outcome(err_kind)
+                sut.state = PdfState { phase: 4u8, outcome, mapping_ok, ..s }
+            },
+            PdfAct.Finalize => {
+                if s.phase == 1u8 && s.flagged == 1u8 {
+                    fail verify.Refused {}
+                }
+                if s.phase != 1u8 && s.phase != 2u8 {
+                    fail verify.Refused {}
+                }
+                let flagged_pages: Vec<u32> = []
+                if s.flagged == 1u8 {
+                    flagged_pages.push(0u32)
+                }
+                let extracted_pages: Vec<u32> = []
+                if s.extracted == 1u8 {
+                    extracted_pages.push(2u32)
+                }
+                let pages_ok: bool = true
+                let handled_ocr: bool = false
+                if s.phase == 2u8 && s.extracted == 1u8 && sut.bug != 1u8 {
+                    let r = anydoc.formats.pdf.ocr_decision(flagged_pages.clone(), extracted_pages.clone(), s.page_count.to_u32())
+                    match r {
+                        .Err(e) => {
+                            let outcome: u8 = outcome_of(e)
+                            if outcome == 2u8 {
+                                match e {
+                                    anydoc.error.ConvertError.NeedsOcr { pages, page_count } => {
+                                        pages_ok = pages.len() == 1u64 && pages[0] == 2u32 && page_count == s.page_count.to_u32()
+                                    },
+                                    _ => pages_ok = false,
+                                }
+                                sut.state = PdfState { phase: 3u8, outcome: 2u8, ocr_ok: true, pages_ok, ..s }
+                                handled_ocr = true
+                            }
+                        },
+                        .Ok(_) => {},
+                    }
+                }
+                if !handled_ocr {
+                    let md: Option<str> = if sut.bug == 5u8 && s.md_kind == 1u8 {
+                        .Some("x")
+                    } else {
+                        md_option(s.md_kind)
+                    }
+                    let r = anydoc.formats.pdf.finalize_markdown(md, real_pdf_type(s.pdf_type), s.page_count.to_u32())
+                    match r {
+                        .Ok(md_out) => {
+                            let out: str = if sut.bug == 3u8 && s.md_kind == 2u8 && md_out.ends_with("\n") {
+                                md_out[0..md_out.len() - 1u64].clone()
+                            } else {
+                                md_out.clone()
+                            }
+                            let newline_ok: bool = out.ends_with("\n") && !out.ends_with("\n\n")
+                            let unsupported_ok: bool = true
+                            let ocr_ok: bool = if sut.bug == 1u8 && s.phase == 2u8 && s.extracted == 1u8 { false } else { true }
+                            sut.state = PdfState { phase: 3u8, outcome: 1u8, newline_ok, unsupported_ok, ocr_ok, ..s }
+                        },
+                        .Err(e) => {
+                            let outcome: u8 = outcome_of(e)
+                            let expected: str = if sut.bug == 4u8 {
+                                "unsupported input: PDF has no extractable text (WrongType, ${s.page_count} pages)"
+                            } else {
+                                "unsupported input: PDF has no extractable text (${anydoc.formats.pdf.pdf_type_debug(real_pdf_type(s.pdf_type))}, ${s.page_count} pages)"
+                            }
+                            let unsupported_ok: bool = e.message() == expected
+                            let ocr_ok: bool = if sut.bug == 1u8 && s.phase == 2u8 && s.extracted == 1u8 { false } else { true }
+                            sut.state = PdfState { phase: 3u8, outcome, unsupported_ok, ocr_ok, ..s }
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> PdfState {
+        sut.state
+    }
+}

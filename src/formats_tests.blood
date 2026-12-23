@@ -318,12 +318,17 @@ test "pdf: encrypted input is reported" {
     assert encrypted
 }
 
-test "pdf: text fixture extracts text (pkg/pdf gap)" {
+test "pdf: text fixture extracts pdf-inspector Markdown" {
     provide { std.sys.SystemFs } {
         let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/pdf/text.pdf")?
         let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(anydoc.Format.Pdf))
         match res {
-            .Ok(md) => assert !md.is_empty(),
+            .Ok(md) => {
+                assert md.contains("# Fixture Document")
+                assert md.contains("## Lists")
+                assert md.contains("**bold**")
+                assert md.ends_with("\n")
+            },
             .Err(_) => assert false,
         }
     }

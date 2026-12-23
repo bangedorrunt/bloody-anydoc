@@ -1,0 +1,114 @@
+namespace anydoc.verify.pdf_seam_model
+
+test "pdf seam model: exhaustive exploration and conformance over real seam helpers" {
+    let model = PdfModel { bug: 0 }
+    let sp = verify.spec<PdfModel, PdfState, PdfAct>(model)
+    let found = sp.try_explore(.{ name: "pdf_seam_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "pdf_seam_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "pdf seam model: planted skip-extraction bug is caught" {
+    let mutant = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "pdf_seam_model_mutant_ocr" }).verdict
+    let verdict = verify.breaks("skip-extraction", proof, op: .Some("ocr-routing"), kind: .Some(verify.FailureKind.Custom("needs-ocr-missing")))
+    verdict.assert_caught()
+}
+
+test "pdf seam model: planted encrypted-to-malformed bug is caught" {
+    let mutant = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "pdf_seam_model_mutant_encrypted" }).verdict
+    let verdict = verify.breaks("encrypted-to-malformed", proof, op: .Some("error-mapping"), kind: .Some(verify.FailureKind.Custom("wrong-error-mapping")))
+    verdict.assert_caught()
+}
+
+test "pdf seam model: planted drop-newline bug is caught" {
+    let mutant = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "pdf_seam_model_mutant_newline" }).verdict
+    let verdict = verify.breaks("drop-newline", proof, op: .Some("trailing-newline"), kind: .Some(verify.FailureKind.Custom("missing-newline")))
+    verdict.assert_caught()
+}
+
+test "pdf seam model: planted wrong-type-name bug is caught" {
+    let mutant = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "pdf_seam_model_mutant_type" }).verdict
+    let verdict = verify.breaks("wrong-type-name", proof, op: .Some("unsupported-message"), kind: .Some(verify.FailureKind.Custom("wrong-unsupported")))
+    verdict.assert_caught()
+}
+
+test "pdf seam model: planted empty-as-ok bug is caught" {
+    let mutant = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "pdf_seam_model_mutant_empty" }).verdict
+    let verdict = verify.breaks("empty-as-ok", proof, op: .Some("empty-markdown"), kind: .Some(verify.FailureKind.Custom("ok-without-markdown")))
+    verdict.assert_caught()
+}
+
+test "pdf seam model: honest proof survives the mutation gate" {
+    let honest = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "pdf_seam_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "pdf seam model: conformance catches a broken SUT that skips extraction" {
+    let sp = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "pdf_seam_model_sut_ocr" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "pdf_seam_model_sut_ocr" })
+    let verdict = verify.breaks("sut-skip-extraction", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "pdf seam model: conformance catches a broken SUT that maps Encrypted to Malformed" {
+    let sp = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "pdf_seam_model_sut_encrypted" })
+    let broken = new_sut()
+    broken.bug = 2u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "pdf_seam_model_sut_encrypted" })
+    let verdict = verify.breaks("sut-encrypted-malformed", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "pdf seam model: conformance catches a broken SUT that drops the newline" {
+    let sp = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "pdf_seam_model_sut_newline" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "pdf_seam_model_sut_newline" })
+    let verdict = verify.breaks("sut-drop-newline", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "pdf seam model: conformance catches a broken SUT with a wrong type name" {
+    let sp = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "pdf_seam_model_sut_type" })
+    let broken = new_sut()
+    broken.bug = 4u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "pdf_seam_model_sut_type" })
+    let verdict = verify.breaks("sut-wrong-type-name", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "pdf seam model: conformance catches a broken SUT that treats empty Markdown as success" {
+    let sp = verify.spec<PdfModel, PdfState, PdfAct>(PdfModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "pdf_seam_model_sut_empty" })
+    let broken = new_sut()
+    broken.bug = 5u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "pdf_seam_model_sut_empty" })
+    let verdict = verify.breaks("sut-empty-as-ok", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
