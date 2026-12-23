@@ -10,6 +10,22 @@ fn write_stdout(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args: Vec<str> = std.os.args()
+        let first: str = if args.len() > 0u64 { args[0u64].clone() } else { "" }
+        if first == "--version" || first == "-V" {
+            let w: Result<(), std.sys.IoError> = try { .Ok(write_stdout("anydoc 0.2.5\n")?) } catch { e => .Err(e) }
+            match w {
+                .Ok(_) => return 0u8,
+                .Err(_) => return 1u8,
+            }
+        }
+        if first == "--help" || first == "-h" {
+            let help: str = "usage: anydoc <file> [-f <format>] [-o <output>] [--assets <dir>]\n\nConvert a document to GitHub-Flavored Markdown.\n\nOptions:\n  -f, --format <format>   force input format (doc, docx, odt, pdf, ppt, pptx, rtf, epub, xlsx, ods, odp, csv)\n  -o, --output <file>     write Markdown to a file instead of stdout\n  --assets <dir>          accepted for compatibility (ignored)\n  -h, --help              show this help\n  -V, --version           show version\n"
+            let w: Result<(), std.sys.IoError> = try { .Ok(write_stdout(help)?) } catch { e => .Err(e) }
+            match w {
+                .Ok(_) => return 0u8,
+                .Err(_) => return 1u8,
+            }
+        }
         let input: str = ""
         let output: Option<str> = .None
         let format: Option<anydoc.Format> = .None
