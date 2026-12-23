@@ -1,0 +1,970 @@
+namespace anydoc.formats.pptx
+
+// OOXML PresentationML (.pptx / .pptm / .ppsx): slides in `sldIdLst` order,
+// with the full text cascade - slide -> layout -> master placeholder /
+// `txStyles` -> presentation defaults. Speaker notes are included (fixed
+// policy), rendered as a quote after each slide's content.
+
+const LAYOUT_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout"
+const MASTER_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster"
+const NOTES_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide"
+const SLIDE_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+
+struct LayoutInfo {
+    placeholders: Vec<anydoc.formats.pptx.cascade.Placeholder>
+    master_path: Option<str>
+}
+
+struct MasterInfo {
+    title: anydoc.formats.pptx.cascade.LevelStyle
+    body: anydoc.formats.pptx.cascade.LevelStyle
+    other: anydoc.formats.pptx.cascade.LevelStyle
+    placeholders: Vec<anydoc.formats.pptx.cascade.Placeholder>
+}
+
+struct SlideCtx {
+    rels: anydoc.package.relationships.Relationships
+    base_part: str
+    default_text: anydoc.formats.pptx.cascade.LevelStyle
+    layout: Option<LayoutInfo>
+    master: Option<MasterInfo>
+    slide_anchors: Map<str, str>
+    instance_counter: u64
+}
+
+struct PhInfo {
+    ph_type: str
+    idx: Option<str>
+}
+
+fn supported_ns() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(anydoc.package.xml.NS_P.clone())
+    out.push(anydoc.package.xml.NS_A.clone())
+    out.push(anydoc.package.xml.NS_R.clone())
+    out.push(anydoc.package.xml.NS_MC.clone())
+    out.push(anydoc.package.xml.NS_A14.clone())
+    out
+}
+
+fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+fn parse_u32_or(s: str, fallback: u32) -> u32 {
+    let n: u64 = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => return fallback, std.Overflow { .. } => return fallback }
+    if n > 4294967295u64 {
+        return fallback
+    }
+    n.to_u32()
+}
+
+pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let pkg_res: Result<anydoc.package.archive.Package, anydoc.error.ConvertError> = anydoc.package.archive.Package.open(bytes)
+    let pkg: anydoc.package.archive.Package = match pkg_res {
+        .Ok(p) => p,
+        .Err(e) => match anydoc.package.archive.probe_ole(bytes) {
+            .Some(pe) => return .Err(pe),
+            .None => return .Err(e),
+        },
+    }
+
+    // OPC part discovery: the presentation part comes from the package-level
+    // officeDocument relationship, with the conventional path as fallback.
+    let root_rels: anydoc.package.relationships.Relationships = anydoc.package.relationships.read_rels(mut pkg, "_rels/.rels")?
+    let pres_part: str = "ppt/presentation.xml"
+    match root_rels.first_of_type(anydoc.package.relationships.REL_OFFICE_DOCUMENT) {
+        .Some(rel) => {
+            match anydoc.package.path.resolve("", rel.target) {
+                .Ok(t) => pres_part = t.path,
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+    let pres: anydoc.package.xml.Dom = pkg.required_xml_part(pres_part)?
+    let pres_rels: anydoc.package.relationships.Relationships = anydoc.package.relationships.read_rels(mut pkg, anydoc.package.relationships.rels_part_for(pres_part))?
+
+    let default_text: anydoc.formats.pptx.cascade.LevelStyle = anydoc.formats.pptx.cascade.parse_level_styles(
+        pres,
+        pres.first_descendant(0u64, anydoc.package.xml.NS_P, "defaultTextStyle"),
+    )
+
+    let slide_paths: Vec<str> = []
+    match pres.first_descendant(0u64, anydoc.package.xml.NS_P, "sldIdLst") {
+        .Some(list) => {
+            for s in pres.find_all(list, anydoc.package.xml.NS_P, "sldId") {
+                let rid: str = match pres.attr_qualified(s, anydoc.package.xml.NS_R, "id") {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                let target: str = match pres_rels.internal_target(rid) {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                match anydoc.package.path.resolve(pres_part, target) {
+                    .Ok(t) => slide_paths.push(t.path),
+                    .Err(_) => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    if slide_paths.is_empty() {
+        return .Err(anydoc.error.malformed_part(pres_part, "presentation has no slide list"))
+    }
+
+    let assets: anydoc.shared.assets.AssetSink = anydoc.shared.assets.AssetSink.new()
+    let layouts: Map<str, LayoutInfo> = Map.new<str, LayoutInfo>()
+    let masters: Map<str, MasterInfo> = Map.new<str, MasterInfo>()
+    let blocks: Vec<anydoc.model.Block> = []
+    let failed: u64 = 0u64
+    let instance_counter: u64 = 0u64
+    // Every slide has a start anchor id so internal slide-to-slide links
+    // resolve after concatenation; the anchor node is emitted only on
+    // slides some link actually targets.
+    let slide_anchors: Map<str, str> = Map.new<str, str>()
+    let ai: u64 = 0u64
+    while ai < slide_paths.len() {
+        slide_anchors.insert(slide_paths[ai].clone(), "slide-${ai + 1u64}")
+        ai = ai + 1u64
+    }
+    let all_rels: Vec<anydoc.package.relationships.Relationships> = []
+    for p in slide_paths {
+        all_rels.push(anydoc.package.relationships.read_rels(mut pkg, anydoc.package.relationships.rels_part_for(p))?)
+    }
+    let targeted: Set<str> = Set.new<str>()
+    let si: u64 = 0u64
+    while si < slide_paths.len() {
+        let p: str = slide_paths[si].clone()
+        let rels: anydoc.package.relationships.Relationships = all_rels[si].clone()
+        for (_, r) in rels.entries() {
+            if r.rel_type == SLIDE_REL && r.mode == anydoc.package.relationships.TargetMode.Internal {
+                match anydoc.package.path.resolve(p, r.target) {
+                    .Ok(t) => {
+                        if slide_anchors.contains(t.path) {
+                            targeted.insert(t.path)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+        si = si + 1u64
+    }
+
+    let slide_index: u64 = 0u64
+    while slide_index < slide_paths.len() {
+        let slide_path: str = slide_paths[slide_index].clone()
+        let tree_opt: Option<anydoc.package.xml.Dom> = pkg.optional_xml_part(slide_path)?
+        let tree: anydoc.package.xml.Dom = match tree_opt {
+            .Some(t) => t,
+            .None => {
+                failed = failed + 1u64
+                slide_index = slide_index + 1u64
+                continue
+            },
+        }
+        let sp_tree: u64 = match tree.find(0u64, anydoc.package.xml.NS_P, "sld") {
+            .Some(sld) => match tree.find(sld, anydoc.package.xml.NS_P, "cSld") {
+                .Some(csld) => match tree.find(csld, anydoc.package.xml.NS_P, "spTree") {
+                    .Some(sp) => sp,
+                    .None => {
+                        failed = failed + 1u64
+                        slide_index = slide_index + 1u64
+                        continue
+                    },
+                },
+                .None => {
+                    failed = failed + 1u64
+                    slide_index = slide_index + 1u64
+                    continue
+                },
+            },
+            .None => {
+                failed = failed + 1u64
+                slide_index = slide_index + 1u64
+                continue
+            },
+        }
+        let slide_rels: anydoc.package.relationships.Relationships = all_rels[slide_index].clone()
+
+        let layout_path: Option<str> = rel_target_of_type(slide_rels, slide_path, LAYOUT_REL)
+        match layout_path.clone() {
+            .Some(lp) => {
+                if !layouts.contains(lp) {
+                    let info: LayoutInfo = load_layout(mut pkg, lp)?
+                    match info.master_path.clone() {
+                        .Some(mp) => {
+                            if !masters.contains(mp) {
+                                let m: MasterInfo = load_master(mut pkg, mp)?
+                                masters.insert(mp, m)
+                            }
+                        },
+                        .None => {},
+                    }
+                    layouts.insert(lp, info)
+                }
+            },
+            .None => {},
+        }
+        let layout_opt: Option<LayoutInfo> = match layout_path {
+            .Some(lp) => layouts.lookup(lp),
+            .None => .None,
+        }
+        let master_opt: Option<MasterInfo> = match layout_opt.clone() {
+            .Some(l) => match l.master_path {
+                .Some(mp) => masters.lookup(mp),
+                .None => .None,
+            },
+            .None => .None,
+        }
+
+        let ctx: SlideCtx = SlideCtx {
+            rels: slide_rels.clone(),
+            base_part: slide_path.clone(),
+            default_text: default_text.clone(),
+            layout: layout_opt,
+            master: master_opt,
+            slide_anchors: slide_anchors.clone(),
+            instance_counter,
+        }
+        if targeted.contains(slide_path) {
+            match slide_anchors.lookup(slide_path) {
+                .Some(anchor) => blocks.push(anydoc.model.Block.Paragraph([anydoc.model.Inline.Anchor(anchor)])),
+                .None => {},
+            }
+        }
+        parse_shapes(tree, sp_tree, mut ctx, mut pkg, mut assets, mut blocks)?
+
+        // Speaker notes, set off as a quote (fixed policy: included).
+        let notes_path_opt: Option<str> = rel_target_of_type(slide_rels, slide_path, NOTES_REL)
+        match notes_path_opt {
+            .Some(notes_path) => {
+                let notes_tree_opt: Option<anydoc.package.xml.Dom> = pkg.optional_xml_part(notes_path)?
+                match notes_tree_opt {
+                    .Some(notes_tree) => {
+                        let notes_rels: anydoc.package.relationships.Relationships = anydoc.package.relationships.read_rels(
+                            mut pkg,
+                            anydoc.package.relationships.rels_part_for(notes_path),
+                        )?
+                        let notes_ctx: SlideCtx = SlideCtx {
+                            rels: notes_rels,
+                            base_part: notes_path,
+                            default_text: ctx.default_text.clone(),
+                            layout: .None,
+                            master: .None,
+                            slide_anchors: ctx.slide_anchors.clone(),
+                            instance_counter: ctx.instance_counter,
+                        }
+                        let notes_blocks: Vec<anydoc.model.Block> = []
+                        for sp in notes_tree.descendants(0u64, anydoc.package.xml.NS_P, "sp") {
+                            // Keep note text bodies (real producers use a body
+                            // placeholder; LibreOffice writes plain text boxes) but skip
+                            // the slide-image and chrome placeholders.
+                            let skip: bool = match placeholder_type(notes_tree, sp) {
+                                .Some(t) => t == "sldImg" || t == "sldNum" || t == "hdr" || t == "ftr" || t == "dt",
+                                .None => false,
+                            }
+                            if skip {
+                                continue
+                            }
+                            match notes_tree.find(sp, anydoc.package.xml.NS_P, "txBody") {
+                                .Some(tx) => parse_text_body(notes_tree, tx, mut notes_ctx, .None, mut notes_blocks)?,
+                                .None => {},
+                            }
+                        }
+                        ctx.instance_counter = notes_ctx.instance_counter
+                        if !notes_blocks.is_empty() {
+                            blocks.push(anydoc.model.Block.BlockQuote(notes_blocks))
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        instance_counter = ctx.instance_counter
+        slide_index = slide_index + 1u64
+    }
+    if failed == slide_paths.len() {
+        return .Err(anydoc.error.malformed("no slide in the presentation could be read"))
+    }
+
+    let out_assets: Vec<anydoc.model.Asset> = assets.assets.clone()
+    .Ok(anydoc.model.Document { blocks, notes: [], assets: out_assets })
+}
+
+fn rel_target_of_type(
+    rels: anydoc.package.relationships.Relationships,
+    base: str,
+    rel_type: str,
+) -> Option<str> {
+    // first_of_type picks the lowest id, so duplicate relationships resolve
+    // deterministically.
+    match rels.first_of_type(rel_type) {
+        .Some(rel) => match anydoc.package.path.resolve(base, rel.target) {
+            .Ok(t) => .Some(t.path),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn load_layout(
+    mut pkg: anydoc.package.archive.Package,
+    layout_path: str,
+) -> Result<LayoutInfo, anydoc.error.ConvertError> {
+    let placeholders: Vec<anydoc.formats.pptx.cascade.Placeholder> = []
+    match pkg.optional_xml_part(layout_path)? {
+        .Some(tree) => {
+            match tree.first_descendant(0u64, anydoc.package.xml.NS_P, "spTree") {
+                .Some(sp_tree) => placeholders = anydoc.formats.pptx.cascade.collect_placeholders(tree, sp_tree),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let rels: anydoc.package.relationships.Relationships = anydoc.package.relationships.read_rels(
+        mut pkg,
+        anydoc.package.relationships.rels_part_for(layout_path),
+    )?
+    let master_path: Option<str> = rel_target_of_type(rels, layout_path, MASTER_REL)
+    .Ok(LayoutInfo { placeholders, master_path })
+}
+
+fn load_master(
+    mut pkg: anydoc.package.archive.Package,
+    master_path: str,
+) -> Result<MasterInfo, anydoc.error.ConvertError> {
+    let title: anydoc.formats.pptx.cascade.LevelStyle = anydoc.formats.pptx.cascade.LevelStyle.default()
+    let body: anydoc.formats.pptx.cascade.LevelStyle = anydoc.formats.pptx.cascade.LevelStyle.default()
+    let other: anydoc.formats.pptx.cascade.LevelStyle = anydoc.formats.pptx.cascade.LevelStyle.default()
+    let placeholders: Vec<anydoc.formats.pptx.cascade.Placeholder> = []
+    match pkg.optional_xml_part(master_path)? {
+        .Some(tree) => {
+            match tree.first_descendant(0u64, anydoc.package.xml.NS_P, "txStyles") {
+                .Some(tx_styles) => {
+                    title = anydoc.formats.pptx.cascade.parse_level_styles(
+                        tree,
+                        tree.find(tx_styles, anydoc.package.xml.NS_P, "titleStyle"),
+                    )
+                    body = anydoc.formats.pptx.cascade.parse_level_styles(
+                        tree,
+                        tree.find(tx_styles, anydoc.package.xml.NS_P, "bodyStyle"),
+                    )
+                    other = anydoc.formats.pptx.cascade.parse_level_styles(
+                        tree,
+                        tree.find(tx_styles, anydoc.package.xml.NS_P, "otherStyle"),
+                    )
+                },
+                .None => {},
+            }
+            match tree.first_descendant(0u64, anydoc.package.xml.NS_P, "spTree") {
+                .Some(sp_tree) => placeholders = anydoc.formats.pptx.cascade.collect_placeholders(tree, sp_tree),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    .Ok(MasterInfo { title, body, other, placeholders })
+}
+
+/// Slide-to-slide relationships become anchor links to the target
+/// slide's start anchor; everything else classifies as usual.
+fn link_target(
+    ctx: SlideCtx,
+    rel: anydoc.package.relationships.Relationship,
+) -> anydoc.model.LinkTarget {
+    if rel.mode == anydoc.package.relationships.TargetMode.Internal {
+        match anydoc.package.path.resolve(ctx.base_part, rel.target) {
+            .Ok(t) => match ctx.slide_anchors.lookup(t.path) {
+                .Some(anchor) => return anydoc.model.LinkTarget.Anchor(anchor.clone()),
+                .None => {},
+            },
+            .Err(_) => {},
+        }
+    }
+    anydoc.shared.fields.classify_rel_target(
+        rel.mode == anydoc.package.relationships.TargetMode.External,
+        rel.target,
+    )
+}
+
+/// Fold the cascade for a paragraph, outermost first.
+fn base_props(
+    ctx: SlideCtx,
+    ph: Option<PhInfo>,
+    shape_styles: anydoc.formats.pptx.cascade.LevelStyle,
+    lvl: u64,
+) -> anydoc.formats.pptx.cascade.TextProps {
+    let props: anydoc.formats.pptx.cascade.TextProps = ctx.default_text.level(lvl)
+    match ctx.master {
+        .Some(master) => {
+            let class_style: anydoc.formats.pptx.cascade.LevelStyle = match ph {
+                .Some(p) => match anydoc.formats.pptx.cascade.title_class(p.ph_type) {
+                    anydoc.formats.pptx.cascade.TitleClass.Title => master.title.clone(),
+                    anydoc.formats.pptx.cascade.TitleClass.Body => master.body.clone(),
+                },
+                .None => master.other.clone(),
+            }
+            props = props.merge(class_style.level(lvl))
+            match ph {
+                .Some(p) => match anydoc.formats.pptx.cascade.match_placeholder(
+                    master.placeholders,
+                    p.ph_type,
+                    p.idx,
+                ) {
+                    .Some(hit) => props = props.merge(hit.styles.level(lvl)),
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match ctx.layout {
+        .Some(layout) => match ph {
+            .Some(p) => match anydoc.formats.pptx.cascade.match_placeholder(
+                layout.placeholders,
+                p.ph_type,
+                p.idx,
+            ) {
+                .Some(hit) => props = props.merge(hit.styles.level(lvl)),
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    props.merge(shape_styles.level(lvl))
+}
+
+fn placeholder_type(dom: anydoc.package.xml.Dom, sp: u64) -> Option<str> {
+    match dom.first_descendant(sp, anydoc.package.xml.NS_P, "ph") {
+        .Some(ph) => match dom.attr(ph, anydoc.package.xml.NS_P, "type") {
+            .Some(v) => .Some(v),
+            .None => .Some("body"),
+        },
+        .None => .None,
+    }
+}
+
+fn parse_shapes(
+    dom: anydoc.package.xml.Dom,
+    parent: u64,
+    mut ctx: SlideCtx,
+    mut pkg: anydoc.package.archive.Package,
+    mut assets: anydoc.shared.assets.AssetSink,
+    mut blocks: Vec<anydoc.model.Block>,
+) -> Result<(), anydoc.error.ConvertError> {
+    for child in dom.child_elems(parent) {
+        if dom.is(child, anydoc.package.xml.NS_MC, "AlternateContent") {
+            match anydoc.shared.mc.alternate_branch(dom, child, supported_ns()) {
+                .Some(branch) => parse_shapes(dom, branch, mut ctx, mut pkg, mut assets, mut blocks)?,
+                .None => {},
+            }
+            continue
+        }
+        let is_p: bool = match dom.elems[child].ns.clone() {
+            .Some(n) => n == anydoc.package.xml.NS_P,
+            .None => false,
+        }
+        if !is_p {
+            continue
+        }
+        let local: str = dom.elems[child].local.clone()
+        match local {
+            // Connector shapes carry the same `p:txBody` as plain shapes.
+            "sp" | "cxnSp" => parse_shape(dom, child, mut ctx, mut blocks)?,
+            "grpSp" => parse_shapes(dom, child, mut ctx, mut pkg, mut assets, mut blocks)?,
+            "graphicFrame" => parse_graphic_frame(dom, child, mut ctx, mut pkg, mut assets, mut blocks)?,
+            "pic" => {
+                let descr: str = match dom.first_descendant(child, anydoc.package.xml.NS_P, "cNvPr") {
+                    .Some(p) => match dom.attr(p, anydoc.package.xml.NS_P, "descr") {
+                        .Some(v) => anydoc.shared.text.clean_text(v),
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                let rid: Option<str> = match dom.first_descendant(child, anydoc.package.xml.NS_A, "blip") {
+                    .Some(b) => match dom.attr_qualified(b, anydoc.package.xml.NS_R, "embed") {
+                        .Some(v) => .Some(v),
+                        .None => dom.attr_qualified(b, anydoc.package.xml.NS_R, "link"),
+                    },
+                    .None => .None,
+                }
+                // External-mode targets (`r:link`) become external image
+                // sources; embedded targets are retained as assets.
+                let source: Option<anydoc.model.ImageSource> = match rid {
+                    .Some(r) => anydoc.shared.assets.rel_image_source(
+                        mut pkg,
+                        ctx.rels,
+                        ctx.base_part,
+                        mut assets,
+                        r,
+                    )?,
+                    .None => .None,
+                }
+                let has_source: bool = source.is_some()
+                if has_source || !descr.trim().is_empty() {
+                    let src: anydoc.model.ImageSource = match source {
+                        .Some(s) => s,
+                        .None => anydoc.model.ImageSource.Unavailable,
+                    }
+                    blocks.push(anydoc.model.Block.Paragraph([anydoc.model.Inline.Image {
+                        alt: descr,
+                        source: src,
+                    }]))
+                }
+            },
+            _ => {},
+        }
+    }
+    .Ok(())
+}
+
+fn parse_shape(
+    dom: anydoc.package.xml.Dom,
+    sp: u64,
+    mut ctx: SlideCtx,
+    mut blocks: Vec<anydoc.model.Block>,
+) -> Result<(), anydoc.error.ConvertError> {
+    let ph: Option<PhInfo> = match dom.first_descendant(sp, anydoc.package.xml.NS_P, "ph") {
+        .Some(p) => {
+            let ph_type: str = match dom.attr(p, anydoc.package.xml.NS_P, "type") {
+                .Some(v) => v,
+                .None => "body",
+            }
+            let idx: Option<str> = dom.attr(p, anydoc.package.xml.NS_P, "idx")
+            .Some(PhInfo { ph_type, idx })
+        },
+        .None => .None,
+    }
+    match ph.clone() {
+        .Some(p) => {
+            if p.ph_type == "sldNum" || p.ph_type == "dt" || p.ph_type == "ftr" {
+                return .Ok(())
+            }
+        },
+        .None => {},
+    }
+    let tx: u64 = match dom.find(sp, anydoc.package.xml.NS_P, "txBody") {
+        .Some(t) => t,
+        .None => return .Ok(()),
+    }
+    // Titles get heading semantics but keep their shape-order position.
+    let is_title: bool = match ph.clone() {
+        .Some(p) => anydoc.formats.pptx.cascade.title_class(p.ph_type) == anydoc.formats.pptx.cascade.TitleClass.Title,
+        .None => false,
+    }
+    if is_title {
+        push_title_heading(dom, tx, mut ctx, ph, mut blocks)?
+    } else {
+        parse_text_body(dom, tx, mut ctx, ph, mut blocks)?
+    }
+    .Ok(())
+}
+
+/// Collapse a title placeholder's paragraphs into one slide heading. Runs
+/// resolve through the full cascade like body text.
+fn push_title_heading(
+    dom: anydoc.package.xml.Dom,
+    tx: u64,
+    mut ctx: SlideCtx,
+    ph: Option<PhInfo>,
+    mut blocks: Vec<anydoc.model.Block>,
+) -> Result<(), anydoc.error.ConvertError> {
+    let shape_styles: anydoc.formats.pptx.cascade.LevelStyle = anydoc.formats.pptx.cascade.parse_level_styles(
+        dom,
+        dom.find(tx, anydoc.package.xml.NS_A, "lstStyle"),
+    )
+    let inlines: Vec<anydoc.model.Inline> = []
+    for p in dom.find_all(tx, anydoc.package.xml.NS_A, "p") {
+        let ppr_opt: Option<u64> = dom.find(p, anydoc.package.xml.NS_A, "pPr")
+        let lvl: u64 = match ppr_opt {
+            .Some(pr) => match dom.attr(pr, anydoc.package.xml.NS_A, "lvl") {
+                .Some(v) => parse_u64_or(v, 0u64),
+                .None => 0u64,
+            },
+            .None => 0u64,
+        }
+        let props: anydoc.formats.pptx.cascade.TextProps = base_props(ctx, ph, shape_styles, lvl)
+        let props2: anydoc.formats.pptx.cascade.TextProps = match ppr_opt {
+            .Some(pr) => props.merge(anydoc.formats.pptx.cascade.paragraph_props(dom, pr)),
+            .None => props,
+        }
+        let base: anydoc.model.Style = props2.delta.resolve()
+        let para: Vec<anydoc.model.Inline> = parse_para_inlines(dom, p, ctx, base)
+        if anydoc.model.inlines_are_empty(para) {
+            continue
+        }
+        let para2: Vec<anydoc.model.Inline> = para.clone()
+        anydoc.shared.delta.rebase_emphasis(mut para2, base)
+        if !inlines.is_empty() {
+            inlines.push(anydoc.model.Inline.LineBreak)
+        }
+        for inl in move para2 {
+            inlines.push(inl)
+        }
+    }
+    if !anydoc.model.inlines_are_empty(inlines) {
+        let anchor: Option<str> = .Some(anydoc.model.inlines_to_plain_text(inlines))
+        blocks.push(anydoc.model.Block.Heading { level: 2u8, anchor, content: inlines })
+    }
+    .Ok(())
+}
+
+fn parse_text_body(
+    dom: anydoc.package.xml.Dom,
+    tx: u64,
+    mut ctx: SlideCtx,
+    ph: Option<PhInfo>,
+    mut blocks: Vec<anydoc.model.Block>,
+) -> Result<(), anydoc.error.ConvertError> {
+    let shape_styles: anydoc.formats.pptx.cascade.LevelStyle = anydoc.formats.pptx.cascade.parse_level_styles(
+        dom,
+        dom.find(tx, anydoc.package.xml.NS_A, "lstStyle"),
+    )
+    let instance: u64 = ctx.instance_counter + 1u64
+    ctx.instance_counter = instance
+    let counters: Vec<u64> = []
+    let started: Vec<bool> = []
+    let k: u64 = 0u64
+    while k < anydoc.formats.pptx.cascade.LEVELS {
+        counters.push(0u64)
+        started.push(false)
+        k = k + 1u64
+    }
+    let list_run: Vec<anydoc.shared.list.ListEntry> = []
+
+    for p in dom.find_all(tx, anydoc.package.xml.NS_A, "p") {
+        let ppr_opt: Option<u64> = dom.find(p, anydoc.package.xml.NS_A, "pPr")
+        let lvl: u64 = match ppr_opt {
+            .Some(pr) => match dom.attr(pr, anydoc.package.xml.NS_A, "lvl") {
+                .Some(v) => parse_u64_or(v, 0u64),
+                .None => 0u64,
+            },
+            .None => 0u64,
+        }
+        let props: anydoc.formats.pptx.cascade.TextProps = base_props(ctx, ph, shape_styles, lvl)
+        let props2: anydoc.formats.pptx.cascade.TextProps = match ppr_opt {
+            .Some(pr) => props.merge(anydoc.formats.pptx.cascade.paragraph_props(dom, pr)),
+            .None => props,
+        }
+        let base: anydoc.model.Style = props2.delta.resolve()
+        let inlines: Vec<anydoc.model.Inline> = parse_para_inlines(dom, p, ctx, base)
+        if anydoc.model.inlines_are_empty(inlines) {
+            anydoc.shared.list.flush_list(mut blocks, mut list_run)
+            continue
+        }
+        match props2.bullet {
+            anydoc.formats.pptx.cascade.Bullet.AutoNum { marker, start, wrap } => {
+                let lvl_idx: u64 = if lvl < anydoc.formats.pptx.cascade.LEVELS - 1u64 {
+                    lvl
+                } else {
+                    anydoc.formats.pptx.cascade.LEVELS - 1u64
+                }
+                let number: u64 = 0u64
+                if started[lvl_idx] {
+                    number = std.u64.saturating_add(counters[lvl_idx], 1u64)
+                } else {
+                    started[lvl_idx] = true
+                    number = start
+                }
+                counters[lvl_idx] = number
+                let deeper: u64 = lvl_idx + 1u64
+                while deeper < anydoc.formats.pptx.cascade.LEVELS {
+                    started[deeper] = false
+                    deeper = deeper + 1u64
+                }
+                list_run.push(anydoc.shared.list.ListEntry {
+                    level: lvl,
+                    key: anydoc.shared.list.ListKey { instance, marker },
+                    number,
+                    label: wrap.label(marker, number),
+                    blocks: [anydoc.model.Block.Paragraph(inlines)],
+                })
+            },
+            anydoc.formats.pptx.cascade.Bullet.Char => list_run.push(anydoc.shared.list.ListEntry {
+                level: lvl,
+                key: anydoc.shared.list.ListKey { instance, marker: anydoc.model.MarkerKind.Bullet },
+                number: 0u64,
+                label: .None,
+                blocks: [anydoc.model.Block.Paragraph(inlines)],
+            }),
+            anydoc.formats.pptx.cascade.Bullet.None | anydoc.formats.pptx.cascade.Bullet.Inherit => {
+                anydoc.shared.list.flush_list(mut blocks, mut list_run)
+                match anydoc.shared.math.math_lines(inlines) {
+                    .Some(lines) => {
+                        for l in move lines {
+                            blocks.push(anydoc.model.Block.Math(l))
+                        }
+                    },
+                    .None => blocks.push(anydoc.model.Block.Paragraph(inlines)),
+                }
+            },
+        }
+    }
+    anydoc.shared.list.flush_list(mut blocks, mut list_run)
+    .Ok(())
+}
+
+fn parse_para_inlines(
+    dom: anydoc.package.xml.Dom,
+    p: u64,
+    ctx: SlideCtx,
+    base: anydoc.model.Style,
+) -> Vec<anydoc.model.Inline> {
+    let out: Vec<anydoc.model.Inline> = []
+    for child in dom.child_elems(p) {
+        if dom.is(child, anydoc.package.xml.NS_A14, "m") {
+            let para: u64 = match dom.find(child, anydoc.package.xml.NS_M, "oMathPara") {
+                .Some(x) => x,
+                .None => child,
+            }
+            let lines: Vec<str> = anydoc.shared.math.omml.omath_para_to_tex(dom, para)
+            let i: u64 = 0u64
+            for tex in move lines {
+                if i > 0u64 {
+                    out.push(anydoc.model.Inline.LineBreak)
+                }
+                out.push(anydoc.model.Inline.Math(tex))
+                i = i + 1u64
+            }
+            continue
+        }
+        let is_a: bool = match dom.elems[child].ns.clone() {
+            .Some(n) => n == anydoc.package.xml.NS_A,
+            .None => false,
+        }
+        if !is_a {
+            continue
+        }
+        let local: str = dom.elems[child].local.clone()
+        match local {
+            "r" | "fld" => {
+                let rpr_opt: Option<u64> = dom.find(child, anydoc.package.xml.NS_A, "rPr")
+                let text: str = match dom.find(child, anydoc.package.xml.NS_A, "t") {
+                    .Some(t) => anydoc.shared.text.clean_text(dom.text(t)),
+                    .None => "",
+                }
+                if text.is_empty() {
+                    continue
+                }
+                let style: anydoc.model.Style = match rpr_opt {
+                    .Some(rpr) => anydoc.formats.pptx.cascade.rpr_delta(dom, rpr).apply(base),
+                    .None => base,
+                }
+                let inline: anydoc.model.Inline = anydoc.model.Inline.Text { text, style }
+                let target: Option<anydoc.model.LinkTarget> = match rpr_opt {
+                    .Some(rpr) => match dom.find(rpr, anydoc.package.xml.NS_A, "hlinkClick") {
+                        .Some(h) => match dom.attr_qualified(h, anydoc.package.xml.NS_R, "id") {
+                            .Some(rid) => match ctx.rels.get(rid) {
+                                .Some(rel) => .Some(link_target(ctx, rel)),
+                                .None => .None,
+                            },
+                            .None => .None,
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                match target {
+                    .Some(t) => out.push(anydoc.model.Inline.Link { content: [inline], target: t }),
+                    .None => out.push(inline),
+                }
+            },
+            "br" => out.push(anydoc.model.Inline.LineBreak),
+            _ => {},
+        }
+    }
+    out
+}
+
+fn parse_graphic_frame(
+    dom: anydoc.package.xml.Dom,
+    frame: u64,
+    mut ctx: SlideCtx,
+    mut pkg: anydoc.package.archive.Package,
+    mut assets: anydoc.shared.assets.AssetSink,
+    mut blocks: Vec<anydoc.model.Block>,
+) -> Result<(), anydoc.error.ConvertError> {
+    match dom.first_descendant(frame, anydoc.package.xml.NS_A, "tbl") {
+        .Some(tbl) => {
+            parse_table(dom, tbl, mut ctx, mut blocks)?
+            return .Ok(())
+        },
+        .None => {},
+    }
+    // Embedded OLE objects: retain identity, media type, and payload.
+    match dom.first_descendant(frame, anydoc.package.xml.NS_P, "oleObj") {
+        .Some(ole) => {
+            let prog_id: str = match dom.attr(ole, anydoc.package.xml.NS_P, "progId") {
+                .Some(v) => v,
+                .None => "object",
+            }
+            let name_raw: str = match dom.attr(ole, anydoc.package.xml.NS_P, "name") {
+                .Some(v) => v,
+                .None => "",
+            }
+            let name: str = name_raw.trim()
+            let alt: str = if name.is_empty() {
+                "Embedded object: ${prog_id}"
+            } else {
+                name.clone()
+            }
+            let source: Option<anydoc.model.ImageSource> = match dom.attr_qualified(ole, anydoc.package.xml.NS_R, "id") {
+                .Some(rid) => {
+                    match anydoc.package.relationships.rel_target_bytes(
+                        mut pkg,
+                        ctx.rels,
+                        ctx.base_part,
+                        rid,
+                    )? {
+                        .Some(pair) => {
+                            let part: str = pair.0.clone()
+                            let bytes: Vec<u8> = pair.1.clone()
+                            let id: anydoc.model.AssetId = assets.add(
+                                "application/vnd.ms-ole-object",
+                                part,
+                                bytes.view_of(),
+                            )?
+                            .Some(anydoc.model.ImageSource.Asset(id))
+                        },
+                        .None => .None,
+                    }
+                },
+                .None => .None,
+            }
+            let src: anydoc.model.ImageSource = match source {
+                .Some(s) => s,
+                .None => anydoc.model.ImageSource.Unavailable,
+            }
+            blocks.push(anydoc.model.Block.Paragraph([anydoc.model.Inline.Image { alt, source: src }]))
+            return .Ok(())
+        },
+        .None => {},
+    }
+    let chart_rid: Option<str> = match dom.first_descendant(frame, anydoc.package.xml.NS_CHART, "chart") {
+        .Some(chart_ref) => dom.attr_qualified(chart_ref, anydoc.package.xml.NS_R, "id"),
+        .None => .None,
+    }
+    match chart_rid {
+        .Some(rid) => {
+            match anydoc.package.relationships.rel_target_bytes(mut pkg, ctx.rels, ctx.base_part, rid)? {
+                .Some(pair) => {
+                    let bytes: Vec<u8> = pair.1.clone()
+                    match anydoc.package.xml.parse_xml(bytes) {
+                        .Ok(root) => {
+                            let cb: Vec<anydoc.model.Block> = anydoc.shared.drawingml.chart_blocks(root, 0u64)
+                            for b in move cb {
+                                blocks.push(b)
+                            }
+                        },
+                        .Err(e) => {
+                            if e.is_fatal() {
+                                return .Err(e)
+                            }
+                        },
+                    }
+                    return .Ok(())
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let dgm_rid: Option<str> = match dom.first_descendant(frame, anydoc.package.xml.NS_DGM, "relIds") {
+        .Some(rel_ids) => dom.attr_qualified(rel_ids, anydoc.package.xml.NS_R, "dm"),
+        .None => .None,
+    }
+    match dgm_rid {
+        .Some(rid) => {
+            match anydoc.package.relationships.rel_target_bytes(mut pkg, ctx.rels, ctx.base_part, rid)? {
+                .Some(pair) => {
+                    let bytes: Vec<u8> = pair.1.clone()
+                    match anydoc.package.xml.parse_xml(bytes) {
+                        .Ok(root) => {
+                            let db: Vec<anydoc.model.Block> = anydoc.shared.drawingml.diagram_blocks(root, 0u64)
+                            for b in move db {
+                                blocks.push(b)
+                            }
+                        },
+                        .Err(e) => {
+                            if e.is_fatal() {
+                                return .Err(e)
+                            }
+                        },
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    .Ok(())
+}
+
+/// DrawingML slide table: origins carry `gridSpan`/`rowSpan`; merged
+/// continuation cells (`hMerge`/`vMerge`) consume covered positions.
+fn parse_table(
+    dom: anydoc.package.xml.Dom,
+    tbl: u64,
+    mut ctx: SlideCtx,
+    mut blocks: Vec<anydoc.model.Block>,
+) -> Result<(), anydoc.error.ConvertError> {
+    let header_rows: u64 = match dom.find(tbl, anydoc.package.xml.NS_A, "tblPr") {
+        .Some(p) => match dom.attr(p, anydoc.package.xml.NS_A, "firstRow") {
+            .Some(v) => if v == "1" || v == "true" { 1u64 } else { 0u64 },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+    let builder: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    for tr in dom.find_all(tbl, anydoc.package.xml.NS_A, "tr") {
+        builder.next_row()
+        for tc in dom.find_all(tr, anydoc.package.xml.NS_A, "tc") {
+            let h_merge: bool = match dom.attr(tc, anydoc.package.xml.NS_A, "hMerge") {
+                .Some(v) => v == "1" || v == "true",
+                .None => false,
+            }
+            let v_merge: bool = match dom.attr(tc, anydoc.package.xml.NS_A, "vMerge") {
+                .Some(v) => v == "1" || v == "true",
+                .None => false,
+            }
+            if h_merge || v_merge {
+                let _ = builder.covered()
+                continue
+            }
+            let col_span: u32 = match dom.attr(tc, anydoc.package.xml.NS_A, "gridSpan") {
+                .Some(v) => {
+                    let n: u32 = parse_u32_or(v, 1u32)
+                    if n < 1u32 { 1u32 } else { n }
+                },
+                .None => 1u32,
+            }
+            let row_span: u32 = match dom.attr(tc, anydoc.package.xml.NS_A, "rowSpan") {
+                .Some(v) => {
+                    let n: u32 = parse_u32_or(v, 1u32)
+                    if n < 1u32 { 1u32 } else { n }
+                },
+                .None => 1u32,
+            }
+            let cell_blocks: Vec<anydoc.model.Block> = []
+            match dom.find(tc, anydoc.package.xml.NS_A, "txBody") {
+                .Some(tx) => parse_text_body(dom, tx, mut ctx, .None, mut cell_blocks)?,
+                .None => {},
+            }
+            let cell: anydoc.model.Cell = anydoc.model.Cell.spanning(cell_blocks, col_span, row_span)
+            builder.place(move cell)?
+        }
+    }
+    let table: anydoc.model.Table = anydoc.model.GridBuilder.finish(move builder, anydoc.model.TableKind.Data)
+    if table.grid.is_empty() {
+        return .Ok(())
+    }
+    table.header_rows = anydoc.shared.header.resolve_header_rows(table, header_rows)
+    blocks.push(anydoc.model.Block.Table(table))
+    .Ok(())
+}
