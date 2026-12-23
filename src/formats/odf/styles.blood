@@ -1,0 +1,349 @@
+namespace anydoc.formats.odf.styles
+
+// ODF style resolution: text/paragraph style chains as tri-state deltas
+// (so `font-weight: normal` can clear inherited bold), plus list styles
+// with per-level marker kinds and start values.
+//
+// Chains are keyed by owned `family\0name` strings because definitions come
+// from two separately parsed trees (`styles.xml` and `content.xml`).
+
+pub const LIST_LEVELS: u64 = 10u64
+
+pub struct ListLevel {
+    pub marker: anydoc.model.MarkerKind
+    pub start: u64
+    pub prefix: str
+    pub suffix: Option<str>
+    pub display_levels: u64
+}
+
+pub fn ListLevel.default() -> ListLevel {
+    ListLevel {
+        marker: anydoc.model.MarkerKind.Bullet,
+        start: 1u64,
+        prefix: "",
+        suffix: .None,
+        display_levels: 1u64,
+    }
+}
+
+/// The level's number text as the shared pattern IR, referencing the
+/// trailing `display_levels` levels.
+pub fn ListLevel.pattern(lvl: ListLevel, depth: u64) -> anydoc.shared.numbering.NumberPattern {
+    let text: Vec<anydoc.shared.numbering.NumberText> = []
+    if !lvl.prefix.is_empty() {
+        text.push(anydoc.shared.numbering.NumberText.Literal(lvl.prefix.clone()))
+    }
+    let max_shown: u64 = depth + 1u64
+    let shown: u64 = if lvl.display_levels < 1u64 {
+        1u64
+    } else if lvl.display_levels > max_shown {
+        max_shown
+    } else {
+        lvl.display_levels
+    }
+    let start_level: u64 = depth + 1u64 - shown
+    let i: u64 = 0u64
+    let level: u64 = start_level
+    while level <= depth {
+        if i > 0u64 {
+            text.push(anydoc.shared.numbering.NumberText.Literal("."))
+        }
+        text.push(anydoc.shared.numbering.NumberText.Level(level.to_u8()))
+        i = i + 1u64
+        level = level + 1u64
+    }
+    match lvl.suffix {
+        .Some(suffix) => {
+            if !suffix.is_empty() {
+                text.push(anydoc.shared.numbering.NumberText.Literal(suffix.clone()))
+            }
+        },
+        .None => {},
+    }
+    anydoc.shared.numbering.NumberPattern { text, legal: false }
+}
+
+struct RawStyle {
+    delta: anydoc.shared.delta.StyleDelta
+    parent: Option<str>
+    block: Option<anydoc.shared.blockstyle.BlockStyle>
+}
+
+pub struct OdfStyles {
+    raw: Map<str, RawStyle>
+    list_styles: Map<str, Vec<ListLevel>>
+    outline: Option<Vec<ListLevel>>
+    defaults: Map<str, anydoc.shared.delta.StyleDelta>
+}
+
+pub fn OdfStyles.new() -> OdfStyles {
+    OdfStyles {
+        raw: Map.new<str, RawStyle>(),
+        list_styles: Map.new<str, Vec<ListLevel>>(),
+        outline: .None,
+        defaults: Map.new<str, anydoc.shared.delta.StyleDelta>(),
+    }
+}
+
+fn key(family: str, name: str) -> str {
+    let out: str = family.clone()
+    out.push("\u{0}")
+    out.push(name)
+    out
+}
+
+fn debug_str(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        let cu: u32 = c.to_u64().to_u32()
+        if cu == 34u32 {
+            out.push("\\\"")
+        } else if cu == 92u32 {
+            out.push("\\\\")
+        } else if cu == 10u32 {
+            out.push("\\n")
+        } else if cu == 13u32 {
+            out.push("\\r")
+        } else if cu == 9u32 {
+            out.push("\\t")
+        } else if cu == 0u32 {
+            out.push("\\0")
+        } else if cu < 32u32 || cu == 127u32 {
+            out.push("\\u{${cu}}")
+        } else {
+            out.push(std.text.from_scalar(cu))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Collect styles from one document tree (`styles.xml` or `content.xml`).
+/// Call for styles.xml first so content.xml definitions chain onto it.
+pub fn OdfStyles.collect(mut styles: OdfStyles, dom: anydoc.package.xml.Dom, root: u64) {
+    for top in dom.child_elems(root) {
+        for section in dom.child_elems(top) {
+            if !(dom.is(section, anydoc.package.xml.NS_OFFICE, "automatic-styles")
+                || dom.is(section, anydoc.package.xml.NS_OFFICE, "styles"))
+            {
+                continue
+            }
+            for style in dom.child_elems(section) {
+                if dom.is(style, anydoc.package.xml.NS_STYLE, "default-style") {
+                    match dom.attr(style, anydoc.package.xml.NS_STYLE, "family") {
+                        .Some(family) => {
+                            styles.defaults.insert(family.clone(), text_properties_delta(dom, style))
+                        },
+                        .None => {},
+                    }
+                }
+                if dom.is(style, anydoc.package.xml.NS_STYLE, "style") {
+                    match dom.attr(style, anydoc.package.xml.NS_STYLE, "name") {
+                        .Some(name) => {
+                            let family: str = dom.attr(style, anydoc.package.xml.NS_STYLE, "family") ?? ""
+                            let parent: Option<str> = match dom.attr(style, anydoc.package.xml.NS_STYLE, "parent-style-name") {
+                                .Some(p) => .Some(key(family, p)),
+                                .None => .None,
+                            }
+                            let delta: anydoc.shared.delta.StyleDelta = text_properties_delta(dom, style)
+                            let block: Option<anydoc.shared.blockstyle.BlockStyle> = anydoc.shared.blockstyle.from_style_name(name)
+                            styles.raw.insert(key(family, name), RawStyle { delta, parent, block })
+                        },
+                        .None => {},
+                    }
+                }
+                if dom.is(style, anydoc.package.xml.NS_TEXT, "list-style") {
+                    match dom.attr(style, anydoc.package.xml.NS_STYLE, "name") {
+                        .Some(name) => {
+                            styles.list_styles.insert(name.clone(), parse_list_style(dom, style))
+                        },
+                        .None => {},
+                    }
+                }
+                if dom.is(style, anydoc.package.xml.NS_TEXT, "outline-style") {
+                    styles.outline = .Some(parse_list_style(dom, style))
+                }
+            }
+        }
+    }
+}
+
+/// Cumulative delta of a style through its `parent-style-name` chain,
+/// over the family's `style:default-style` base.
+pub fn OdfStyles.delta(styles: OdfStyles, family: str, name: str) -> Result<anydoc.shared.delta.StyleDelta, anydoc.error.ConvertError> {
+    let id: str = key(family, name)
+    let chain: Vec<str> = []
+    let visited: Set<str> = Set.new<str>()
+    let cursor: Option<str> = if styles.raw.contains(id) { .Some(id.clone()) } else { .None }
+    while true {
+        let current: str = match cursor {
+            .Some(c) => c,
+            .None => break,
+        }
+        if !visited.insert(current.clone()) {
+            return .Err(anydoc.error.malformed("style inheritance cycle at ${debug_str(current)}"))
+        }
+        chain.push(current.clone())
+        cursor = match styles.raw.lookup(current) {
+            .Some(entry) => match entry.parent {
+                .Some(p) => if styles.raw.contains(p) { .Some(p) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        }
+    }
+    let delta: anydoc.shared.delta.StyleDelta = match styles.defaults.lookup(family) {
+        .Some(d) => d,
+        .None => anydoc.shared.delta.StyleDelta.empty(),
+    }
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i = i - 1u64
+        match styles.raw.lookup(chain[i]) {
+            .Some(entry) => {
+                delta = delta.merge(entry.delta)
+            },
+            .None => {},
+        }
+    }
+    .Ok(delta)
+}
+
+/// The block container a paragraph style names, walking
+/// `parent-style-name`: an automatic style carries the name on the
+/// named style it derives from.
+pub fn OdfStyles.block_style(styles: OdfStyles, name: str) -> Option<anydoc.shared.blockstyle.BlockStyle> {
+    let id: str = key("paragraph", name)
+    let visited: Set<str> = Set.new<str>()
+    while true {
+        if !visited.insert(id.clone()) {
+            break
+        }
+        let entry: RawStyle = match styles.raw.lookup(id) {
+            .Some(e) => e,
+            .None => break,
+        }
+        match entry.block {
+            .Some(hit) => return .Some(hit),
+            .None => {},
+        }
+        match entry.parent {
+            .Some(p) => id = p,
+            .None => break,
+        }
+    }
+    .None
+}
+
+pub fn OdfStyles.list_level(styles: OdfStyles, style_name: str, depth: u64) -> ListLevel {
+    match styles.list_styles.lookup(style_name) {
+        .Some(levels) => match levels.get_cloned(depth) {
+            .Some(l) => l,
+            .None => ListLevel.default(),
+        },
+        .None => ListLevel.default(),
+    }
+}
+
+/// The full level array of a list style, for composite-label rendering.
+pub fn OdfStyles.list_levels(styles: OdfStyles, style_name: str) -> Option<Vec<ListLevel>> {
+    styles.list_styles.lookup(style_name)
+}
+
+/// The document's heading numbering (`text:outline-style`) levels.
+pub fn OdfStyles.outline_levels(styles: OdfStyles) -> Option<Vec<ListLevel>> {
+    styles.outline.clone()
+}
+
+/// Clamp an untrusted start value so counters can never overflow.
+pub fn parse_start(v: str) -> Option<u64> {
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    match parsed {
+        .Some(n) => .Some(if n < 4294967295u64 { n } else { 4294967295u64 }),
+        .None => .None,
+    }
+}
+
+/// Levels of a `text:list-style` or `text:outline-style` (the level
+/// elements differ in name, not in shape).
+fn parse_list_style(dom: anydoc.package.xml.Dom, style: u64) -> Vec<ListLevel> {
+    let levels: Vec<ListLevel> = []
+    for _ in 0..LIST_LEVELS {
+        levels.push(ListLevel.default())
+    }
+    for lvl in dom.child_elems(style) {
+        let n_opt: Option<u64> = match dom.attr(lvl, anydoc.package.xml.NS_TEXT, "level") {
+            .Some(v) => try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None },
+            .None => .None,
+        }
+        let n: u64 = match n_opt {
+            .Some(x) => x,
+            .None => continue,
+        }
+        if n < 1u64 || n > LIST_LEVELS {
+            continue
+        }
+        let idx: u64 = n - 1u64
+        if dom.is(lvl, anydoc.package.xml.NS_TEXT, "list-level-style-number")
+            || dom.is(lvl, anydoc.package.xml.NS_TEXT, "outline-level-style")
+        {
+            let slot: ListLevel = levels[idx].clone()
+            slot.marker = match dom.attr(lvl, anydoc.package.xml.NS_STYLE, "num-format") {
+                .Some(f) => match f {
+                    "a" => anydoc.model.MarkerKind.LowerAlpha,
+                    "A" => anydoc.model.MarkerKind.UpperAlpha,
+                    "i" => anydoc.model.MarkerKind.LowerRoman,
+                    "I" => anydoc.model.MarkerKind.UpperRoman,
+                    "" => anydoc.model.MarkerKind.Bullet,
+                    _ => anydoc.model.MarkerKind.Decimal,
+                },
+                .None => anydoc.model.MarkerKind.Decimal,
+            }
+            slot.start = match dom.attr(lvl, anydoc.package.xml.NS_TEXT, "start-value") {
+                .Some(v) => parse_start(v) ?? 1u64,
+                .None => 1u64,
+            }
+            slot.prefix = dom.attr(lvl, anydoc.package.xml.NS_STYLE, "num-prefix") ?? ""
+            slot.suffix = dom.attr(lvl, anydoc.package.xml.NS_STYLE, "num-suffix")
+            slot.display_levels = match dom.attr(lvl, anydoc.package.xml.NS_TEXT, "display-levels") {
+                .Some(v) => try { std.num.parse_u64(v)? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 },
+                .None => 1u64,
+            }
+            levels[idx] = slot
+        }
+    }
+    levels
+}
+
+/// Delta carried by a style's `style:text-properties`.
+pub fn text_properties_delta(dom: anydoc.package.xml.Dom, elem: u64) -> anydoc.shared.delta.StyleDelta {
+    let props: u64 = match dom.find(elem, anydoc.package.xml.NS_STYLE, "text-properties") {
+        .Some(p) => p,
+        .None => return anydoc.shared.delta.StyleDelta.empty(),
+    }
+    let bold: Option<bool> = match dom.attr(props, anydoc.package.xml.NS_FO, "font-weight") {
+        .Some(w) => {
+            let is_bold: bool = if w == "bold" {
+                true
+            } else {
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(w)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                match parsed {
+                    .Some(n) => n <= 4294967295u64 && n >= 600u64,
+                    .None => false,
+                }
+            }
+            .Some(is_bold)
+        },
+        .None => .None,
+    }
+    let italic: Option<bool> = match dom.attr(props, anydoc.package.xml.NS_FO, "font-style") {
+        .Some(s) => .Some(s == "italic" || s == "oblique"),
+        .None => .None,
+    }
+    let strike: Option<bool> = match dom.attr(props, anydoc.package.xml.NS_STYLE, "text-line-through-style") {
+        .Some(lt) => .Some(lt != "none"),
+        .None => .None,
+    }
+    anydoc.shared.delta.StyleDelta { bold, italic, strike, code: .None }
+}
