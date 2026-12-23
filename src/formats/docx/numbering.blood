@@ -431,3 +431,23 @@ pub fn Counters.next(
     c.state.insert(num_id, state)
     (value, label)
 }
+
+/// Read-only snapshot of one instance's counter state (for verification).
+pub fn Counters.snapshot(c: Counters, num_id: u64) -> (Vec<u64>, Vec<bool>, Vec<bool>) {
+    match c.state.lookup(num_id) {
+        .Some(s) => (s.value.clone(), s.initialized.clone(), s.restart_pending.clone()),
+        .None => {
+            let v: Vec<u64> = []
+            let b: Vec<bool> = []
+            let r: Vec<bool> = []
+            let i: u64 = 0u64
+            while i < LEVELS {
+                v.push(0u64)
+                b.push(false)
+                r.push(false)
+                i = i + 1u64
+            }
+            (v, b, r)
+        },
+    }
+}

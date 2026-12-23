@@ -1,0 +1,225 @@
+namespace anydoc.phase1_snapshot_tests
+
+priv fn snapshot_body(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text(path)?
+    let lines: Vec<str> = text.lines()
+    let out: str = ""
+    let i: u64 = 4u64
+    while i < lines.len() {
+        if i > 4u64 {
+            out.push("\n")
+        }
+        out.push(lines[i].clone())
+        i = i + 1u64
+    }
+    out.push("\n")
+    out
+}
+
+priv fn check_fixture(dir: str, fixture: str, snap: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read("reference/anydoc/tests/fixtures/${dir}/${fixture}")? } catch { std.sys.IoError { .. } => return .Err("io error reading ${fixture}") }
+    let want: str = try { snapshot_body("reference/anydoc/tests/snapshots/${snap}")? } catch { _ => return .Err("io error reading ${snap}") }
+    let fmt: Option<anydoc.Format> = match anydoc.Format.from_bytes(bytes.clone()) {
+        .Some(f) => .Some(f),
+        .None => anydoc.Format.from_path("${dir}/${fixture}"),
+    }
+    let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, fmt)
+    let got: str = match res {
+        .Ok(md) => md,
+        .Err(e) => "ERROR: ${e.message()}",
+    }
+    let got_line: str = got.clone()
+    if !got_line.ends_with("\n") {
+        got_line.push("\n")
+    }
+    if got_line != want {
+        return .Err("snapshot mismatch for ${dir}/${fixture}\n--- want ---\n${want}\n--- got ---\n${got_line}\n")
+    }
+    .Ok(())
+}
+
+test "phase1 snapshots: docx fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 11] = [
+            ("handmade-altpath.docx", "snapshots__docx__handmade-altpath.docx.snap"),
+            ("handmade-blockstyle.docx", "snapshots__docx__handmade-blockstyle.docx.snap"),
+            ("handmade-manyrefs.docx", "snapshots__docx__handmade-manyrefs.docx.snap"),
+            ("handmade-math.docx", "snapshots__docx__handmade-math.docx.snap"),
+            ("handmade-numbering.docx", "snapshots__docx__handmade-numbering.docx.snap"),
+            ("handmade-ole.docx", "snapshots__docx__handmade-ole.docx.snap"),
+            ("handmade-outline.docx", "snapshots__docx__handmade-outline.docx.snap"),
+            ("handmade-rich.docx", "snapshots__docx__handmade-rich.docx.snap"),
+            ("handmade-strict.docx", "snapshots__docx__handmade-strict.docx.snap"),
+            ("handmade-tables.docx", "snapshots__docx__handmade-tables.docx.snap"),
+            ("text.docx", "snapshots__docx__text.docx.snap"),
+        ]
+        let failures: Vec<str> = []
+        for (fixture, snap) in cases {
+            match check_fixture("docx", fixture, snap) {
+                .Ok(_) => {},
+                .Err(msg) => failures.push(msg),
+            }
+        }
+        if !failures.is_empty() {
+            let all: str = ""
+            for f in failures {
+                all.push(f)
+                all.push("\n")
+            }
+            let _ = dbg(all.clone())
+            assert false
+        }
+    }
+}
+
+test "phase1 snapshots: odt fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 6] = [
+            ("handmade-blockstyle.odt", "snapshots__odt__handmade-blockstyle.odt.snap"),
+            ("handmade-defaults.odt", "snapshots__odt__handmade-defaults.odt.snap"),
+            ("handmade-lists.odt", "snapshots__odt__handmade-lists.odt.snap"),
+            ("handmade-manifestcomment.odt", "snapshots__odt__handmade-manifestcomment.odt.snap"),
+            ("handmade-math.odt", "snapshots__odt__handmade-math.odt.snap"),
+            ("text.odt", "snapshots__odt__text.odt.snap"),
+        ]
+        let failures: Vec<str> = []
+        for (fixture, snap) in cases {
+            match check_fixture("odt", fixture, snap) {
+                .Ok(_) => {},
+                .Err(msg) => failures.push(msg),
+            }
+        }
+        if !failures.is_empty() {
+            let all: str = ""
+            for f in failures {
+                all.push(f)
+                all.push("\n")
+            }
+            let _ = dbg(all.clone())
+            assert false
+        }
+    }
+}
+
+test "phase1 snapshots: ods fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 3] = [
+            ("handmade-durations.ods", "snapshots__ods__handmade-durations.ods.snap"),
+            ("handmade-gaps.ods", "snapshots__ods__handmade-gaps.ods.snap"),
+            ("sheet.ods", "snapshots__ods__sheet.ods.snap"),
+        ]
+        let failures: Vec<str> = []
+        for (fixture, snap) in cases {
+            match check_fixture("ods", fixture, snap) {
+                .Ok(_) => {},
+                .Err(msg) => failures.push(msg),
+            }
+        }
+        if !failures.is_empty() {
+            let all: str = ""
+            for f in failures {
+                all.push(f)
+                all.push("\n")
+            }
+            let _ = dbg(all.clone())
+            assert false
+        }
+    }
+}
+
+test "phase1 snapshots: odp fixture matches reference snapshot" {
+    provide { std.sys.SystemFs } {
+        match check_fixture("odp", "pres.odp", "snapshots__odp__pres.odp.snap") {
+            .Ok(_) => assert true,
+            .Err(msg) => {
+                let _ = dbg(msg.clone())
+                assert false
+            },
+        }
+    }
+}
+
+test "phase1 snapshots: pptx fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 7] = [
+            ("handmade-altpath.pptx", "snapshots__pptx__handmade-altpath.pptx.snap"),
+            ("handmade-inherit.pptx", "snapshots__pptx__handmade-inherit.pptx.snap"),
+            ("handmade-links.pptx", "snapshots__pptx__handmade-links.pptx.snap"),
+            ("handmade-math.pptx", "snapshots__pptx__handmade-math.pptx.snap"),
+            ("handmade-order.pptx", "snapshots__pptx__handmade-order.pptx.snap"),
+            ("handmade-strict.pptx", "snapshots__pptx__handmade-strict.pptx.snap"),
+            ("pres.pptx", "snapshots__pptx__pres.pptx.snap"),
+        ]
+        let failures: Vec<str> = []
+        for (fixture, snap) in cases {
+            match check_fixture("pptx", fixture, snap) {
+                .Ok(_) => {},
+                .Err(msg) => failures.push(msg),
+            }
+        }
+        if !failures.is_empty() {
+            let all: str = ""
+            for f in failures {
+                all.push(f)
+                all.push("\n")
+            }
+            let _ = dbg(all.clone())
+            assert false
+        }
+    }
+}
+
+test "phase1 snapshots: xlsx fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 2] = [
+            ("handmade-merged.xlsx", "snapshots__xlsx__handmade-merged.xlsx.snap"),
+            ("sheet.xlsx", "snapshots__xlsx__sheet.xlsx.snap"),
+        ]
+        let failures: Vec<str> = []
+        for (fixture, snap) in cases {
+            match check_fixture("xlsx", fixture, snap) {
+                .Ok(_) => {},
+                .Err(msg) => failures.push(msg),
+            }
+        }
+        if !failures.is_empty() {
+            let all: str = ""
+            for f in failures {
+                all.push(f)
+                all.push("\n")
+            }
+            let _ = dbg(all.clone())
+            assert false
+        }
+    }
+}
+
+test "phase1 snapshots: malformed docx and odt fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 7] = [
+            ("corrupt-styles--skips.docx", "snapshots__malformed__corrupt-styles--skips.docx.snap"),
+            ("empty--errors.docx", "snapshots__malformed__empty--errors.docx.snap"),
+            ("mismatched--recovers.docx", "snapshots__malformed__mismatched--recovers.docx.snap"),
+            ("missing-styles--skips.docx", "snapshots__malformed__missing-styles--skips.docx.snap"),
+            ("truncated--errors.docx", "snapshots__malformed__truncated--errors.docx.snap"),
+            ("unclosed--recovers.docx", "snapshots__malformed__unclosed--recovers.docx.snap"),
+            ("encrypted--errors.odt", "snapshots__malformed__encrypted--errors.odt.snap"),
+        ]
+        let failures: Vec<str> = []
+        for (fixture, snap) in cases {
+            match check_fixture("malformed", fixture, snap) {
+                .Ok(_) => {},
+                .Err(msg) => failures.push(msg),
+            }
+        }
+        if !failures.is_empty() {
+            let all: str = ""
+            for f in failures {
+                all.push(f)
+                all.push("\n")
+            }
+            let _ = dbg(all.clone())
+            assert false
+        }
+    }
+}

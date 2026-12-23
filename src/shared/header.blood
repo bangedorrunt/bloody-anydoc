@@ -305,7 +305,11 @@ fn is_temporal(value: str) -> bool {
     if digit_groups(date, [45u32, 47u32, 46u32], 3u64) == 3u64 {
         return time_trim.is_empty() || is_clock
     }
-    time_trim.is_empty() && is_clock
+    if !time_trim.is_empty() {
+        return false
+    }
+    let date_clock: u64 = digit_groups(date, [58u32, 0u32, 0u32], 1u64)
+    date_clock == 2u64 || date_clock == 3u64
 }
 
 /// How many components `value` has when split on the first of `seps` it

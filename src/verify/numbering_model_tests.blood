@@ -1,0 +1,94 @@
+namespace anydoc.verify.numbering_model
+
+test "numbering model: exhaustive exploration and conformance over real Counters" {
+    let model = NumberingModel { bug: 0 }
+    let sp = verify.spec<NumberingModel, NumberingState, NumberingAct>(model)
+    let found = sp.try_explore(.{ name: "numbering_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "numbering_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "numbering model: planted ignore-restart bug is caught" {
+    let mutant = verify.spec<NumberingModel, NumberingState, NumberingAct>(NumberingModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "numbering_model_mutant_restart" }).verdict
+    let verdict = verify.breaks("ignore-restart", proof, op: .Some("restart-resets"), kind: .Some(verify.FailureKind.Custom("restart-not-reset")))
+    verdict.assert_caught()
+}
+
+test "numbering model: planted no-increment bug is caught" {
+    let mutant = verify.spec<NumberingModel, NumberingState, NumberingAct>(NumberingModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "numbering_model_mutant_increment" }).verdict
+    let verdict = verify.breaks("no-increment", proof, op: .Some("increment"), kind: .Some(verify.FailureKind.Custom("not-incremented")))
+    verdict.assert_caught()
+}
+
+test "numbering model: planted no-restart-schedule bug is caught" {
+    let mutant = verify.spec<NumberingModel, NumberingState, NumberingAct>(NumberingModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "numbering_model_mutant_schedule" }).verdict
+    let verdict = verify.breaks("no-restart-schedule", proof, op: .Some("restart-scheduled"), kind: .Some(verify.FailureKind.Custom("restart-not-scheduled")))
+    verdict.assert_caught()
+}
+
+test "numbering model: planted start-zero bug is caught" {
+    let mutant = verify.spec<NumberingModel, NumberingState, NumberingAct>(NumberingModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "numbering_model_mutant_start" }).verdict
+    let verdict = verify.breaks("start-zero", proof, op: .Some("start-respected"), kind: .Some(verify.FailureKind.Custom("below-start")))
+    verdict.assert_caught()
+}
+
+test "numbering model: planted no-label bug is caught" {
+    let mutant = verify.spec<NumberingModel, NumberingState, NumberingAct>(NumberingModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "numbering_model_mutant_label" }).verdict
+    let verdict = verify.breaks("no-label", proof, op: .Some("label-shape"), kind: .Some(verify.FailureKind.Custom("missing-label")))
+    verdict.assert_caught()
+}
+
+test "numbering model: honest proof survives the mutation gate" {
+    let honest = verify.spec<NumberingModel, NumberingState, NumberingAct>(NumberingModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "numbering_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "numbering model: conformance catches a broken SUT that ignores restarts" {
+    let sp = verify.spec<NumberingModel, NumberingState, NumberingAct>(NumberingModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "numbering_model_sut_restart" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "numbering_model_sut_restart" })
+    let verdict = verify.breaks("sut-ignore-restart", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "numbering model: conformance catches a broken SUT that does not increment" {
+    let sp = verify.spec<NumberingModel, NumberingState, NumberingAct>(NumberingModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "numbering_model_sut_increment" })
+    let broken = new_sut()
+    broken.bug = 2u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "numbering_model_sut_increment" })
+    let verdict = verify.breaks("sut-no-increment", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "numbering model: conformance catches a broken SUT that drops labels" {
+    let sp = verify.spec<NumberingModel, NumberingState, NumberingAct>(NumberingModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "numbering_model_sut_label" })
+    let broken = new_sut()
+    broken.bug = 5u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "numbering_model_sut_label" })
+    let verdict = verify.breaks("sut-no-label", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

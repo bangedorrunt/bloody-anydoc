@@ -1,0 +1,59 @@
+namespace anydoc.phase1_property_tests
+
+test "property: ODF duration_text renders generated PT durations as clock time" {
+    verify.property(seed: 701, trials: 200) { mut t =>
+        let h: u64 = t.uint_span(0u64, 48u64)
+        let m: u64 = t.uint_span(0u64, 59u64)
+        let s: u64 = t.uint_span(0u64, 59u64)
+        let iso: str = "PT${h}H${m}M${s}S"
+        let got: str = anydoc.formats.odf.table.duration_text(iso)
+        let want: str = "${h}:${anydoc.shared.floatfmt.pad2(m)}:${anydoc.shared.floatfmt.pad2(s)}"
+        got == want
+    }
+}
+
+test "property: ODF duration_text converts weeks and days to hours" {
+    verify.property(seed: 702, trials: 100) { mut t =>
+        let d: u64 = t.uint_span(0u64, 30u64)
+        let h: u64 = t.uint_span(0u64, 23u64)
+        let iso: str = "P${d}DT${h}H"
+        let got: str = anydoc.formats.odf.table.duration_text(iso)
+        let want: str = "${d * 24u64 + h}:00:00"
+        got == want
+    }
+}
+
+test "property: xlsx NumberFormat 0 and 0.00 render integers" {
+    verify.property(seed: 703, trials: 200) { mut t =>
+        let n: u64 = t.uint_span(0u64, 9999u64)
+        let v: f64 = n.to_f64()
+        let plain: Option<anydoc.formats.sheet.numfmt.NumberFormat> = anydoc.formats.sheet.numfmt.NumberFormat.parse("0")
+        let pct: Option<anydoc.formats.sheet.numfmt.NumberFormat> = anydoc.formats.sheet.numfmt.NumberFormat.parse("0.00")
+        let ok_plain: bool = match plain {
+            .Some(f) => match anydoc.formats.sheet.numfmt.NumberFormat.format_number(f, v) {
+                anydoc.formats.sheet.numfmt.Rendered.Text(s) => s == "${n}",
+                _ => false,
+            },
+            .None => false,
+        }
+        let ok_pct: bool = match pct {
+            .Some(f) => match anydoc.formats.sheet.numfmt.NumberFormat.format_number(f, v) {
+                anydoc.formats.sheet.numfmt.Rendered.Text(s) => s == "${n}.00",
+                _ => false,
+            },
+            .None => false,
+        }
+        ok_plain && ok_pct
+    }
+}
+
+test "property: xlsx rk_number decodes integer and hundredths encodings" {
+    verify.property(seed: 704, trials: 200) { mut t =>
+        let i: u64 = t.uint_span(0u64, 100000u64)
+        let rk_int: u32 = (i.to_u32() << 2u8) | 2u32
+        let rk_hundredths: u32 = ((i * 100u64).to_u32() << 2u8) | 3u32
+        let a: f64 = anydoc.formats.sheet.rk_number(rk_int)
+        let b: f64 = anydoc.formats.sheet.rk_number(rk_hundredths)
+        a == i.to_f64() && b == i.to_f64()
+    }
+}
