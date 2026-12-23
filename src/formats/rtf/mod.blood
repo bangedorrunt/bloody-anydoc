@@ -1,0 +1,1822 @@
+namespace anydoc.formats.rtf
+
+// RTF frontend: a position-explicit lexer feeding a state machine, with the
+// font/style/list tables parsed into typed definitions up front. Numbering
+// comes from the list tables - never guessed from label text. Page
+// headers/footers are excluded (fixed policy).
+
+const OMML_NAMES: [str; 124] = [
+    "acc",
+    "accPr",
+    "aln",
+    "alnScr",
+    "argPr",
+    "argSz",
+    "bar",
+    "barPr",
+    "baseJc",
+    "begChr",
+    "borderBox",
+    "borderBoxPr",
+    "box",
+    "boxPr",
+    "brk",
+    "brkBin",
+    "brkBinSub",
+    "cGp",
+    "cGpRule",
+    "chr",
+    "count",
+    "cSp",
+    "ctrlPr",
+    "d",
+    "defJc",
+    "deg",
+    "degHide",
+    "den",
+    "diff",
+    "dispDef",
+    "dPr",
+    "e",
+    "endChr",
+    "eqArr",
+    "eqArrPr",
+    "f",
+    "fName",
+    "fPr",
+    "func",
+    "funcPr",
+    "groupChr",
+    "groupChrPr",
+    "grow",
+    "hideBot",
+    "hideLeft",
+    "hideRight",
+    "hideTop",
+    "interSp",
+    "intLim",
+    "intraSp",
+    "jc",
+    "lim",
+    "limLoc",
+    "limLow",
+    "limLowPr",
+    "limUpp",
+    "limUppPr",
+    "lit",
+    "lMargin",
+    "m",
+    "mathFont",
+    "mathPr",
+    "maxDist",
+    "mc",
+    "mcJc",
+    "mcPr",
+    "mcs",
+    "mPr",
+    "mr",
+    "nary",
+    "naryLim",
+    "naryPr",
+    "noBreak",
+    "nor",
+    "num",
+    "objDist",
+    "oMath",
+    "oMathPara",
+    "oMathParaPr",
+    "opEmu",
+    "phant",
+    "phantPr",
+    "plcHide",
+    "pos",
+    "postSp",
+    "preSp",
+    "r",
+    "rad",
+    "radPr",
+    "rMargin",
+    "rPr",
+    "rSp",
+    "rSpRule",
+    "scr",
+    "sepChr",
+    "show",
+    "shp",
+    "smallFrac",
+    "sPre",
+    "sPrePr",
+    "sSub",
+    "sSubPr",
+    "sSubSup",
+    "sSubSupPr",
+    "sSup",
+    "sSupPr",
+    "strikeBLTR",
+    "strikeH",
+    "strikeTLBR",
+    "strikeV",
+    "sty",
+    "sub",
+    "subHide",
+    "sup",
+    "supHide",
+    "t",
+    "transp",
+    "type",
+    "vertJc",
+    "wrapIndent",
+    "wrapRight",
+    "zeroAsc",
+    "zeroDesc",
+    "zeroWid",
+]
+
+const SUPPRESSED_DESTINATIONS: [str; 59] = [
+    "fonttbl",
+    "colortbl",
+    "stylesheet",
+    "info",
+    "object",
+    "header",
+    "footer",
+    "headerl",
+    "headerr",
+    "headerf",
+    "footerl",
+    "footerr",
+    "footerf",
+    "ftnsep",
+    "ftnsepc",
+    "aftnsep",
+    "aftnsepc",
+    "xmlnstbl",
+    "themedata",
+    "colorschememapping",
+    "datastore",
+    "latentstyles",
+    "listtable",
+    "listoverridetable",
+    "rsidtbl",
+    "generator",
+    "filetbl",
+    "revtbl",
+    "datafield",
+    "bkmkend",
+    "annotation",
+    "atnid",
+    "atnauthor",
+    "template",
+    "defchp",
+    "defpap",
+    "panose",
+    "falt",
+    "objdata",
+    "blipuid",
+    "nonshppict",
+    "wgrffmtfilter",
+    "pgdsctbl",
+    "docvar",
+    "sp",
+    "sn",
+    "sv",
+    "shpinst",
+    "background",
+    "userprops",
+    "operator",
+    "author",
+    "title",
+    "subject",
+    "keywords",
+    "doccomm",
+    "creatim",
+    "revtim",
+    "printim",
+]
+
+fn is_suppressed_destination(word: str) -> bool {
+    for w in SUPPRESSED_DESTINATIONS {
+        if w == word {
+            return true
+        }
+    }
+    false
+}
+
+fn is_omml_name(name: str) -> bool {
+    for n in OMML_NAMES {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 97u8 + 10u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 65u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+fn scalar_str(code: u32) -> Option<str> {
+    if code > 1114111u32 || (code >= 55296u32 && code <= 57343u32) {
+        return .None
+    }
+    .Some(std.text.from_scalar(code))
+}
+
+pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    if !(bytes.len() >= 5u64
+        && bytes[0] == 123u8
+        && bytes[1] == 92u8
+        && bytes[2] == 114u8
+        && bytes[3] == 116u8
+        && bytes[4] == 102u8) {
+        return .Err(anydoc.error.malformed("not an RTF file"))
+    }
+    // The code page must be known before the font table decodes; scan the
+    // header for \ansicpg first.
+    let default_encoding: anydoc.formats.rtf.encoding.Encoding = scan_codepage(bytes.clone())
+    let prelude: anydoc.formats.rtf.tables.Prelude = anydoc.formats.rtf.tables.parse_prelude(
+        bytes.clone(),
+        default_encoding,
+    )
+    let parser: Parser = Parser.new(bytes, prelude, default_encoding)
+    parser.run()?
+    parser.finish()
+}
+
+fn scan_codepage(bytes: Vec<u8>) -> anydoc.formats.rtf.encoding.Encoding {
+    // \ansicpg sits in the header, but generator comments and extra header
+    // words can push it past any fixed prefix; the lexer scan is linear and
+    // stops at the first match.
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(bytes)
+    while true {
+        let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+        let token: anydoc.formats.rtf.lexer.Token = match tok_opt {
+            .Some(t) => t,
+            .None => break,
+        }
+        match token {
+            anydoc.formats.rtf.lexer.Token.Word { name, param } => {
+                if name == "ansicpg" {
+                    match param {
+                        .Some(cp) => {
+                            let cp_u: u32 = if cp < 0i32 { 0u32 } else { cp.to_u32() }
+                            return anydoc.formats.rtf.tables.codepage_encoding(cp_u)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    anydoc.formats.rtf.encoding.Encoding.Windows1252
+}
+
+@derive(Copy, Eq)
+enum Capture {
+    None
+    ListText
+    FieldInstr
+    Bookmark
+    /// Inside a `\pict` destination: bytes route to the picture collector.
+    Pict
+    /// Inside a math zone: text routes to the math element under
+    /// construction.
+    Math
+}
+
+@derive(Copy)
+struct CharState {
+    style: anydoc.model.Style
+    font: Option<i32>
+    uc_skip: u32
+    in_table: bool
+    itap: u64
+    ilvl: u64
+    ls: Option<i32>
+    legacy_list: Option<anydoc.model.MarkerKind>
+    outline: Option<u8>
+    /// The block container this paragraph's style names.
+    block: Option<anydoc.shared.blockstyle.BlockStyle>
+    /// Emphasis the paragraph style itself carries, subtracted from headings.
+    style_base: anydoc.model.Style
+    suppress: bool
+    capture: Capture
+    note: Option<anydoc.model.NoteKind>
+}
+
+fn CharState.default() -> CharState {
+    CharState {
+        style: anydoc.model.Style.plain(),
+        font: .None,
+        uc_skip: 1u32,
+        in_table: false,
+        itap: 1u64,
+        ilvl: 0u64,
+        ls: .None,
+        legacy_list: .None,
+        outline: .None,
+        block: .None,
+        style_base: anydoc.model.Style.plain(),
+        suppress: false,
+        capture: Capture.None,
+        note: .None,
+    }
+}
+
+struct FieldFrame {
+    depth: u64
+    instr: str
+    start: u64
+}
+
+struct NoteFrame {
+    depth: u64
+    start: u64
+    kind: anydoc.model.NoteKind
+}
+
+struct CounterState {
+    values: Vec<u64>
+    started: Vec<bool>
+}
+
+fn CounterState.default() -> CounterState {
+    let values: Vec<u64> = []
+    let started: Vec<bool> = []
+    let i: u64 = 0u64
+    while i < anydoc.formats.rtf.tables.LIST_LEVELS {
+        values.push(0u64)
+        started.push(false)
+        i = i + 1u64
+    }
+    CounterState { values, started }
+}
+
+/// Per-instance numbering counters with restart-on-shallower semantics.
+struct Counters {
+    state: Map<i32, CounterState>
+}
+
+fn Counters.new() -> Counters {
+    Counters { state: Map.new<i32, CounterState>() }
+}
+
+fn Counters.next(mut c: Counters, ls: i32, level: u64, start: u64) -> u64 {
+    let lv: u64 = if level < anydoc.formats.rtf.tables.LIST_LEVELS {
+        level
+    } else {
+        anydoc.formats.rtf.tables.LIST_LEVELS - 1u64
+    }
+    let st: CounterState = match c.state.lookup(ls) {
+        .Some(s) => s,
+        .None => CounterState.default(),
+    }
+    let value: u64 = if st.started[lv] {
+        std.u64.saturating_add(st.values[lv], 1u64)
+    } else {
+        start
+    }
+    st.values[lv] = value
+    st.started[lv] = true
+    let i: u64 = lv + 1u64
+    while i < anydoc.formats.rtf.tables.LIST_LEVELS {
+        st.started[i] = false
+        i = i + 1u64
+    }
+    c.state.insert(ls, st)
+    value
+}
+
+/// Advance a table-defined list level and render its composite label
+/// against the live counter values.
+fn Counters.next_labeled(
+    mut c: Counters,
+    ls: i32,
+    level: u64,
+    levels: Vec<anydoc.formats.rtf.tables.ListLevelDef>,
+) -> (u64, Option<str>) {
+    let lv: u64 = if level < anydoc.formats.rtf.tables.LIST_LEVELS {
+        level
+    } else {
+        anydoc.formats.rtf.tables.LIST_LEVELS - 1u64
+    }
+    let def: anydoc.formats.rtf.tables.ListLevelDef = levels[lv].clone()
+    let value: u64 = next(mut c, ls, lv, def.start)
+    let st: CounterState = match c.state.lookup(ls) {
+        .Some(s) => s,
+        .None => CounterState.default(),
+    }
+    let label: Option<str> = match def.marker {
+        .Some(marker) => anydoc.shared.numbering.composite_label(
+            def.pattern,
+            marker,
+            value,
+            { l => {
+                let li: u64 = if l < anydoc.formats.rtf.tables.LIST_LEVELS {
+                    l
+                } else {
+                    anydoc.formats.rtf.tables.LIST_LEVELS - 1u64
+                }
+                match levels[li].marker {
+                    .Some(m) => m,
+                    .None => anydoc.model.MarkerKind.Decimal,
+                }
+            } },
+            { l => {
+                let li: u64 = if l < anydoc.formats.rtf.tables.LIST_LEVELS {
+                    l
+                } else {
+                    anydoc.formats.rtf.tables.LIST_LEVELS - 1u64
+                }
+                if st.started[li] {
+                    st.values[li]
+                } else {
+                    levels[li].start
+                }
+            } },
+        ),
+        .None => .None,
+    }
+    (value, label)
+}
+
+/// Pin a counter to a number taken from the source (legacy `\pn` labels).
+fn Counters.seed(mut c: Counters, ls: i32, level: u64, value: u64) {
+    let lv: u64 = if level < anydoc.formats.rtf.tables.LIST_LEVELS {
+        level
+    } else {
+        anydoc.formats.rtf.tables.LIST_LEVELS - 1u64
+    }
+    let st: CounterState = match c.state.lookup(ls) {
+        .Some(s) => s,
+        .None => CounterState.default(),
+    }
+    st.values[lv] = value
+    st.started[lv] = true
+    let i: u64 = lv + 1u64
+    while i < anydoc.formats.rtf.tables.LIST_LEVELS {
+        st.started[i] = false
+        i = i + 1u64
+    }
+    c.state.insert(ls, st)
+}
+
+/// Byte-level text decoding: pending code-page bytes, `\uN` fallback skips,
+/// and surrogate pairing.
+struct TextDecoder {
+    default_encoding: anydoc.formats.rtf.encoding.Encoding
+    pending: Vec<u8>
+    skip: u32
+    surrogate: Option<u16>
+}
+
+fn TextDecoder.new(default_encoding: anydoc.formats.rtf.encoding.Encoding) -> TextDecoder {
+    TextDecoder { default_encoding, pending: [], skip: 0u32, surrogate: .None }
+}
+
+/// Buffer one text byte, honoring an active `\uN` fallback skip.
+fn TextDecoder.byte(mut d: TextDecoder, b: u8) {
+    if d.skip > 0u32 {
+        d.skip = d.skip - 1u32
+    } else {
+        d.pending.push(b)
+    }
+}
+
+/// True when an active fallback skip consumed the character.
+fn TextDecoder.skip_char(mut d: TextDecoder) -> bool {
+    if d.skip > 0u32 {
+        d.skip = d.skip - 1u32
+        true
+    } else {
+        false
+    }
+}
+
+/// Decode and take the buffered bytes with the current font's encoding.
+fn TextDecoder.take_pending(
+    mut d: TextDecoder,
+    encoding: Option<anydoc.formats.rtf.encoding.Encoding>,
+) -> Option<str> {
+    if d.pending.is_empty() {
+        return .None
+    }
+    let bytes: Vec<u8> = std.mem.take(mut d.pending)
+    let enc: anydoc.formats.rtf.encoding.Encoding = match encoding {
+        .Some(e) => e,
+        .None => d.default_encoding,
+    }
+    .Some(anydoc.formats.rtf.encoding.decode(enc, bytes.view_of()))
+}
+
+/// `\uN`: the completed scalar (surrogate pairs are held and combined),
+/// arming the `uc_skip`-length fallback skip.
+fn TextDecoder.unicode(mut d: TextDecoder, param: Option<i32>, uc_skip: u32) -> Option<str> {
+    // A new \u ends the previous one's fallback range.
+    d.skip = 0u32
+    let n: i32 = match param {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let code: u32 = if n < 0i32 {
+        std.i32.wrapping_add(n, 65536i32).to_u32()
+    } else {
+        n.to_u32()
+    }
+    let held: Option<u16> = d.surrogate
+    d.surrogate = .None
+    let unit: u16 = (code & 65535u32).to_u16()
+    let out: Option<str> = match (held, unit) {
+        (.None, u) if u >= 55296u16 && u <= 56319u16 => {
+            d.surrogate = .Some(u)
+            .None
+        },
+        (.Some(high), low) if low >= 56320u16 && low <= 57343u16 => {
+            let combined: u32 = 65536u32
+                + ((high.to_u32() - 55296u32) << 10u8)
+                + (low.to_u32() - 56320u32)
+            scalar_str(combined)
+        },
+        (_, _) => scalar_str(code),
+    }
+    d.skip = uc_skip
+    out
+}
+
+/// An accumulating `\pict` destination: the payload arrives as ASCII hex
+/// characters (or one `\binN` run), typed by a format control word.
+struct PictState {
+    /// Group depth of the `\pict` destination itself: payload bytes live at
+    /// this depth only (subgroups like `\*\picprop` carry properties).
+    depth: u64
+    hex: Vec<u8>
+    binary: Option<Vec<u8>>
+    /// (media type, extension) from `\pngblip`/`\jpegblip`/`\emfblip`/
+    /// `\wmetafile`; `None` = unsupported format.
+    format: Option<(str, str)>
+}
+
+fn PictState.default() -> PictState {
+    PictState { depth: 0u64, hex: [], binary: .None, format: .None }
+}
+
+/// The decoded payload bytes.
+fn PictState.payload(move p: PictState) -> Vec<u8> {
+    match p.binary {
+        .Some(b) => return b,
+        .None => {},
+    }
+    let out: Vec<u8> = []
+    let high: Option<u8> = .None
+    for b in p.hex {
+        match hex_digit(b) {
+            .Some(digit) => {
+                match high {
+                    .Some(h) => {
+                        out.push((h << 4u8) | digit)
+                        high = .None
+                    },
+                    .None => high = .Some(digit),
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// An accumulating `\mmath` zone. Its groups mirror OMML elements, each
+/// named by its first control word (`\mf` is `m:f`), so they are built into
+/// the same element tree the OOXML readers hand the converter: a property
+/// group's text is its value, a run's text is its content, and a property
+/// written as a parameter word on the run (`\msty2`) is a child element.
+struct MathState {
+    /// Group depth of the zone's own group.
+    depth: u64
+    /// Open groups, innermost last, each with the depth it opened at. The
+    /// first is the zone itself.
+    open: Vec<(u64, u64)>
+    dom: anydoc.package.xml.Dom
+}
+
+fn math_elem(local: str) -> anydoc.package.xml.DomElem {
+    anydoc.package.xml.DomElem {
+        ns: .Some(anydoc.package.xml.NS_M.clone()),
+        local: local.clone(),
+        attrs: [],
+        children: [],
+    }
+}
+
+fn MathState.new(depth: u64) -> MathState {
+    let root: anydoc.package.xml.DomElem = anydoc.package.xml.DomElem {
+        ns: .None,
+        local: "",
+        attrs: [],
+        children: [],
+    }
+    let zone: anydoc.package.xml.DomElem = math_elem("zone")
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.Dom { elems: [root, zone] }
+    MathState { depth, open: [(depth, 1u64)], dom }
+}
+
+fn MathState.open_group(mut m: MathState, depth: u64) {
+    let id: u64 = m.dom.elems.len()
+    m.dom.elems.push(math_elem(""))
+    m.open.push((depth, id))
+}
+
+/// Attach the groups opened deeper than `depth` to their parents. A
+/// group that named no element is transparent.
+fn MathState.close_groups(mut m: MathState, depth: u64) {
+    while m.open.len() > 1u64 {
+        let last_idx: u64 = m.open.len() - 1u64
+        let pair: (u64, u64) = m.open[last_idx]
+        if pair.0 <= depth {
+            break
+        }
+        let _ = m.open.pop() ?? (0u64, 0u64)
+        let parent_idx: u64 = m.open.len() - 1u64
+        let parent_id: u64 = m.open[parent_idx].1
+        let id: u64 = pair.1
+        let local: str = m.dom.elems[id].local.clone()
+        if local.is_empty() {
+            let kids: Vec<anydoc.package.xml.Child> = std.mem.take(mut m.dom.elems[id].children)
+            for c in move kids {
+                m.dom.elems[parent_id].children.push(c)
+            }
+        } else {
+            m.dom.elems[parent_id].children.push(anydoc.package.xml.Child.Elem(id))
+        }
+    }
+}
+
+/// A math control word inside a group: the first names the group, a
+/// later one is a property of it, its parameter the value.
+fn MathState.word(mut m: MathState, name: str, param: Option<i32>) {
+    let last_idx: u64 = m.open.len() - 1u64
+    let id: u64 = m.open[last_idx].1
+    if m.dom.elems[id].local.is_empty() {
+        m.dom.elems[id].local = name.clone()
+        return
+    }
+    let prop_id: u64 = m.dom.elems.len()
+    let kids: Vec<anydoc.package.xml.Child> = []
+    match param {
+        .Some(p) => kids.push(anydoc.package.xml.Child.Text("${p}")),
+        .None => {},
+    }
+    m.dom.elems.push(anydoc.package.xml.DomElem {
+        ns: .Some(anydoc.package.xml.NS_M.clone()),
+        local: name.clone(),
+        attrs: [],
+        children: kids,
+    })
+    m.dom.elems[id].children.push(anydoc.package.xml.Child.Elem(prop_id))
+}
+
+fn MathState.push_text(mut m: MathState, text: str) {
+    let last_idx: u64 = m.open.len() - 1u64
+    let id: u64 = m.open[last_idx].1
+    m.dom.elems[id].children.push(anydoc.package.xml.Child.Text(text.clone()))
+}
+
+/// The zone's equations, and whether they are a math paragraph
+/// (`\moMathPara`), which displays on its own line.
+fn MathState.finish(move m: MathState) -> (Vec<str>, bool) {
+    m.close_groups(0u64)
+    let zone_id: u64 = m.open[0u64].1
+    match m.dom.find(zone_id, anydoc.package.xml.NS_M, "oMathPara") {
+        .Some(para) => (anydoc.shared.math.omml.omath_para_to_tex(m.dom, para), true),
+        .None => (anydoc.shared.math.omml.omath_para_to_tex(m.dom, zone_id), false),
+    }
+}
+
+/// Field, note, bookmark, and list-label destination state: frames open at a
+/// group depth and close when the group stack unwinds past it.
+struct Destinations {
+    fields: Vec<FieldFrame>
+    note_frames: Vec<NoteFrame>
+    notes: Vec<anydoc.model.Note>
+    bookmark: str
+    /// Captured `\listtext` label for the current paragraph.
+    listtext: Option<str>
+    /// The `\pict` destination currently accumulating, if any.
+    pict: Option<PictState>
+    /// The math zone currently accumulating, if any.
+    math: Option<MathState>
+    /// The current paragraph holds a finished math paragraph.
+    math_display: bool
+}
+
+fn Destinations.default() -> Destinations {
+    Destinations {
+        fields: [],
+        note_frames: [],
+        notes: [],
+        bookmark: "",
+        listtext: .None,
+        pict: .None,
+        math: .None,
+        math_display: false,
+    }
+}
+
+/// Close field frames opened deeper than `depth`, folding their results
+/// back into the inline stream.
+fn Destinations.close_fields(mut d: Destinations, depth: u64, mut inlines: Vec<anydoc.model.Inline>) {
+    while !d.fields.is_empty() {
+        let last_idx: u64 = d.fields.len() - 1u64
+        let frame_depth: u64 = d.fields[last_idx].depth
+        if !(frame_depth > depth) {
+            break
+        }
+        let frame: FieldFrame = d.fields.pop() ?? FieldFrame { depth: 0u64, instr: "", start: 0u64 }
+        let start: u64 = if frame.start < inlines.len() { frame.start } else { inlines.len() }
+        let content: Vec<anydoc.model.Inline> = inlines.slice(start, inlines.len())
+        inlines.truncate(start)
+        let folded: Vec<anydoc.model.Inline> = anydoc.shared.fields.field_result(frame.instr, move content)
+        for item in move folded {
+            inlines.push(item)
+        }
+    }
+}
+
+/// Close note frames opened deeper than `depth`, replacing their content
+/// with a reference to the collected note.
+fn Destinations.close_notes(mut d: Destinations, depth: u64, mut inlines: Vec<anydoc.model.Inline>) {
+    while !d.note_frames.is_empty() {
+        let last_idx: u64 = d.note_frames.len() - 1u64
+        let frame_depth: u64 = d.note_frames[last_idx].depth
+        if !(frame_depth > depth) {
+            break
+        }
+        let frame: NoteFrame = d.note_frames.pop() ?? NoteFrame { depth: 0u64, start: 0u64, kind: anydoc.model.NoteKind.Footnote }
+        let start: u64 = if frame.start < inlines.len() { frame.start } else { inlines.len() }
+        let content: Vec<anydoc.model.Inline> = inlines.slice(start, inlines.len())
+        inlines.truncate(start)
+        if !anydoc.model.inlines_are_empty(content) {
+            let id: str = "rtf${d.notes.len()}"
+            d.notes.push(anydoc.model.Note {
+                id: id.clone(),
+                kind: frame.kind,
+                blocks: [anydoc.model.Block.Paragraph(content)],
+            })
+            inlines.push(anydoc.model.Inline.NoteRef(id))
+        }
+    }
+}
+
+/// Emit a completed bookmark capture as an anchor.
+fn Destinations.close_bookmark(
+    mut d: Destinations,
+    still_capturing: bool,
+    mut inlines: Vec<anydoc.model.Inline>,
+) {
+    if !still_capturing && !d.bookmark.is_empty() {
+        let name: str = std.mem.take(mut d.bookmark)
+        let trimmed: str = name.trim()
+        if !trimmed.is_empty() {
+            inlines.push(anydoc.model.Inline.Anchor(trimmed.clone()))
+        }
+    }
+}
+
+fn Destinations.pict_depth(mut d: Destinations) -> Option<u64> {
+    let p_opt: Option<PictState> = std.mem.take(mut d.pict)
+    let out: Option<u64> = match p_opt {
+        .Some(p) => {
+            let depth: u64 = p.depth
+            d.pict = .Some(p)
+            .Some(depth)
+        },
+        .None => .None,
+    }
+    out
+}
+
+fn Destinations.pict_push_byte(mut d: Destinations, depth: u64, b: u8) {
+    let p_opt: Option<PictState> = std.mem.take(mut d.pict)
+    match p_opt {
+        .Some(p) => {
+            let pp: PictState = p
+            if pp.depth == depth {
+                pp.hex.push(b)
+            }
+            d.pict = .Some(pp)
+        },
+        .None => {},
+    }
+}
+
+fn Destinations.pict_set_binary(mut d: Destinations, depth: u64, payload: Vec<u8>) {
+    let p_opt: Option<PictState> = std.mem.take(mut d.pict)
+    match p_opt {
+        .Some(p) => {
+            let pp: PictState = p
+            if pp.depth == depth {
+                pp.binary = .Some(payload.clone())
+            }
+            d.pict = .Some(pp)
+        },
+        .None => {},
+    }
+}
+
+fn Destinations.pict_set_format(mut d: Destinations, format: Option<(str, str)>) {
+    let p_opt: Option<PictState> = std.mem.take(mut d.pict)
+    match p_opt {
+        .Some(p) => {
+            let pp: PictState = p
+            pp.format = format.clone()
+            d.pict = .Some(pp)
+        },
+        .None => {},
+    }
+}
+
+fn Destinations.math_depth(mut d: Destinations) -> Option<u64> {
+    let m_opt: Option<MathState> = std.mem.take(mut d.math)
+    let out: Option<u64> = match m_opt {
+        .Some(m) => {
+            let depth: u64 = m.depth
+            d.math = .Some(m)
+            .Some(depth)
+        },
+        .None => .None,
+    }
+    out
+}
+
+fn Destinations.math_open_group(mut d: Destinations, depth: u64) {
+    let m_opt: Option<MathState> = std.mem.take(mut d.math)
+    match m_opt {
+        .Some(m) => {
+            let mm: MathState = m
+            mm.open_group(depth)
+            d.math = .Some(mm)
+        },
+        .None => {},
+    }
+}
+
+fn Destinations.math_close_groups(mut d: Destinations, depth: u64) {
+    let m_opt: Option<MathState> = std.mem.take(mut d.math)
+    match m_opt {
+        .Some(m) => {
+            let mm: MathState = m
+            mm.close_groups(depth)
+            d.math = .Some(mm)
+        },
+        .None => {},
+    }
+}
+
+fn Destinations.math_word(mut d: Destinations, name: str, param: Option<i32>) {
+    let m_opt: Option<MathState> = std.mem.take(mut d.math)
+    match m_opt {
+        .Some(m) => {
+            let mm: MathState = m
+            mm.word(name, param)
+            d.math = .Some(mm)
+        },
+        .None => {},
+    }
+}
+
+fn Destinations.math_push_text(mut d: Destinations, text: str) {
+    let m_opt: Option<MathState> = std.mem.take(mut d.math)
+    match m_opt {
+        .Some(m) => {
+            let mm: MathState = m
+            mm.push_text(text)
+            d.math = .Some(mm)
+        },
+        .None => {},
+    }
+}
+
+struct Parser {
+    lexer: anydoc.formats.rtf.lexer.Lexer
+    stack: Vec<CharState>
+    state: CharState
+    prelude: anydoc.formats.rtf.tables.Prelude
+    decoder: TextDecoder
+    recovered: bool
+
+    inlines: Vec<anydoc.model.Inline>
+    blocks: Vec<anydoc.model.Block>
+    list_run: Vec<anydoc.shared.list.ListEntry>
+    styled: anydoc.shared.blockstyle.StyledRun
+    counters: Counters
+    table: anydoc.formats.rtf.table.TableState
+    dest: Destinations
+    assets: anydoc.shared.assets.AssetSink
+}
+
+fn Parser.new(
+    bytes: Vec<u8>,
+    prelude: anydoc.formats.rtf.tables.Prelude,
+    default_encoding: anydoc.formats.rtf.encoding.Encoding,
+) -> Parser {
+    Parser {
+        lexer: anydoc.formats.rtf.lexer.Lexer.new(bytes),
+        stack: [],
+        state: CharState.default(),
+        prelude: prelude.clone(),
+        decoder: TextDecoder.new(default_encoding),
+        recovered: false,
+        inlines: [],
+        blocks: [],
+        list_run: [],
+        styled: anydoc.shared.blockstyle.StyledRun.new(),
+        counters: Counters.new(),
+        table: anydoc.formats.rtf.table.TableState.new(),
+        dest: Destinations.default(),
+        assets: anydoc.shared.assets.AssetSink.new(),
+    }
+}
+
+fn Parser.run(mut p: Parser) -> Result<(), anydoc.error.ConvertError> {
+    while true {
+        let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = p.lexer.next_token()
+        let token: anydoc.formats.rtf.lexer.Token = match tok_opt {
+            .Some(t) => t,
+            .None => break,
+        }
+        match token {
+            anydoc.formats.rtf.lexer.Token.Open => {
+                p.flush_pending()
+                p.stack.push(p.state)
+                if p.state.capture == Capture.Math {
+                    p.dest.math_open_group(p.stack.len())
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Close => {
+                p.flush_pending()
+                if p.stack.is_empty() {
+                    p.recovered = true
+                } else {
+                    p.state = p.stack.pop() ?? p.state
+                }
+                let depth: u64 = p.stack.len()
+                p.dest.close_fields(depth, mut p.inlines)
+                p.dest.close_notes(depth, mut p.inlines)
+                p.dest.close_bookmark(p.state.capture == Capture.Bookmark, mut p.inlines)
+                // The pict destination finishes when the stack unwinds
+                // past its own group (inner property groups close first).
+                match p.dest.pict_depth() {
+                    .Some(pd) => {
+                        if p.stack.len() < pd {
+                            p.finish_pict()?
+                        }
+                    },
+                    .None => {},
+                }
+                match p.dest.math_depth() {
+                    .Some(md) => {
+                        if p.stack.len() < md {
+                            p.finish_math()
+                        } else {
+                            p.dest.math_close_groups(p.stack.len())
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Word { name, param } => p.control_word(name, param)?,
+            anydoc.formats.rtf.lexer.Token.Symbol(b) => p.control_symbol(b),
+            anydoc.formats.rtf.lexer.Token.Hex(b) => {
+                if p.state.capture == Capture.Pict {
+                    match p.dest.pict_depth() {
+                        .Some(pd) => {
+                            if p.stack.len() == pd {
+                                p.dest.pict_push_byte(pd, b)
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if p.accepts_text() {
+                    p.decoder.byte(b)
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Byte(b) => {
+                if p.state.capture == Capture.Pict {
+                    match p.dest.pict_depth() {
+                        .Some(pd) => {
+                            if p.stack.len() == pd {
+                                p.dest.pict_push_byte(pd, b)
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if p.accepts_text() {
+                    p.decoder.byte(b)
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Bin(payload) => {
+                if p.state.capture == Capture.Pict {
+                    match p.dest.pict_depth() {
+                        .Some(pd) => {
+                            if p.stack.len() == pd {
+                                p.dest.pict_set_binary(pd, payload)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    if !p.stack.is_empty() {
+        p.recovered = true
+    }
+    p.flush_pending()
+    p.finish_math()
+    p.end_paragraph()?
+    .Ok(())
+}
+
+fn Parser.accepts_text(p: Parser) -> bool {
+    p.state.capture != Capture.None || !p.state.suppress
+}
+
+fn Parser.control_symbol(mut p: Parser, b: u8) {
+    if b == 126u8 {
+        p.push_char(160u32)
+    } else if b == 45u8 {
+        // optional hyphen: no text
+    } else if b == 95u8 {
+        p.push_char(45u32)
+    } else if b == 42u8 {
+        p.state.suppress = true
+    } else if b == 92u8 || b == 123u8 || b == 125u8 {
+        p.push_char(b.to_u32())
+    }
+}
+
+/// Dispatch a control word to its subsystem handler; unhandled words
+/// that name a suppressed destination silence their group.
+fn Parser.control_word(
+    mut p: Parser,
+    word: str,
+    param: Option<i32>,
+) -> Result<(), anydoc.error.ConvertError> {
+    if p.math_control(word, param) {
+        return .Ok(())
+    }
+    if p.text_control(word, param)? {
+        return .Ok(())
+    }
+    if p.table_control(word, param)? {
+        return .Ok(())
+    }
+    if p.list_control(word, param) {
+        return .Ok(())
+    }
+    if p.object_control(word) {
+        return .Ok(())
+    }
+    if is_suppressed_destination(word) {
+        p.flush_pending()
+        p.state.suppress = true
+        p.state.capture = Capture.None
+    }
+    .Ok(())
+}
+
+/// Character- and paragraph-level controls: text encoding, styling,
+/// paragraph and line breaks, and special characters.
+fn Parser.text_control(
+    mut p: Parser,
+    word: str,
+    param: Option<i32>,
+) -> Result<bool, anydoc.error.ConvertError> {
+    let on: bool = param != .Some(0)
+    if word == "u" {
+        if p.accepts_text() {
+            p.flush_pending()
+            match p.decoder.unicode(param, p.state.uc_skip) {
+                .Some(s) => p.push_text(s),
+                .None => {},
+            }
+        }
+    } else if word == "uc" {
+        p.state.uc_skip = match param {
+            .Some(v) => if v > 0i32 { v.to_u32() } else { 0u32 },
+            .None => 1u32,
+        }
+    } else if word == "f" {
+        p.flush_pending()
+        p.state.font = param
+    } else if word == "b" {
+        p.flush_pending()
+        p.state.style.bold = on
+    } else if word == "i" {
+        p.flush_pending()
+        p.state.style.italic = on
+    } else if word == "strike" || word == "striked" {
+        p.flush_pending()
+        p.state.style.strike = on
+    } else if word == "plain" {
+        p.flush_pending()
+        let font: Option<i32> = p.state.font
+        p.state.style = anydoc.model.Style.plain()
+        p.state.font = font
+    } else if word == "s" {
+        // Paragraph style: outline level for headings plus its
+        // formatting delta as the new base.
+        let def_opt: Option<anydoc.formats.rtf.tables.StyleDef> = match param {
+            .Some(id) => p.prelude.styles.lookup(id),
+            .None => .None,
+        }
+        match def_opt {
+            .Some(def) => {
+                p.flush_pending()
+                p.state.outline = def.outline
+                p.state.block = def.block
+                p.state.style = def.delta.apply(p.state.style)
+                p.state.style_base = p.state.style
+            },
+            .None => {},
+        }
+    } else if word == "par" || word == "sect" {
+        p.flush_pending()
+        if p.state.note.is_some() {
+            p.inlines.push(anydoc.model.Inline.LineBreak)
+        } else if !p.state.suppress {
+            p.end_paragraph()?
+        }
+    } else if word == "pard" {
+        p.flush_pending()
+        p.state.in_table = false
+        p.state.itap = 1u64
+        p.state.ilvl = 0u64
+        p.state.ls = .None
+        p.state.legacy_list = .None
+        p.state.outline = .None
+        p.state.block = .None
+        p.state.style_base = anydoc.model.Style.plain()
+    } else if word == "line" || word == "lbr" || word == "page" || word == "column" {
+        // \page and \column break the flow without ending the
+        // paragraph; the page they start is unrepresentable, the word
+        // boundary they carry is not.
+        p.flush_pending()
+        if !p.state.suppress {
+            p.inlines.push(anydoc.model.Inline.LineBreak)
+        }
+    } else if word == "tab" {
+        p.push_char(32u32)
+    } else if word == "emdash" {
+        p.push_char(8212u32)
+    } else if word == "endash" {
+        p.push_char(8211u32)
+    } else if word == "lquote" {
+        p.push_char(8216u32)
+    } else if word == "rquote" {
+        p.push_char(8217u32)
+    } else if word == "ldblquote" {
+        p.push_char(8220u32)
+    } else if word == "rdblquote" {
+        p.push_char(8221u32)
+    } else if word == "bullet" {
+        p.push_char(8226u32)
+    } else if word == "enspace" || word == "emspace" || word == "qmspace" {
+        p.push_char(32u32)
+    } else {
+        return .Ok(false)
+    }
+    .Ok(true)
+}
+
+/// Table controls, delegated to the per-depth [`TableState`].
+fn Parser.table_control(
+    mut p: Parser,
+    word: str,
+    param: Option<i32>,
+) -> Result<bool, anydoc.error.ConvertError> {
+    if word == "intbl" {
+        p.state.in_table = true
+    } else if word == "itap" {
+        let v: i32 = match param { .Some(x) => x, .None => 1i32 }
+        let clamped: i32 = if v < 0i32 { 0i32 } else if v > 8i32 { 8i32 } else { v }
+        p.state.itap = clamped.to_u64()
+        if p.state.itap > 1u64 {
+            p.state.in_table = true
+        }
+    } else if word == "trowd" {
+        if p.table_active() {
+            let depth: u64 = if p.state.itap > 1u64 { p.state.itap } else { 1u64 }
+            p.table.begin_row(depth)
+        }
+    } else if word == "trhdr" {
+        if p.table_active() {
+            let depth: u64 = if p.state.itap > 1u64 { p.state.itap } else { 1u64 }
+            p.table.mark_header_row(depth)
+        }
+    } else if word == "clmgf" {
+        p.pending_cell_prop(0u8)
+    } else if word == "clmrg" {
+        p.pending_cell_prop(1u8)
+    } else if word == "clvmgf" {
+        p.pending_cell_prop(2u8)
+    } else if word == "clvmrg" {
+        p.pending_cell_prop(3u8)
+    } else if word == "cellx" {
+        if p.table_active() {
+            let depth: u64 = if p.state.itap > 1u64 { p.state.itap } else { 1u64 }
+            let right: i64 = match param { .Some(x) => x.to_i64(), .None => 0i64 }
+            p.table.declare_cell(depth, right)
+        }
+    } else if word == "cell" {
+        p.flush_pending()
+        if p.table_active() {
+            p.end_cell(1u64)?
+        }
+    } else if word == "nestcell" {
+        p.flush_pending()
+        if p.table_active() {
+            let depth: u64 = if p.state.itap > 2u64 { p.state.itap } else { 2u64 }
+            p.end_cell(depth)?
+        }
+    } else if word == "row" {
+        p.flush_pending()
+        if p.table_active() {
+            p.end_row(1u64)?
+        }
+    } else if word == "nestrow" {
+        p.flush_pending()
+        if p.table_active() {
+            let depth: u64 = if p.state.itap > 2u64 { p.state.itap } else { 2u64 }
+            p.end_row(depth)?
+        }
+    } else if word == "nesttableprops" {
+        // Nested row properties arrive in a `{\*\nesttableprops ...}`
+        // destination; its \trowd/\cellx/\nestrow must still act.
+        p.state.suppress = false
+    } else {
+        return .Ok(false)
+    }
+    .Ok(true)
+}
+
+/// List and outline controls.
+fn Parser.list_control(mut p: Parser, word: str, param: Option<i32>) -> bool {
+    if word == "outlinelevel" {
+        match param {
+            .Some(n) => {
+                if n >= 0i32 && n < 9i32 {
+                    p.state.outline = .Some((n + 1i32).to_u8())
+                }
+            },
+            .None => {},
+        }
+    } else if word == "ilvl" {
+        let v: i32 = match param { .Some(x) => x, .None => 0i32 }
+        let clamped: i32 = if v < 0i32 { 0i32 } else if v > 8i32 { 8i32 } else { v }
+        p.state.ilvl = clamped.to_u64()
+    } else if word == "ls" {
+        p.state.ls = param
+    } else if word == "listtext" || word == "pntext" {
+        p.flush_pending()
+        p.state.capture = Capture.ListText
+        if p.dest.listtext.is_none() {
+            p.dest.listtext = .Some("")
+        }
+    } else if word == "pnlvlblt" {
+        p.state.legacy_list = .Some(anydoc.model.MarkerKind.Bullet)
+    } else if word == "pnlvlbody" || word == "pndec" {
+        p.state.legacy_list = .Some(anydoc.model.MarkerKind.Decimal)
+    } else {
+        return false
+    }
+    true
+}
+
+/// Field, footnote, and bookmark controls.
+fn Parser.object_control(mut p: Parser, word: str) -> bool {
+    if word == "field" {
+        p.flush_pending()
+        if !p.state.suppress {
+            p.dest.fields.push(FieldFrame {
+                depth: p.stack.len(),
+                instr: "",
+                start: p.inlines.len(),
+            })
+        }
+    } else if word == "fldinst" {
+        p.flush_pending()
+        if !p.dest.fields.is_empty() {
+            p.state.capture = Capture.FieldInstr
+        }
+        p.state.suppress = true
+    } else if word == "fldrslt" {
+        p.flush_pending()
+        p.state.capture = Capture.None
+    } else if word == "footnote" {
+        p.flush_pending()
+        p.state.note = .Some(anydoc.model.NoteKind.Footnote)
+        p.state.suppress = false
+        p.state.capture = Capture.None
+        p.dest.note_frames.push(NoteFrame {
+            depth: p.stack.len(),
+            start: p.inlines.len(),
+            kind: anydoc.model.NoteKind.Footnote,
+        })
+    } else if word == "ftnalt" {
+        // Marks the enclosing \footnote as an endnote.
+        if !p.dest.note_frames.is_empty() {
+            let idx: u64 = p.dest.note_frames.len() - 1u64
+            p.dest.note_frames[idx].kind = anydoc.model.NoteKind.Endnote
+        }
+    } else if word == "chftn" {
+        // footnote reference mark
+    } else if word == "bkmkstart" {
+        p.flush_pending()
+        p.state.capture = Capture.Bookmark
+        p.state.suppress = false
+    } else if word == "shppict" {
+        // `{\*\shppict {\pict ...}}` wraps the preferred picture; the
+        // `\nonshppict` fallback duplicate stays suppressed.
+        p.state.suppress = false
+    } else if word == "shptxt" {
+        // `\shpinst` itself is suppressed (shape properties), but its
+        // `\shptxt` destination holds the shape's real text.
+        p.state.suppress = false
+    } else if word == "result" {
+        // Likewise `\object` is suppressed (class names, `\objdata`
+        // payload), but `\result` is the object's displayable rendering.
+        p.state.suppress = false
+    } else if word == "pict" {
+        // A pict inside a suppressed destination (the nonshppict
+        // fallback, excluded headers) is not extracted.
+        if !p.state.suppress {
+            p.flush_pending()
+            p.state.capture = Capture.Pict
+            let ps: PictState = PictState.default()
+            ps.depth = p.stack.len()
+            p.dest.pict = .Some(ps)
+        }
+    } else if word == "pngblip" {
+        p.set_pict_format(.Some(("image/png", "png")))
+    } else if word == "jpegblip" {
+        p.set_pict_format(.Some(("image/jpeg", "jpg")))
+    } else if word == "emfblip" {
+        p.set_pict_format(.Some(("image/emf", "emf")))
+    } else if word == "wmetafile" {
+        p.set_pict_format(.Some(("image/wmf", "wmf")))
+    } else if word == "macpict" || word == "dibitmap" || word == "wbitmap" {
+        p.set_pict_format(.None)
+    } else {
+        return false
+    }
+    true
+}
+
+/// Math zone controls: `\mmath` opens a zone, and inside one every math
+/// control word names the group it starts or sets a property on it.
+/// The `\mmathPict` fallback picture is skipped.
+fn Parser.math_control(mut p: Parser, word: str, param: Option<i32>) -> bool {
+    if p.dest.math.is_none() {
+        if word != "mmath" {
+            return false
+        }
+        if !p.state.suppress {
+            p.flush_pending()
+            p.state.capture = Capture.Math
+            p.dest.math = .Some(MathState.new(p.stack.len()))
+        }
+        return true
+    }
+    if p.state.capture != Capture.Math {
+        return false
+    }
+    if word == "mmathPict" {
+        p.flush_pending()
+        p.state.capture = Capture.None
+        p.state.suppress = true
+        return true
+    }
+    if word.starts_with("m") {
+        let namev: view str = word[1u64..]
+        let name: str = namev.to_owned()
+        if is_omml_name(name) {
+            p.flush_pending()
+            p.dest.math_word(name, param)
+            return true
+        }
+    }
+    false
+}
+
+fn Parser.finish_math(mut p: Parser) {
+    let m_opt: Option<MathState> = std.mem.take(mut p.dest.math)
+    match m_opt {
+        .Some(m) => {
+            let (lines, display) = m.finish()
+            let i: u64 = 0u64
+            while i < lines.len() {
+                if i > 0u64 {
+                    p.inlines.push(anydoc.model.Inline.LineBreak)
+                }
+                p.inlines.push(anydoc.model.Inline.Math(lines[i].clone()))
+                i = i + 1u64
+            }
+            if display {
+                p.dest.math_display = true
+            }
+        },
+        .None => {},
+    }
+}
+
+fn Parser.set_pict_format(mut p: Parser, format: Option<(str, str)>) {
+    if p.state.capture == Capture.Pict {
+        p.dest.pict_set_format(format)
+    }
+}
+
+/// Finalize a closed `\pict` destination: retain the payload as an
+/// asset and emit its inline reference. Unsupported formats degrade
+/// with a log.
+fn Parser.finish_pict(mut p: Parser) -> Result<(), anydoc.error.ConvertError> {
+    let p_opt: Option<PictState> = std.mem.take(mut p.dest.pict)
+    let pict: PictState = match p_opt {
+        .Some(x) => x,
+        .None => return .Ok(()),
+    }
+    let fmt: Option<(str, str)> = pict.format.clone()
+    let (media_type, extension): (str, str) = match fmt {
+        .Some(pair) => pair,
+        .None => return .Ok(()),
+    }
+    let bytes: Vec<u8> = pict.payload()
+    if bytes.is_empty() {
+        return .Ok(())
+    }
+    let part: str = "pict/${p.assets.assets.len()}.${extension}"
+    let id: anydoc.model.AssetId = p.assets.add(media_type, part, bytes.view_of())?
+    p.inlines.push(anydoc.model.Inline.Image {
+        alt: "",
+        source: anydoc.model.ImageSource.Asset(id),
+    })
+    .Ok(())
+}
+
+/// Table controls act outside suppressed groups and note bodies.
+fn Parser.table_active(p: Parser) -> bool {
+    !p.state.suppress && p.state.note.is_none()
+}
+
+fn Parser.pending_cell_prop(mut p: Parser, kind: u8) {
+    if p.table_active() {
+        let depth: u64 = if p.state.itap > 1u64 { p.state.itap } else { 1u64 }
+        let prop: anydoc.shared.grid.CellProp = p.table.pending_prop(depth)
+        if kind == 0u8 {
+            prop.merge_first = true
+        } else if kind == 1u8 {
+            prop.merge_cont = true
+        } else if kind == 2u8 {
+            prop.vmerge_first = true
+        } else if kind == 3u8 {
+            prop.vmerge_cont = true
+        }
+        p.table.set_pending_prop(depth, prop)
+    }
+}
+
+fn Parser.push_char(mut p: Parser, c: u32) {
+    if !p.accepts_text() {
+        return
+    }
+    if p.decoder.skip_char() {
+        return
+    }
+    p.flush_pending()
+    p.push_text(std.text.from_scalar(c))
+}
+
+fn Parser.flush_pending(mut p: Parser) {
+    let encoding: Option<anydoc.formats.rtf.encoding.Encoding> = match p.state.font {
+        .Some(f) => p.prelude.fonts.lookup(f),
+        .None => .None,
+    }
+    match p.decoder.take_pending(encoding) {
+        .Some(text) => p.push_text(text),
+        .None => {},
+    }
+}
+
+fn Parser.push_text(mut p: Parser, text: str) {
+    let cleaned: str = anydoc.shared.text.clean_text(text)
+    if cleaned.is_empty() {
+        return
+    }
+    match p.state.capture {
+        Capture.ListText => {
+            match p.dest.listtext.clone() {
+                .Some(lt) => {
+                    let s: str = lt
+                    s.push(cleaned)
+                    p.dest.listtext = .Some(s)
+                },
+                .None => {},
+            }
+        },
+        Capture.FieldInstr => {
+            if !p.dest.fields.is_empty() {
+                let idx: u64 = p.dest.fields.len() - 1u64
+                p.dest.fields[idx].instr.push(cleaned)
+            }
+        },
+        Capture.Bookmark => p.dest.bookmark.push(cleaned),
+        Capture.Pict => {},
+        Capture.Math => p.dest.math_push_text(cleaned),
+        Capture.None => {
+            if !p.state.suppress {
+                p.inlines.push(anydoc.model.Inline.Text { text: cleaned, style: p.state.style })
+            }
+        },
+    }
+}
+
+/// Flush the finished top-level table, if any, into the block stream.
+fn Parser.flush_top_table(mut p: Parser) -> Result<(), anydoc.error.ConvertError> {
+    match p.table.take_table(1u64)? {
+        .Some(block) => {
+            p.flush_runs()
+            p.blocks.push(block)
+        },
+        .None => {},
+    }
+    .Ok(())
+}
+
+fn Parser.end_paragraph(mut p: Parser) -> Result<(), anydoc.error.ConvertError> {
+    let inlines: Vec<anydoc.model.Inline> = std.mem.take(mut p.inlines)
+    let listtext: Option<str> = std.mem.take(mut p.dest.listtext)
+    let math_display: bool = p.dest.math_display
+    p.dest.math_display = false
+
+    if p.state.in_table {
+        let depth: u64 = if p.state.itap > 1u64 { p.state.itap } else { 1u64 }
+        p.table.push_cell_paragraph(depth, p.state.block, move inlines)
+        return .Ok(())
+    }
+    p.flush_top_table()?
+
+    // A styled container absorbs its blank paragraphs: they are the
+    // blank lines of a code block.
+    match p.state.block {
+        .Some(style) => {
+            anydoc.shared.list.flush_list(mut p.blocks, mut p.list_run)
+            p.styled.push(style, move inlines, mut p.blocks)
+            return .Ok(())
+        },
+        .None => {},
+    }
+    if anydoc.model.inlines_are_empty(inlines) {
+        p.flush_runs()
+        return .Ok(())
+    }
+    // Numbering identity comes from the list tables; the captured label
+    // text only seeds legacy Word-95 numbering. Numbered headings
+    // advance the sequence and keep their number visible.
+    let entry: Option<(anydoc.shared.list.ListKey, u64, u64, Option<str>)> = p.list_entry(listtext)
+    match p.state.outline {
+        .Some(level) => {
+            p.flush_runs()
+            let content: Vec<anydoc.model.Inline> = inlines
+            anydoc.shared.delta.rebase_emphasis(mut content, p.state.style_base)
+            match entry {
+                .Some((key, _, number, label)) => {
+                    if key.marker.ordered() {
+                        let label_text: str = match label {
+                            .Some(l) => l,
+                            .None => key.marker.label(number),
+                        }
+                        let text: str = "${label_text} "
+                        let prefixed: Vec<anydoc.model.Inline> = [anydoc.model.Inline.Text {
+                            text,
+                            style: anydoc.model.Style.plain(),
+                        }]
+                        prefixed.append_move(move content)
+                        content = prefixed
+                    }
+                },
+                .None => {},
+            }
+            p.blocks.push(anydoc.model.Block.Heading { level, anchor: .None, content })
+            return .Ok(())
+        },
+        .None => {},
+    }
+    match entry {
+        .Some((key, level, number, label)) => {
+            p.list_run.push(anydoc.shared.list.ListEntry {
+                level,
+                key,
+                number,
+                label,
+                blocks: [anydoc.model.Block.Paragraph(inlines)],
+            })
+            return .Ok(())
+        },
+        .None => {},
+    }
+    p.flush_runs()
+    let ml: Option<Vec<str>> = if math_display {
+        anydoc.shared.math.math_lines(inlines)
+    } else {
+        .None
+    }
+    match ml {
+        .Some(lines) => {
+            for l in move lines {
+                p.blocks.push(anydoc.model.Block.Math(l))
+            }
+        },
+        .None => p.blocks.push(anydoc.model.Block.Paragraph(inlines)),
+    }
+    .Ok(())
+}
+
+/// A captured `\listtext` as a literal marker label: trimmed, non-empty.
+fn trimmed_label(listtext: Option<str>) -> Option<str> {
+    match listtext {
+        .Some(t) => {
+            let trimmed: str = t.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed.clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn Parser.list_entry(
+    mut p: Parser,
+    listtext: Option<str>,
+) -> Option<(anydoc.shared.list.ListKey, u64, u64, Option<str>)> {
+    match p.state.ls {
+        .Some(ls) => {
+            let level: u64 = p.state.ilvl
+            match p.prelude.lists.lookup(ls) {
+                .Some(list) => {
+                    let lv: u64 = if level < anydoc.formats.rtf.tables.LIST_LEVELS {
+                        level
+                    } else {
+                        anydoc.formats.rtf.tables.LIST_LEVELS - 1u64
+                    }
+                    let def: anydoc.formats.rtf.tables.ListLevelDef = list.levels[lv].clone()
+                    let marker: anydoc.model.MarkerKind = match def.marker {
+                        .Some(m) => m,
+                        .None => return .None,
+                    }
+                    let (number, label): (u64, Option<str>) = if marker.ordered() {
+                        p.counters.next_labeled(ls, level, list.levels.clone())
+                    } else {
+                        (0u64, .None)
+                    }
+                    return .Some((
+                        anydoc.shared.list.ListKey { instance: ls.to_u64(), marker },
+                        level,
+                        number,
+                        label,
+                    ))
+                },
+                .None => {
+                    // No table definition behind the \ls: the captured
+                    // \listtext is the only surviving evidence of the real
+                    // marker; carry it as the item's literal label over a
+                    // bullet base.
+                    return .Some((
+                        anydoc.shared.list.ListKey {
+                            instance: ls.to_u64(),
+                            marker: anydoc.model.MarkerKind.Bullet,
+                        },
+                        level,
+                        0u64,
+                        trimmed_label(listtext),
+                    ))
+                },
+            }
+        },
+        .None => {},
+    }
+    match p.state.legacy_list {
+        .Some(marker) => {
+            let number: u64 = if marker.ordered() {
+                // Legacy \pn numbering: the label text carries the number,
+                // clamped so a crafted label cannot overflow the counter.
+                let parsed: Option<u64> = match listtext {
+                    .Some(t) => {
+                        let digits: str = ""
+                        for ch in t.chars() {
+                            let c: u32 = ch.to_u64().to_u32()
+                            if c >= 48u32 && c <= 57u32 {
+                                digits.push(std.text.from_scalar(c))
+                            } else {
+                                break
+                            }
+                        }
+                        let n_opt: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                        match n_opt {
+                            .Some(n) => {
+                                if n > 4294967295u64 { .Some(4294967295u64) } else { .Some(n) }
+                            },
+                            .None => .None,
+                        }
+                    },
+                    .None => .None,
+                }
+                match parsed {
+                    .Some(n) => {
+                        p.counters.seed(2147483647i32, p.state.ilvl, n)
+                        n
+                    },
+                    .None => p.counters.next(2147483647i32, p.state.ilvl, 1u64),
+                }
+            } else {
+                0u64
+            }
+            return .Some((
+                anydoc.shared.list.ListKey { instance: 18446744073709551615u64, marker },
+                p.state.ilvl,
+                number,
+                .None,
+            ))
+        },
+        .None => {},
+    }
+    // A bare \listtext with no list state still marks a list paragraph
+    // (some producers omit \ls); its text is the literal marker.
+    match listtext.clone() {
+        .Some(t) => {
+            if !t.trim().is_empty() {
+                return .Some((
+                    anydoc.shared.list.ListKey {
+                        instance: 18446744073709551614u64,
+                        marker: anydoc.model.MarkerKind.Bullet,
+                    },
+                    p.state.ilvl,
+                    0u64,
+                    trimmed_label(.Some(t)),
+                ))
+            }
+        },
+        .None => {},
+    }
+    .None
+}
+
+fn Parser.end_cell(mut p: Parser, depth: u64) -> Result<(), anydoc.error.ConvertError> {
+    let inlines: Vec<anydoc.model.Inline> = std.mem.take(mut p.inlines)
+    p.dest.listtext = .None
+    p.table.end_cell(depth, p.state.block, move inlines)
+}
+
+fn Parser.end_row(mut p: Parser, depth: u64) -> Result<(), anydoc.error.ConvertError> {
+    if p.table.has_pending_cell(depth) || !anydoc.model.inlines_are_empty(p.inlines) {
+        p.end_cell(depth)?
+    }
+    p.table.end_row(depth)
+    .Ok(())
+}
+
+/// Close every open block run before something else is emitted.
+fn Parser.flush_runs(mut p: Parser) {
+    p.styled.flush(mut p.blocks)
+    anydoc.shared.list.flush_list(mut p.blocks, mut p.list_run)
+}
+
+fn Parser.finish(mut p: Parser) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let depth: u64 = p.table.depth()
+    while depth >= 1u64 {
+        if p.table.has_partial_row(depth) {
+            p.end_row(depth)?
+        }
+        depth = depth - 1u64
+    }
+    // Collapse any dangling nested tables outward, then flush.
+    p.table.collapse_nested()?
+    p.flush_top_table()?
+    p.flush_runs()
+    .Ok(anydoc.model.Document {
+        blocks: std.mem.take(mut p.blocks),
+        notes: std.mem.take(mut p.dest.notes),
+        assets: std.mem.take(mut p.assets.assets),
+    })
+}

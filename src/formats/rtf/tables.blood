@@ -1,0 +1,678 @@
+namespace anydoc.formats.rtf.tables
+
+// RTF prelude tables parsed into typed definitions: the font table (with
+// per-font charsets), the style sheet, and the list/list-override tables.
+
+pub const LIST_LEVELS: u64 = 9u64
+
+pub fn codepage_encoding(cp: u32) -> anydoc.formats.rtf.encoding.Encoding {
+    anydoc.formats.rtf.encoding.codepage_encoding(cp)
+}
+
+pub fn charset_encoding(
+    charset: i32,
+    default_encoding: anydoc.formats.rtf.encoding.Encoding,
+) -> anydoc.formats.rtf.encoding.Encoding {
+    anydoc.formats.rtf.encoding.charset_encoding(charset, default_encoding)
+}
+
+pub struct ListLevelDef {
+    pub marker: Option<anydoc.model.MarkerKind>
+    pub start: u64
+    /// `\leveltext` with `\levelnumbers` placeholders and `\levellegal`.
+    pub pattern: anydoc.shared.numbering.NumberPattern
+}
+
+pub fn ListLevelDef.default() -> ListLevelDef {
+    ListLevelDef {
+        marker: .Some(anydoc.model.MarkerKind.Bullet),
+        start: 1u64,
+        pattern: anydoc.shared.numbering.NumberPattern { text: [], legal: false },
+    }
+}
+
+fn default_levels() -> Vec<ListLevelDef> {
+    let out: Vec<ListLevelDef> = []
+    let i: u64 = 0u64
+    while i < LIST_LEVELS {
+        out.push(ListLevelDef.default())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Build a number pattern from a `\leveltext` payload (first byte = length,
+/// then the characters) and the 1-based placeholder positions listed in
+/// `\levelnumbers` (each placeholder byte is a zero-based level index).
+fn build_pattern(
+    text: [u8],
+    positions: [u8],
+    enc: anydoc.formats.rtf.encoding.Encoding,
+) -> Vec<anydoc.shared.numbering.NumberText> {
+    if text.is_empty() {
+        return []
+    }
+    let count: u8 = text[0]
+    let rest: [u8] = text[1u64..]
+    let take: u64 = if rest.len() < count.to_u64() { rest.len() } else { count.to_u64() }
+    let chars: [u8] = rest[0u64..take]
+    let out: Vec<anydoc.shared.numbering.NumberText> = []
+    let literal: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < chars.len() {
+        let b: u8 = chars[i]
+        let pos: u8 = (i + 1u64).to_u8()
+        let is_level: bool = false
+        if b <= 8u8 {
+            let j: u64 = 0u64
+            while j < positions.len() {
+                if positions[j] == pos {
+                    is_level = true
+                    break
+                }
+                j = j + 1u64
+            }
+        }
+        if is_level {
+            if !literal.is_empty() {
+                let s: str = anydoc.formats.rtf.encoding.decode(enc, literal.view_of())
+                out.push(anydoc.shared.numbering.NumberText.Literal(s))
+                literal.clear()
+            }
+            out.push(anydoc.shared.numbering.NumberText.Level(b))
+        } else {
+            literal.push(b)
+        }
+        i = i + 1u64
+    }
+    if !literal.is_empty() {
+        let s: str = anydoc.formats.rtf.encoding.decode(enc, literal.view_of())
+        out.push(anydoc.shared.numbering.NumberText.Literal(s))
+    }
+    out
+}
+
+pub struct ListDef {
+    pub levels: Vec<ListLevelDef>
+}
+
+@derive(Copy, Eq)
+pub struct StyleDef {
+    pub outline: Option<u8>
+    pub delta: anydoc.shared.delta.StyleDelta
+    /// The block container the style's name designates.
+    pub block: Option<anydoc.shared.blockstyle.BlockStyle>
+}
+
+pub fn StyleDef.default() -> StyleDef {
+    StyleDef {
+        outline: .None,
+        delta: anydoc.shared.delta.StyleDelta { bold: .None, italic: .None, strike: .None, code: .None },
+        block: .None,
+    }
+}
+
+pub struct Prelude {
+    /// Font number -> encoding, from `\fcharsetN`.
+    pub fonts: Map<i32, anydoc.formats.rtf.encoding.Encoding>
+    /// Paragraph style id (`\sN`) -> definition.
+    pub styles: Map<i32, StyleDef>
+    /// `\lsN` -> resolved list definition (through the override table).
+    pub lists: Map<i32, ListDef>
+}
+
+pub fn Prelude.default() -> Prelude {
+    Prelude {
+        fonts: Map.new<i32, anydoc.formats.rtf.encoding.Encoding>(),
+        styles: Map.new<i32, StyleDef>(),
+        lists: Map.new<i32, ListDef>(),
+    }
+}
+
+pub fn parse_prelude(
+    bytes: Vec<u8>,
+    default_encoding: anydoc.formats.rtf.encoding.Encoding,
+) -> Prelude {
+    let prelude: Prelude = Prelude.default()
+
+    for group in anydoc.formats.rtf.lexer.destination_groups(bytes.clone(), "fonttbl") {
+        parse_fonttbl(group, mut prelude.fonts, default_encoding)
+    }
+    for group in anydoc.formats.rtf.lexer.destination_groups(bytes.clone(), "stylesheet") {
+        parse_stylesheet(group, mut prelude.styles, default_encoding)
+    }
+    let by_list_id: Map<i32, ListDef> = Map.new<i32, ListDef>()
+    for group in anydoc.formats.rtf.lexer.destination_groups(bytes.clone(), "listtable") {
+        parse_listtable(group, mut by_list_id, default_encoding)
+    }
+    for group in anydoc.formats.rtf.lexer.destination_groups(bytes.clone(), "listoverridetable") {
+        parse_overrides(group, by_list_id, mut prelude.lists, default_encoding)
+    }
+    prelude
+}
+
+/// Collector for the byte payloads of `\leveltext` / `\levelnumbers`
+/// destinations inside one level group.
+struct LevelTextCollector {
+    /// Which destination is currently receiving bytes.
+    active: Option<bool>
+    text: Vec<u8>
+    numbers: Vec<u8>
+    legal: bool
+}
+
+fn LevelTextCollector.default() -> LevelTextCollector {
+    LevelTextCollector { active: .None, text: [], numbers: [], legal: false }
+}
+
+fn LevelTextCollector.byte(mut c: LevelTextCollector, b: u8) {
+    match c.active {
+        .Some(true) => c.text.push(b),
+        .Some(false) => c.numbers.push(b),
+        .None => {},
+    }
+}
+
+/// The finished pattern for an ordered level; bullets carry glyph text,
+/// not a pattern.
+fn LevelTextCollector.finish(
+    mut c: LevelTextCollector,
+    marker: Option<anydoc.model.MarkerKind>,
+    enc: anydoc.formats.rtf.encoding.Encoding,
+) -> anydoc.shared.numbering.NumberPattern {
+    let ordered: bool = match marker {
+        .Some(m) => m.ordered(),
+        .None => false,
+    }
+    let pattern: anydoc.shared.numbering.NumberPattern = if ordered {
+        anydoc.shared.numbering.NumberPattern {
+            text: build_pattern(c.text.view_of(), c.numbers.view_of(), enc),
+            legal: c.legal,
+        }
+    } else {
+        anydoc.shared.numbering.NumberPattern { text: [], legal: false }
+    }
+    c.active = .None
+    c.text.clear()
+    c.numbers.clear()
+    c.legal = false
+    pattern
+}
+
+fn parse_fonttbl(
+    group: Vec<u8>,
+    mut fonts: Map<i32, anydoc.formats.rtf.encoding.Encoding>,
+    default_encoding: anydoc.formats.rtf.encoding.Encoding,
+) {
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(group)
+    let current: Option<i32> = .None
+    while true {
+        let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+        let token: anydoc.formats.rtf.lexer.Token = match tok_opt {
+            .Some(t) => t,
+            .None => break,
+        }
+        match token {
+            anydoc.formats.rtf.lexer.Token.Word { name, param } => {
+                if name == "f" {
+                    current = param
+                } else if name == "fcharset" {
+                    match (current, param) {
+                        (.Some(f), .Some(cs)) => {
+                            fonts.insert(f, charset_encoding(cs, default_encoding))
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The null style id: `\sbasedon222` means "based on nothing".
+const NULL_STYLE: i32 = 222i32
+
+fn trim_end_semicolons(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 59u8 {
+        end = end - 1u64
+    }
+    let sv: view str = s[0u64..end]
+    sv.to_owned()
+}
+
+fn parse_stylesheet(
+    group: Vec<u8>,
+    mut styles: Map<i32, StyleDef>,
+    enc: anydoc.formats.rtf.encoding.Encoding,
+) {
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(group)
+    let depth: u64 = 0u64
+    let current: Option<(i32, StyleDef, Option<i32>)> = .None
+    let raw: Map<i32, (StyleDef, Option<i32>)> = Map.new<i32, (StyleDef, Option<i32>)>()
+    // A style's name is the text at the end of its group, before the `;`.
+    let name: Vec<u8> = []
+    while true {
+        let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+        let token: anydoc.formats.rtf.lexer.Token = match tok_opt {
+            .Some(t) => t,
+            .None => break,
+        }
+        match token {
+            anydoc.formats.rtf.lexer.Token.Open => depth = depth + 1u64,
+            anydoc.formats.rtf.lexer.Token.Close => {
+                if depth == 1u64 {
+                    match current {
+                        .Some((id, def, base)) => {
+                            let text: str = anydoc.formats.rtf.encoding.decode(enc, name.view_of())
+                            let trimmed: str = trim_end_semicolons(text)
+                            let mut_def: StyleDef = def
+                            mut_def.block = anydoc.shared.blockstyle.from_style_name(trimmed)
+                            raw.insert(id, (mut_def, base))
+                            current = .None
+                        },
+                        .None => {},
+                    }
+                }
+                name.clear()
+                depth = if depth > 0u64 { depth - 1u64 } else { 0u64 }
+            },
+            anydoc.formats.rtf.lexer.Token.Hex(b) => {
+                if depth == 1u64 && current.is_some() {
+                    name.push(b)
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Byte(b) => {
+                if depth == 1u64 && current.is_some() {
+                    name.push(b)
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Word { name: word, param } => {
+                if word == "s" {
+                    let id: i32 = match param { .Some(p) => p, .None => 0i32 }
+                    current = .Some((id, StyleDef.default(), .None))
+                    name.clear()
+                } else if word == "sbasedon" {
+                    match current {
+                        .Some((id, def, _)) => {
+                            let base: Option<i32> = match param {
+                                .Some(b) => if b != NULL_STYLE { .Some(b) } else { .None },
+                                .None => .None,
+                            }
+                            current = .Some((id, def, base))
+                        },
+                        .None => {},
+                    }
+                } else if word == "outlinelevel" {
+                    match (current, param) {
+                        (.Some((id, def, base)), .Some(n)) => {
+                            let mut_def: StyleDef = def
+                            if n >= 0i32 && n < 9i32 {
+                                mut_def.outline = .Some((n + 1i32).to_u8())
+                            }
+                            current = .Some((id, mut_def, base))
+                        },
+                        _ => {},
+                    }
+                } else if word == "b" {
+                    match current {
+                        .Some((id, def, base)) => {
+                            let on: bool = param != .Some(0)
+                            let mut_def: StyleDef = def
+                            mut_def.delta.bold = .Some(on)
+                            current = .Some((id, mut_def, base))
+                        },
+                        .None => {},
+                    }
+                } else if word == "i" {
+                    match current {
+                        .Some((id, def, base)) => {
+                            let on: bool = param != .Some(0)
+                            let mut_def: StyleDef = def
+                            mut_def.delta.italic = .Some(on)
+                            current = .Some((id, mut_def, base))
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    // Resolve every \sbasedon chain root-to-leaf: the child's own settings
+    // win over inherited ones. A cycle is bounded by the visited set and
+    // resolves from the acyclic prefix.
+    for id in raw.keys_view() {
+        let chain: Vec<StyleDef> = []
+        let seen: Set<i32> = Set.new<i32>()
+        let cursor: Option<i32> = .Some(id)
+        while true {
+            let cur: i32 = match cursor {
+                .Some(c) => c,
+                .None => break,
+            }
+            if !seen.insert(cur) {
+                break
+            }
+            match raw.lookup(cur) {
+                .Some((def, base)) => {
+                    chain.push(def)
+                    cursor = base
+                },
+                .None => break,
+            }
+        }
+        let resolved: StyleDef = StyleDef.default()
+        let k: u64 = chain.len()
+        while k > 0u64 {
+            let def: StyleDef = chain[k - 1u64]
+            resolved.delta = resolved.delta.merge(def.delta)
+            resolved.outline = match def.outline {
+                .Some(o) => .Some(o),
+                .None => resolved.outline,
+            }
+            resolved.block = match def.block {
+                .Some(b) => .Some(b),
+                .None => resolved.block,
+            }
+            k = k - 1u64
+        }
+        styles.insert(id, resolved)
+    }
+}
+
+fn parse_listtable(
+    group: Vec<u8>,
+    mut by_list_id: Map<i32, ListDef>,
+    enc: anydoc.formats.rtf.encoding.Encoding,
+) {
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(group)
+    let depth: u64 = 0u64
+    let list_depth: Option<u64> = .None
+    let levels: Vec<ListLevelDef> = default_levels()
+    let level_index: u64 = 0u64
+    let in_level: bool = false
+    let list_id: Option<i32> = .None
+    let collector: LevelTextCollector = LevelTextCollector.default()
+    while true {
+        let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+        let token: anydoc.formats.rtf.lexer.Token = match tok_opt {
+            .Some(t) => t,
+            .None => break,
+        }
+        match token {
+            anydoc.formats.rtf.lexer.Token.Open => depth = depth + 1u64,
+            anydoc.formats.rtf.lexer.Token.Close => {
+                // A leveltext/levelnumbers destination ends at its group.
+                collector.active = .None
+                let level_close: bool = match list_depth {
+                    .Some(d) => depth == d + 1u64,
+                    .None => false,
+                }
+                if in_level && level_close {
+                    in_level = false
+                    if level_index < LIST_LEVELS {
+                        levels[level_index].pattern = collector.finish(levels[level_index].marker, enc)
+                    }
+                    level_index = level_index + 1u64
+                }
+                if list_depth == .Some(depth) {
+                    match list_id {
+                        .Some(id) => {
+                            by_list_id.insert(id, ListDef { levels: levels.clone() })
+                            list_id = .None
+                        },
+                        .None => {},
+                    }
+                    levels = default_levels()
+                    level_index = 0u64
+                    list_depth = .None
+                }
+                depth = if depth > 0u64 { depth - 1u64 } else { 0u64 }
+            },
+            anydoc.formats.rtf.lexer.Token.Word { name, param } => {
+                if name == "list" {
+                    list_depth = .Some(depth)
+                    list_id = .None
+                    levels = default_levels()
+                    level_index = 0u64
+                } else if name == "listid" {
+                    if list_depth.is_some() {
+                        list_id = param
+                    }
+                } else if name == "listlevel" {
+                    in_level = true
+                    collector = LevelTextCollector.default()
+                } else if name == "levelnfc" || name == "levelnfcn" {
+                    if in_level && level_index < LIST_LEVELS {
+                        let nfc: i32 = match param { .Some(p) => p, .None => 0i32 }
+                        levels[level_index].marker = marker_for_nfc(nfc)
+                    }
+                } else if name == "levelstartat" {
+                    if in_level && level_index < LIST_LEVELS {
+                        match param {
+                            .Some(n) => {
+                                levels[level_index].start = if n > 0i32 { n.to_u64() } else { 0u64 }
+                            },
+                            .None => {},
+                        }
+                    }
+                } else if name == "leveltext" {
+                    if in_level {
+                        collector.active = .Some(true)
+                    }
+                } else if name == "levelnumbers" {
+                    if in_level {
+                        collector.active = .Some(false)
+                    }
+                } else if name == "levellegal" {
+                    if in_level {
+                        collector.legal = param != .Some(0)
+                    }
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Hex(b) => collector.byte(b),
+            anydoc.formats.rtf.lexer.Token.Byte(b) => collector.byte(b),
+            _ => {},
+        }
+    }
+}
+
+fn reset_starts(mut starts: Vec<Option<u64>>) {
+    starts.clear()
+    let i: u64 = 0u64
+    while i < LIST_LEVELS {
+        starts.push(.None)
+        i = i + 1u64
+    }
+}
+
+fn reset_markers(mut markers: Vec<Option<Option<anydoc.model.MarkerKind>>>) {
+    markers.clear()
+    let i: u64 = 0u64
+    while i < LIST_LEVELS {
+        markers.push(.None)
+        i = i + 1u64
+    }
+}
+
+fn reset_texts(mut texts: Vec<Option<(Vec<u8>, Vec<u8>, bool)>>) {
+    texts.clear()
+    let i: u64 = 0u64
+    while i < LIST_LEVELS {
+        texts.push(.None)
+        i = i + 1u64
+    }
+}
+
+fn flush_override(
+    mut ls: Option<i32>,
+    mut list_id: Option<i32>,
+    mut starts: Vec<Option<u64>>,
+    mut markers: Vec<Option<Option<anydoc.model.MarkerKind>>>,
+    mut texts: Vec<Option<(Vec<u8>, Vec<u8>, bool)>>,
+    by_list_id: Map<i32, ListDef>,
+    mut lists: Map<i32, ListDef>,
+    enc: anydoc.formats.rtf.encoding.Encoding,
+) {
+    let ls_val: Option<i32> = ls
+    ls = .None
+    let id_val: Option<i32> = list_id
+    list_id = .None
+    match (ls_val, id_val) {
+        (.Some(ls_n), .Some(id)) => {
+            let def: ListDef = match by_list_id.lookup(id) {
+                .Some(d) => d,
+                .None => ListDef { levels: default_levels() },
+            }
+            let level: u64 = 0u64
+            while level < LIST_LEVELS {
+                match markers[level] {
+                    .Some(m) => def.levels[level].marker = m,
+                    .None => {},
+                }
+                match starts[level] {
+                    .Some(s) => def.levels[level].start = s,
+                    .None => {},
+                }
+                match texts[level].clone() {
+                    .Some((text, numbers, legal)) => {
+                        let ordered: bool = match def.levels[level].marker {
+                            .Some(m) => m.ordered(),
+                            .None => false,
+                        }
+                        if ordered {
+                            def.levels[level].pattern = anydoc.shared.numbering.NumberPattern {
+                                text: build_pattern(text.view_of(), numbers.view_of(), enc),
+                                legal,
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                level = level + 1u64
+            }
+            lists.insert(ls_n, def)
+        },
+        _ => {},
+    }
+    reset_starts(mut starts)
+    reset_markers(mut markers)
+    reset_texts(mut texts)
+}
+
+fn parse_overrides(
+    group: Vec<u8>,
+    by_list_id: Map<i32, ListDef>,
+    mut lists: Map<i32, ListDef>,
+    enc: anydoc.formats.rtf.encoding.Encoding,
+) {
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(group)
+    let depth: u64 = 0u64
+    let over_depth: Option<u64> = .None
+    let lfo_depth: Option<u64> = .None
+    let list_id: Option<i32> = .None
+    let ls: Option<i32> = .None
+    let level_index: u64 = 0u64
+    let starts: Vec<Option<u64>> = []
+    let markers: Vec<Option<Option<anydoc.model.MarkerKind>>> = []
+    let texts: Vec<Option<(Vec<u8>, Vec<u8>, bool)>> = []
+    reset_starts(mut starts)
+    reset_markers(mut markers)
+    reset_texts(mut texts)
+    let collector: LevelTextCollector = LevelTextCollector.default()
+    while true {
+        let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+        let token: anydoc.formats.rtf.lexer.Token = match tok_opt {
+            .Some(t) => t,
+            .None => break,
+        }
+        match token {
+            anydoc.formats.rtf.lexer.Token.Open => depth = depth + 1u64,
+            anydoc.formats.rtf.lexer.Token.Close => {
+                collector.active = .None
+                if lfo_depth == .Some(depth) {
+                    lfo_depth = .None
+                    if level_index < LIST_LEVELS && !collector.text.is_empty() {
+                        let text: Vec<u8> = std.mem.take(mut collector.text)
+                        let numbers: Vec<u8> = std.mem.take(mut collector.numbers)
+                        let legal: bool = collector.legal
+                        texts[level_index] = .Some((text, numbers, legal))
+                    }
+                    collector = LevelTextCollector.default()
+                    level_index = level_index + 1u64
+                }
+                if over_depth == .Some(depth) {
+                    flush_override(mut ls, mut list_id, mut starts, mut markers, mut texts, by_list_id, mut lists, enc)
+                    level_index = 0u64
+                    over_depth = .None
+                }
+                depth = if depth > 0u64 { depth - 1u64 } else { 0u64 }
+            },
+            anydoc.formats.rtf.lexer.Token.Word { name, param } => {
+                if name == "listoverride" {
+                    // A previous override group left unclosed still counts.
+                    flush_override(mut ls, mut list_id, mut starts, mut markers, mut texts, by_list_id, mut lists, enc)
+                    over_depth = .Some(depth)
+                    level_index = 0u64
+                } else if name == "listid" {
+                    if over_depth.is_some() {
+                        list_id = param
+                    }
+                } else if name == "ls" {
+                    if over_depth.is_some() {
+                        ls = param
+                    }
+                } else if name == "lfolevel" {
+                    lfo_depth = .Some(depth)
+                    collector = LevelTextCollector.default()
+                } else if name == "levelstartat" {
+                    if lfo_depth.is_some() && level_index < LIST_LEVELS {
+                        match param {
+                            .Some(n) => {
+                                starts[level_index] = .Some(if n > 0i32 { n.to_u64() } else { 0u64 })
+                            },
+                            .None => {},
+                        }
+                    }
+                } else if name == "levelnfc" || name == "levelnfcn" {
+                    if lfo_depth.is_some() && level_index < LIST_LEVELS {
+                        let nfc: i32 = match param { .Some(p) => p, .None => 0i32 }
+                        markers[level_index] = .Some(marker_for_nfc(nfc))
+                    }
+                } else if name == "leveltext" {
+                    if lfo_depth.is_some() {
+                        collector.active = .Some(true)
+                    }
+                } else if name == "levelnumbers" {
+                    if lfo_depth.is_some() {
+                        collector.active = .Some(false)
+                    }
+                } else if name == "levellegal" {
+                    if lfo_depth.is_some() {
+                        collector.legal = param != .Some(0)
+                    }
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Hex(b) => collector.byte(b),
+            anydoc.formats.rtf.lexer.Token.Byte(b) => collector.byte(b),
+            _ => {},
+        }
+    }
+    flush_override(mut ls, mut list_id, mut starts, mut markers, mut texts, by_list_id, mut lists, enc)
+}
+
+/// MS-OSHARED numbering formats -> marker kinds. `None` = no number.
+fn marker_for_nfc(nfc: i32) -> Option<anydoc.model.MarkerKind> {
+    match nfc {
+        0i32 => .Some(anydoc.model.MarkerKind.Decimal),
+        1i32 => .Some(anydoc.model.MarkerKind.UpperRoman),
+        2i32 => .Some(anydoc.model.MarkerKind.LowerRoman),
+        3i32 => .Some(anydoc.model.MarkerKind.UpperAlpha),
+        4i32 => .Some(anydoc.model.MarkerKind.LowerAlpha),
+        23i32 => .Some(anydoc.model.MarkerKind.Bullet),
+        255i32 => .None,
+        _ => .Some(anydoc.model.MarkerKind.Decimal),
+    }
+}
