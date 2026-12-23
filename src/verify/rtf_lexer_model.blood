@@ -1,0 +1,736 @@
+namespace anydoc.verify.rtf_lexer_model
+
+// Abstract state of the bounded RTF lexer/group machine: brace depth with
+// unbalanced recovery, control words with signed parameters and trailing
+// space delimiters, control symbols, hex escapes, \binN payload skips,
+// \uN fallback skips, CR/LF ignoring, and destination group tracking.
+// The model is bounded to depth 2 and 4 actions so exhaustive exploration
+// stays small.
+
+const MAX_DEPTH: u8 = 2u8
+const MAX_STEPS: u8 = 4u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct LexState {
+    pub steps: u8
+    pub depth: u8
+    pub recovered: bool
+    pub last_kind: u8
+    pub last_word: u8
+    pub last_param: u8
+    pub last_value: u8
+    pub expecting_word: bool
+    pub dest_depth: u8
+    pub dest_closed: bool
+    pub skip: u8
+    pub bin_ok: bool
+    pub hex_ok: bool
+    pub u_ok: bool
+    pub word_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum LexAct {
+    Open
+    Close
+    DestOpen
+    WordPar
+    WordU65
+    WordUNeg3
+    SymbolTilde
+    SymbolBackslash
+    SymbolBrace
+    SymbolStar
+    HexC4
+    Bin2
+    CrLf
+    TextA
+    UnicodeFallback
+}
+
+/// `bug` 0 honest; 1 ignores group depth; 2 ignores \bin skip; 3 ignores
+/// hex escape; 4 ignores \u fallback skip; 5 fails to consume the trailing
+/// space after a control word.
+@derive(Copy)
+pub struct LexModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> LexState {
+    LexState {
+        steps: 0u8,
+        depth: 0u8,
+        recovered: false,
+        last_kind: 0u8,
+        last_word: 0u8,
+        last_param: 0u8,
+        last_value: 0u8,
+        expecting_word: false,
+        dest_depth: 0u8,
+        dest_closed: false,
+        skip: 0u8,
+        bin_ok: true,
+        hex_ok: true,
+        u_ok: true,
+        word_ok: true,
+    }
+}
+
+fn action_name(a: LexAct) -> str {
+    match a {
+        LexAct.Open => "open",
+        LexAct.Close => "close",
+        LexAct.DestOpen => "dest-open",
+        LexAct.WordPar => "word-par",
+        LexAct.WordU65 => "word-u65",
+        LexAct.WordUNeg3 => "word-u-neg3",
+        LexAct.SymbolTilde => "symbol-tilde",
+        LexAct.SymbolBackslash => "symbol-backslash",
+        LexAct.SymbolBrace => "symbol-brace",
+        LexAct.SymbolStar => "symbol-star",
+        LexAct.HexC4 => "hex-c4",
+        LexAct.Bin2 => "bin-2",
+        LexAct.CrLf => "crlf",
+        LexAct.TextA => "text-a",
+        LexAct.UnicodeFallback => "unicode-fallback",
+    }
+}
+
+impl verify.Named<LexAct> for LexModel {
+    fn action_name(_m: Self, a: LexAct) -> str { action_name(a) }
+}
+
+fn model_step(m: LexModel, s: LexState, a: LexAct) -> Option<LexState> {
+    if s.steps >= MAX_STEPS {
+        return .None
+    }
+    match a {
+        LexAct.Open => {
+            if s.depth >= MAX_DEPTH {
+                return .None
+            }
+            let new_depth: u8 = if m.bug == 1u8 { s.depth } else { s.depth + 1u8 }
+            .Some(LexState {
+                steps: s.steps + 1u8,
+                depth: new_depth,
+                last_kind: 1u8,
+                last_word: 0u8,
+                last_param: 0u8,
+                last_value: 0u8,
+                expecting_word: true,
+                ..s
+            })
+        },
+        LexAct.Close => {
+            if s.depth == 0u8 && s.recovered {
+                return .None
+            }
+            let depth: u8 = s.depth
+            let recovered: bool = s.recovered
+            let dest_depth: u8 = s.dest_depth
+            let dest_closed: bool = s.dest_closed
+            if m.bug == 1u8 {
+                if depth == 0u8 {
+                    recovered = true
+                }
+            } else if depth > 0u8 {
+                if dest_depth == depth {
+                    dest_closed = true
+                    dest_depth = 0u8
+                }
+                depth = depth - 1u8
+            } else {
+                recovered = true
+            }
+            .Some(LexState {
+                steps: s.steps + 1u8,
+                depth,
+                recovered,
+                dest_depth,
+                dest_closed,
+                last_kind: 2u8,
+                last_word: 0u8,
+                last_param: 0u8,
+                last_value: 0u8,
+                expecting_word: false,
+                ..s
+            })
+        },
+        LexAct.DestOpen => {
+            if s.depth >= MAX_DEPTH || s.dest_depth != 0u8 {
+                return .None
+            }
+            let new_depth: u8 = if m.bug == 1u8 { s.depth } else { s.depth + 1u8 }
+            let new_dest: u8 = if new_depth > 0u8 { new_depth } else { 0u8 }
+            .Some(LexState {
+                steps: s.steps + 1u8,
+                depth: new_depth,
+                dest_depth: new_dest,
+                dest_closed: false,
+                last_kind: 3u8,
+                last_word: 4u8,
+                last_param: 0u8,
+                last_value: 0u8,
+                expecting_word: false,
+                ..s
+            })
+        },
+        LexAct.WordPar => {
+            if m.bug == 5u8 {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 6u8,
+                    last_word: 0u8,
+                    last_param: 0u8,
+                    last_value: 32u8,
+                    expecting_word: false,
+                    word_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 3u8,
+                    last_word: 1u8,
+                    last_param: 0u8,
+                    last_value: 0u8,
+                    expecting_word: false,
+                    ..s
+                })
+            }
+        },
+        LexAct.WordU65 => {
+            if m.bug == 5u8 {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 6u8,
+                    last_word: 0u8,
+                    last_param: 0u8,
+                    last_value: 32u8,
+                    expecting_word: false,
+                    word_ok: false,
+                    skip: if m.bug == 4u8 { s.skip } else { 1u8 },
+                    u_ok: if m.bug == 4u8 { false } else { s.u_ok },
+                    ..s
+                })
+            } else {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 3u8,
+                    last_word: 2u8,
+                    last_param: 4u8,
+                    last_value: 0u8,
+                    expecting_word: false,
+                    skip: if m.bug == 4u8 { s.skip } else { 1u8 },
+                    u_ok: if m.bug == 4u8 { false } else { s.u_ok },
+                    ..s
+                })
+            }
+        },
+        LexAct.WordUNeg3 => {
+            if m.bug == 5u8 {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 6u8,
+                    last_word: 0u8,
+                    last_param: 0u8,
+                    last_value: 32u8,
+                    expecting_word: false,
+                    word_ok: false,
+                    skip: if m.bug == 4u8 { s.skip } else { 1u8 },
+                    u_ok: if m.bug == 4u8 { false } else { s.u_ok },
+                    ..s
+                })
+            } else {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 3u8,
+                    last_word: 2u8,
+                    last_param: 3u8,
+                    last_value: 0u8,
+                    expecting_word: false,
+                    skip: if m.bug == 4u8 { s.skip } else { 1u8 },
+                    u_ok: if m.bug == 4u8 { false } else { s.u_ok },
+                    ..s
+                })
+            }
+        },
+        LexAct.SymbolTilde => .Some(LexState {
+            steps: s.steps + 1u8,
+            last_kind: 4u8,
+            last_word: 0u8,
+            last_param: 0u8,
+            last_value: 126u8,
+            expecting_word: false,
+            ..s
+        }),
+        LexAct.SymbolBackslash => .Some(LexState {
+            steps: s.steps + 1u8,
+            last_kind: 4u8,
+            last_word: 0u8,
+            last_param: 0u8,
+            last_value: 92u8,
+            expecting_word: false,
+            ..s
+        }),
+        LexAct.SymbolBrace => .Some(LexState {
+            steps: s.steps + 1u8,
+            last_kind: 4u8,
+            last_word: 0u8,
+            last_param: 0u8,
+            last_value: 123u8,
+            expecting_word: false,
+            ..s
+        }),
+        LexAct.SymbolStar => .Some(LexState {
+            steps: s.steps + 1u8,
+            last_kind: 4u8,
+            last_word: 0u8,
+            last_param: 0u8,
+            last_value: 42u8,
+            expecting_word: s.expecting_word,
+            ..s
+        }),
+        LexAct.HexC4 => {
+            if m.bug == 3u8 {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 6u8,
+                    last_word: 0u8,
+                    last_param: 0u8,
+                    last_value: 52u8,
+                    expecting_word: false,
+                    hex_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 5u8,
+                    last_word: 0u8,
+                    last_param: 0u8,
+                    last_value: 196u8,
+                    expecting_word: false,
+                    ..s
+                })
+            }
+        },
+        LexAct.Bin2 => {
+            if m.bug == 2u8 {
+                let depth: u8 = s.depth
+                let recovered: bool = s.recovered
+                if depth > 0u8 {
+                    depth = depth - 1u8
+                } else {
+                    recovered = true
+                }
+                if depth < MAX_DEPTH {
+                    depth = depth + 1u8
+                }
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    depth,
+                    recovered,
+                    last_kind: 1u8,
+                    last_word: 0u8,
+                    last_param: 0u8,
+                    last_value: 0u8,
+                    expecting_word: true,
+                    bin_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 7u8,
+                    last_word: 0u8,
+                    last_param: 0u8,
+                    last_value: 2u8,
+                    expecting_word: false,
+                    ..s
+                })
+            }
+        },
+        LexAct.CrLf => .Some(LexState { steps: s.steps + 1u8, ..s }),
+        LexAct.TextA => .Some(LexState {
+            steps: s.steps + 1u8,
+            last_kind: 6u8,
+            last_word: 0u8,
+            last_param: 0u8,
+            last_value: 97u8,
+            expecting_word: false,
+            skip: if s.skip > 0u8 { s.skip - 1u8 } else { 0u8 },
+            ..s
+        }),
+        LexAct.UnicodeFallback => {
+            if m.bug == 4u8 {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 6u8,
+                    last_word: 0u8,
+                    last_param: 0u8,
+                    last_value: 63u8,
+                    expecting_word: false,
+                    skip: s.skip,
+                    u_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(LexState {
+                    steps: s.steps + 1u8,
+                    last_kind: 6u8,
+                    last_word: 0u8,
+                    last_param: 0u8,
+                    last_value: 63u8,
+                    expecting_word: false,
+                    skip: 0u8,
+                    ..s
+                })
+            }
+        },
+    }
+}
+
+fn model_check(s: LexState, mut broken: Vec<verify.FailureId>) {
+    if s.last_kind == 1u8 && s.depth == 0u8 {
+        broken.push(verify.FailureId.invariant("open-depth", verify.FailureKind.Custom("depth-not-tracked")))
+    }
+    if !s.bin_ok {
+        broken.push(verify.FailureId.invariant("bin-skip", verify.FailureKind.Custom("bin-not-skipped")))
+    }
+    if !s.hex_ok {
+        broken.push(verify.FailureId.invariant("hex-escape", verify.FailureKind.Custom("hex-not-decoded")))
+    }
+    if !s.u_ok {
+        broken.push(verify.FailureId.invariant("unicode-fallback", verify.FailureKind.Custom("unicode-skip-missing")))
+    }
+    if !s.word_ok {
+        broken.push(verify.FailureId.invariant("word-delimiter", verify.FailureKind.Custom("space-not-consumed")))
+    }
+    if s.dest_depth > s.depth {
+        broken.push(verify.FailureId.invariant("dest-tracking", verify.FailureKind.Custom("dest-depth")))
+    }
+    if s.dest_closed && s.dest_depth != 0u8 {
+        broken.push(verify.FailureId.invariant("dest-closed", verify.FailureKind.Custom("dest-still-open")))
+    }
+    if s.skip > 1u8 {
+        broken.push(verify.FailureId.invariant("skip-bound", verify.FailureKind.Custom("skip-overflow")))
+    }
+    if s.depth > MAX_DEPTH {
+        broken.push(verify.FailureId.invariant("depth-bound", verify.FailureKind.Custom("depth-overflow")))
+    }
+}
+
+impl verify.Model<LexState, LexAct> for LexModel {
+    fn init(_m: Self, mut out: Vec<LexState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: LexState, mut out: Vec<LexAct>) {
+        if s.steps >= MAX_STEPS {
+            return
+        }
+        let cands: Vec<LexAct> = []
+        if s.depth < MAX_DEPTH {
+            cands.push(LexAct.Open)
+        }
+        if s.depth > 0u8 || !s.recovered {
+            cands.push(LexAct.Close)
+        }
+        if s.depth < MAX_DEPTH && s.dest_depth == 0u8 {
+            cands.push(LexAct.DestOpen)
+        }
+        cands.push(LexAct.WordPar)
+        cands.push(LexAct.WordU65)
+        cands.push(LexAct.WordUNeg3)
+        cands.push(LexAct.SymbolTilde)
+        cands.push(LexAct.SymbolBackslash)
+        cands.push(LexAct.SymbolBrace)
+        cands.push(LexAct.SymbolStar)
+        cands.push(LexAct.HexC4)
+        cands.push(LexAct.Bin2)
+        cands.push(LexAct.CrLf)
+        cands.push(LexAct.TextA)
+        cands.push(LexAct.UnicodeFallback)
+        for a in cands {
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: LexState, a: LexAct) -> Option<LexState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: LexState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real RTF lexer on real input bytes
+// ---------------------------------------------------------------------------
+
+pub struct LexSut {
+    pub bytes: Vec<u8>,
+    pub steps: u8,
+    pub bug: u8,
+}
+
+pub fn new_sut() -> LexSut {
+    LexSut { bytes: [], steps: 0u8, bug: 0u8 }
+}
+
+fn push_str_bytes(mut bytes: Vec<u8>, s: str) {
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    for b in bs {
+        bytes.push(b)
+    }
+}
+
+fn append_action(mut sut: LexSut, a: LexAct) {
+    match a {
+        LexAct.Open => sut.bytes.push(123u8),
+        LexAct.Close => sut.bytes.push(125u8),
+        LexAct.DestOpen => push_str_bytes(mut sut.bytes, "{\\*\\fonttbl "),
+        LexAct.WordPar => {
+            if sut.bug == 1u8 {
+                push_str_bytes(mut sut.bytes, "\\par  ")
+            } else {
+                push_str_bytes(mut sut.bytes, "\\par ")
+            }
+        },
+        LexAct.WordU65 => {
+            if sut.bug == 1u8 {
+                push_str_bytes(mut sut.bytes, "\\u65  ")
+            } else {
+                push_str_bytes(mut sut.bytes, "\\u65 ")
+            }
+        },
+        LexAct.WordUNeg3 => {
+            if sut.bug == 1u8 {
+                push_str_bytes(mut sut.bytes, "\\u-3  ")
+            } else {
+                push_str_bytes(mut sut.bytes, "\\u-3 ")
+            }
+        },
+        LexAct.SymbolTilde => push_str_bytes(mut sut.bytes, "\\~"),
+        LexAct.SymbolBackslash => push_str_bytes(mut sut.bytes, "\\\\"),
+        LexAct.SymbolBrace => push_str_bytes(mut sut.bytes, "\\{"),
+        LexAct.SymbolStar => push_str_bytes(mut sut.bytes, "\\*"),
+        LexAct.HexC4 => {
+            if sut.bug == 3u8 {
+                push_str_bytes(mut sut.bytes, "'c4")
+            } else {
+                push_str_bytes(mut sut.bytes, "\\'c4")
+            }
+        },
+        LexAct.Bin2 => {
+            if sut.bug == 2u8 {
+                push_str_bytes(mut sut.bytes, "\\bin0}{")
+            } else {
+                push_str_bytes(mut sut.bytes, "\\bin2}{")
+            }
+        },
+        LexAct.CrLf => {
+            sut.bytes.push(13u8)
+            sut.bytes.push(10u8)
+        },
+        LexAct.TextA => sut.bytes.push(97u8),
+        LexAct.UnicodeFallback => push_str_bytes(mut sut.bytes, "\\u65?"),
+    }
+}
+
+fn observe_sut(sut: LexSut) -> LexState {
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(sut.bytes.clone())
+    let depth: u8 = 0u8
+    let recovered: bool = false
+    let last_kind: u8 = 0u8
+    let last_word: u8 = 0u8
+    let last_param: u8 = 0u8
+    let last_value: u8 = 0u8
+    let expecting_word: bool = false
+    let dest_depth: u8 = 0u8
+    let dest_closed: bool = false
+    let skip: u8 = 0u8
+    let bin_ok: bool = true
+    let hex_ok: bool = true
+    let u_ok: bool = true
+    let word_ok: bool = true
+    let prev_kind: u8 = 0u8
+    let prev_word: u8 = 0u8
+    while true {
+        let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+        let token: anydoc.formats.rtf.lexer.Token = match tok_opt {
+            .Some(t) => t,
+            .None => break,
+        }
+        match token {
+            anydoc.formats.rtf.lexer.Token.Open => {
+                depth = std.u8.saturating_add(depth, 1u8)
+                last_kind = 1u8
+                last_word = 0u8
+                last_param = 0u8
+                last_value = 0u8
+                expecting_word = true
+            },
+            anydoc.formats.rtf.lexer.Token.Close => {
+                if depth > 0u8 {
+                    if dest_depth == depth {
+                        dest_closed = true
+                        dest_depth = 0u8
+                    }
+                    depth = depth - 1u8
+                } else {
+                    recovered = true
+                }
+                last_kind = 2u8
+                last_word = 0u8
+                last_param = 0u8
+                last_value = 0u8
+                expecting_word = false
+            },
+            anydoc.formats.rtf.lexer.Token.Word { name, param } => {
+                let wcode: u8 = if name == "par" {
+                    1u8
+                } else if name == "u" {
+                    2u8
+                } else if name == "fonttbl" {
+                    4u8
+                } else {
+                    5u8
+                }
+                let pcode: u8 = match param {
+                    .None => 0u8,
+                    .Some(0i32) => 1u8,
+                    .Some(1i32) => 2u8,
+                    .Some(-3i32) => 3u8,
+                    .Some(65i32) => 4u8,
+                    _ => 5u8,
+                }
+                last_kind = 3u8
+                last_word = wcode
+                last_param = pcode
+                last_value = 0u8
+                if expecting_word && wcode == 4u8 && dest_depth == 0u8 {
+                    dest_depth = depth
+                    dest_closed = false
+                }
+                expecting_word = false
+                if wcode == 1u8 {
+                    if param != .None {
+                        word_ok = false
+                    }
+                } else if wcode == 2u8 {
+                    match param {
+                        .Some(65i32) | .Some(-3i32) => {
+                            skip = 1u8
+                        },
+                        _ => {
+                            u_ok = false
+                        },
+                    }
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Symbol(b) => {
+                last_kind = 4u8
+                last_word = 0u8
+                last_param = 0u8
+                last_value = b
+                if !(b == 42u8 && expecting_word) {
+                    expecting_word = false
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Hex(b) => {
+                last_kind = 5u8
+                last_word = 0u8
+                last_param = 0u8
+                last_value = b
+                expecting_word = false
+                if b != 196u8 {
+                    hex_ok = false
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Byte(b) => {
+                if prev_kind == 3u8 && (prev_word == 1u8 || prev_word == 2u8) && b == 32u8 {
+                    word_ok = false
+                }
+                last_kind = 6u8
+                last_word = 0u8
+                last_param = 0u8
+                last_value = b
+                expecting_word = false
+                if skip > 0u8 {
+                    skip = skip - 1u8
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Bin(payload) => {
+                last_kind = 7u8
+                last_word = 0u8
+                last_param = 0u8
+                last_value = payload.len().to_u8()
+                expecting_word = false
+                if payload.len() != 2u64 {
+                    bin_ok = false
+                }
+            },
+        }
+        prev_kind = last_kind
+        prev_word = last_word
+    }
+    LexState {
+        steps: sut.steps,
+        depth,
+        recovered,
+        last_kind,
+        last_word,
+        last_param,
+        last_value,
+        expecting_word,
+        dest_depth,
+        dest_closed,
+        skip,
+        bin_ok,
+        hex_ok,
+        u_ok,
+        word_ok,
+    }
+}
+
+impl verify.Sut<LexState, LexAct> for LexSut {
+    fn reset(mut sut: Self) {
+        sut.bytes = []
+        sut.steps = 0u8
+    }
+
+    fn apply(mut sut: LexSut, a: LexAct) fails { verify.Refused } {
+        let cur: LexState = observe_sut(sut)
+        if cur.steps >= MAX_STEPS {
+            fail verify.Refused {}
+        }
+        match a {
+            LexAct.Open | LexAct.DestOpen => {
+                if cur.depth >= MAX_DEPTH {
+                    fail verify.Refused {}
+                }
+                if a == LexAct.DestOpen && cur.dest_depth != 0u8 {
+                    fail verify.Refused {}
+                }
+            },
+            LexAct.Close => {
+                if cur.depth == 0u8 && cur.recovered {
+                    fail verify.Refused {}
+                }
+            },
+            _ => {},
+        }
+        append_action(mut sut, a)
+        sut.steps = sut.steps + 1u8
+    }
+
+    fn observe(sut: Self) -> LexState {
+        observe_sut(sut)
+    }
+}

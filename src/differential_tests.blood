@@ -44,14 +44,14 @@ priv fn compare_case(label: str, ref_bin: str, our_bin: str, path: str) -> str n
     ""
 }
 
-test "differential: csv, epub and pdf OCR errors match Rust anydoc (ANYDOC_DIFF=1)" {
+test "differential: every fixture matches Rust anydoc (ANYDOC_DIFF=1)" {
     provide { std.sys.Host } {
         let gate: Option<str> = std.sys.Env.var("ANYDOC_DIFF")
         if gate == .Some("1") {
             let ref_bin: str = std.sys.Env.var("ANYDOC_REF_BIN") ?? "reference/anydoc/target/debug/examples/convert"
             let our_bin: str = std.sys.Env.var("ANYDOC_BLOOD_BIN") ?? "./anydoc"
             let failures: Vec<str> = []
-            let dirs: [str; 8] = ["csv", "epub", "docx", "odt", "ods", "odp", "pptx", "xlsx"]
+            let dirs: [str; 13] = ["csv", "epub", "docx", "odt", "ods", "odp", "pptx", "xlsx", "doc", "ppt", "xls", "xlsb", "rtf"]
             for dir in dirs {
                 let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("reference/anydoc/tests/fixtures/${dir}")?
                 for e in entries {
@@ -62,7 +62,7 @@ test "differential: csv, epub and pdf OCR errors match Rust anydoc (ANYDOC_DIFF=
                     }
                 }
             }
-            let malformed_cases: [str; 7] = [
+            let malformed_cases: [str; 10] = [
                 "corrupt-styles--skips.docx",
                 "empty--errors.docx",
                 "mismatched--recovers.docx",
@@ -70,10 +70,21 @@ test "differential: csv, epub and pdf OCR errors match Rust anydoc (ANYDOC_DIFF=
                 "truncated--errors.docx",
                 "unclosed--recovers.docx",
                 "encrypted--errors.odt",
+                "truncated--errors.doc",
+                "brokenpersist--recovers.ppt",
+                "unbalanced--recovers.rtf",
             ]
             for name in malformed_cases {
                 let path: str = "reference/anydoc/tests/fixtures/malformed/${name}"
                 let msg: str = compare_case("malformed/${name}", ref_bin, our_bin, path)
+                if !msg.is_empty() {
+                    failures.push(msg)
+                }
+            }
+            let abuse_cases: [str; 1] = ["deepnest--errors.ppt"]
+            for name in abuse_cases {
+                let path: str = "reference/anydoc/tests/fixtures/abuse/${name}"
+                let msg: str = compare_case("abuse/${name}", ref_bin, our_bin, path)
                 if !msg.is_empty() {
                     failures.push(msg)
                 }

@@ -1,0 +1,97 @@
+namespace anydoc.verify.rtf_lexer_model
+
+test "rtf lexer model: exhaustive exploration and conformance over real lexer" {
+    let model = LexModel { bug: 0 }
+    let sp = verify.spec<LexModel, LexState, LexAct>(model)
+    let found = sp.try_explore(.{ name: "rtf_lexer_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "rtf_lexer_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "rtf lexer model: planted ignore-depth bug is caught" {
+    let mutant = verify.spec<LexModel, LexState, LexAct>(LexModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "rtf_lexer_model_mutant_depth" }).verdict
+    let verdict = verify.breaks("ignore-depth", proof, op: .Some("open-depth"), kind: .Some(verify.FailureKind.Custom("depth-not-tracked")))
+    verdict.assert_caught()
+}
+
+test "rtf lexer model: planted ignore-bin-skip bug is caught" {
+    let mutant = verify.spec<LexModel, LexState, LexAct>(LexModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "rtf_lexer_model_mutant_bin" }).verdict
+    let verdict = verify.breaks("ignore-bin-skip", proof, op: .Some("bin-skip"), kind: .Some(verify.FailureKind.Custom("bin-not-skipped")))
+    verdict.assert_caught()
+}
+
+test "rtf lexer model: planted ignore-hex bug is caught" {
+    let mutant = verify.spec<LexModel, LexState, LexAct>(LexModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "rtf_lexer_model_mutant_hex" }).verdict
+    let verdict = verify.breaks("ignore-hex", proof, op: .Some("hex-escape"), kind: .Some(verify.FailureKind.Custom("hex-not-decoded")))
+    verdict.assert_caught()
+}
+
+test "rtf lexer model: planted ignore-unicode-fallback bug is caught" {
+    let mutant = verify.spec<LexModel, LexState, LexAct>(LexModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "rtf_lexer_model_mutant_unicode" }).verdict
+    let verdict = verify.breaks("ignore-unicode-fallback", proof, op: .Some("unicode-fallback"), kind: .Some(verify.FailureKind.Custom("unicode-skip-missing")))
+    verdict.assert_caught()
+}
+
+test "rtf lexer model: planted wrong-delimiter bug is caught" {
+    let mutant = verify.spec<LexModel, LexState, LexAct>(LexModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "rtf_lexer_model_mutant_delimiter" }).verdict
+    let verdict = verify.breaks("wrong-delimiter", proof, op: .Some("word-delimiter"), kind: .Some(verify.FailureKind.Custom("space-not-consumed")))
+    verdict.assert_caught()
+}
+
+test "rtf lexer model: honest proof survives the mutation gate" {
+    let honest = verify.spec<LexModel, LexState, LexAct>(LexModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "rtf_lexer_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "rtf lexer model: conformance catches a broken SUT with a wrong delimiter" {
+    let sp = verify.spec<LexModel, LexState, LexAct>(LexModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "rtf_lexer_model_sut_delimiter" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "rtf_lexer_model_sut_delimiter" })
+    let verdict = verify.breaks("sut-wrong-delimiter", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "rtf lexer model: conformance catches a broken SUT that ignores bin skip" {
+    let sp = verify.spec<LexModel, LexState, LexAct>(LexModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "rtf_lexer_model_sut_bin" })
+    let broken = new_sut()
+    broken.bug = 2u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "rtf_lexer_model_sut_bin" })
+    let verdict = verify.breaks("sut-ignore-bin", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "rtf lexer model: conformance catches a broken SUT that ignores hex escapes" {
+    let sp = verify.spec<LexModel, LexState, LexAct>(LexModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "rtf_lexer_model_sut_hex" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "rtf_lexer_model_sut_hex" })
+    let verdict = verify.breaks("sut-ignore-hex", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+
+
