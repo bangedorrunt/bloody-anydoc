@@ -14,7 +14,7 @@ pub fn parse(bytes: Vec<u8>, format: anydoc.Format) -> Result<anydoc.model.Docum
         anydoc.Format.Pptx => anydoc.formats.pptx.parse(bytes),
         anydoc.Format.Rtf => .Err(anydoc.error.ConvertError.Unsupported("rtf parser is not ported yet")),
         anydoc.Format.Doc => .Err(anydoc.error.ConvertError.Unsupported("doc parser is not ported yet")),
-        anydoc.Format.Ppt => .Err(anydoc.error.ConvertError.Unsupported("ppt parser is not ported yet")),
+        anydoc.Format.Ppt => anydoc.formats.ppt.parse(bytes),
         anydoc.Format.Excel => anydoc.formats.sheet.parse(bytes),
     }
 }

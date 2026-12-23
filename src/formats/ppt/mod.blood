@@ -1,0 +1,1069 @@
+namespace anydoc.formats.ppt
+
+// Legacy PowerPoint 97-2003 binary (.ppt): OLE2 container, record stream.
+// Slides resolve through the persist directory (the only default path);
+// text comes from TextHeaderAtom + TextCharsAtom/TextBytesAtom with
+// StyleTextPropAtom runs and TxMasterStyleAtom defaults applied. Raw
+// stream-order scanning exists only as an explicitly labelled recovery for
+// files whose persist directory is unusable. Speaker notes are included
+// (fixed policy), rendered as a quote after their slide.
+// Ported from `src/formats/ppt/mod.rs`.
+
+/// One visited record in the bounded walk.
+@derive(Copy)
+pub struct WalkEvent {
+    pub kind: u8
+    pub ver_inst: u16
+    pub rec_type: u16
+    pub body_start: u64
+    pub body_len: u64
+}
+
+/// Why the bounded walk stopped early.
+@derive(Copy, Eq)
+pub enum WalkError {
+    NoError
+    MaxRecordDepth
+    MaxRecords
+}
+
+/// Result of the bounded record-stream walk.
+pub struct WalkOutcome {
+    pub events: Vec<WalkEvent>
+    pub visited: u64
+    pub max_depth: u64
+    pub error: WalkError
+}
+
+/// Iterate the records laid out back to back in `data`, adding `base` to
+/// each body offset so callers can address the enclosing buffer.
+fn children(data: [u8], base: u64) -> Vec<anydoc.shared.officeart.Record> {
+    let out: Vec<anydoc.shared.officeart.Record> = []
+    let pos: u64 = 0u64
+    while true {
+        let rec_opt: Option<anydoc.shared.officeart.Record> = anydoc.shared.officeart.record_at(data, pos)
+        let rec: anydoc.shared.officeart.Record = match rec_opt {
+            .Some(r) => r,
+            .None => break,
+        }
+        out.push(anydoc.shared.officeart.Record {
+            ver_inst: rec.ver_inst,
+            rec_type: rec.rec_type,
+            body_start: base + rec.body_start,
+            body_len: rec.body_len,
+        })
+        pos = rec.body_start + rec.body_len
+    }
+    out
+}
+
+/// Bounded iterative walk over a record stream: 8-byte record headers,
+/// container descent (`ver_inst & 0xF == 0xF`) with a stack-depth limit and
+/// a visited-record budget, sibling iteration, and malformed/truncated
+/// records popping the current frame. The real extractor drives its
+/// traversal through this function; the verification model drives it on
+/// synthetic streams.
+pub fn walk_bounded(data: [u8], max_depth: u64, max_records: u64, recovering: bool) -> WalkOutcome {
+    let events: Vec<WalkEvent> = []
+    let stack: Vec<(u64, u64, u64)> = [(0u64, data.len(), 0u64)]
+    let visited: u64 = 0u64
+    let max_seen: u64 = 1u64
+    let error: WalkError = WalkError.NoError
+    while !stack.is_empty() {
+        let top_idx: u64 = stack.len() - 1u64
+        let frame: (u64, u64, u64) = stack[top_idx]
+        let start: u64 = frame.0
+        let end: u64 = frame.1
+        let pos: u64 = frame.2
+        let buf: [u8] = data[start..end]
+        let rec_opt: Option<anydoc.shared.officeart.Record> = anydoc.shared.officeart.record_at(buf, pos)
+        let rec: anydoc.shared.officeart.Record = match rec_opt {
+            .Some(r) => r,
+            .None => {
+                let _ = stack.pop() ?? (0u64, 0u64, 0u64)
+                continue
+            },
+        }
+        stack[top_idx] = (start, end, rec.body_start + rec.body_len)
+        visited = visited + 1u64
+        if visited > max_records {
+            error = WalkError.MaxRecords
+            break
+        }
+        let body_start: u64 = start + rec.body_start
+        let body_end: u64 = body_start + rec.body_len
+        if (rec.ver_inst & 15u16) != 15u16 {
+            events.push(WalkEvent {
+                kind: 0u8,
+                ver_inst: rec.ver_inst,
+                rec_type: rec.rec_type,
+                body_start,
+                body_len: rec.body_len,
+            })
+            continue
+        }
+        let kind: u8 = 1u8
+        let descend: bool = true
+        match rec.rec_type {
+            // CryptSession10Container: the stream is encrypted.
+            0x2F14u16 => {
+                kind = 2u8
+                descend = false
+            },
+            // Notes containers are walked via the notes list; recovery has
+            // no lists, so their text is taken inline (as notes).
+            0x03F0u16 => {
+                if recovering {
+                    kind = 3u8
+                } else {
+                    kind = 4u8
+                }
+                descend = false
+            },
+            // Notes, master, and handout containers are walked via their own
+            // lists, not inline.
+            0x03F8u16 | 0x0FC9u16 => {
+                kind = 4u8
+                descend = false
+            },
+            // Only instance 0 of SlideListWithText holds slide text here.
+            0x0FF0u16 => {
+                if (rec.ver_inst >> 4u16) != 0u16 {
+                    kind = 4u8
+                    descend = false
+                }
+            },
+            _ => {},
+        }
+        if descend {
+            if stack.len() >= max_depth {
+                error = WalkError.MaxRecordDepth
+                break
+            }
+            stack.push((body_start, body_end, 0u64))
+            if stack.len() > max_seen {
+                max_seen = stack.len()
+            }
+        }
+        events.push(WalkEvent {
+            kind,
+            ver_inst: rec.ver_inst,
+            rec_type: rec.rec_type,
+            body_start,
+            body_len: rec.body_len,
+        })
+    }
+    WalkOutcome { events, visited, max_depth: max_seen, error }
+}
+
+/// One master's TxMasterStyleAtoms, keyed by text-type instance.
+fn master_styles(master: [u8]) -> Map<u16, Vec<anydoc.formats.ppt.styletext.MasterLevel>> {
+    let styles: Map<u16, Vec<anydoc.formats.ppt.styletext.MasterLevel>> = Map.new<u16, Vec<anydoc.formats.ppt.styletext.MasterLevel>>()
+    for rec in children(master, 0u64) {
+        if rec.rec_type == 0x0FA3u16 {
+            let instance: u16 = rec.ver_inst >> 4u16
+            if !styles.contains(instance) {
+                let body: [u8] = master[rec.body_start..rec.body_start + rec.body_len]
+                styles.insert(instance, anydoc.formats.ppt.styletext.parse_master_style(body, instance))
+            }
+        }
+    }
+    styles
+}
+
+/// Masters in master-list order (MasterPersistAtoms: persistIdRef at 0,
+/// masterId at 12); falls back to a persist-directory scan when the list is
+/// absent so single-master decks still get their defaults.
+fn collect_masters(
+    master_list: Option<(u64, u64)>,
+    persist: Map<u32, u64>,
+    data: [u8],
+) -> Vec<(u32, Map<u16, Vec<anydoc.formats.ppt.styletext.MasterLevel>>)> {
+    let out: Vec<(u32, Map<u16, Vec<anydoc.formats.ppt.styletext.MasterLevel>>)> = []
+    match master_list {
+        .Some(span) => {
+            let list: [u8] = data[span.0..span.0 + span.1]
+            for rec in children(list, span.0) {
+                if rec.rec_type != 0x03F3u16 {
+                    continue
+                }
+                let body: [u8] = data[rec.body_start..rec.body_start + rec.body_len]
+                let persist_ref_opt: Option<u32> = anydoc.shared.binary.get_u32(body, 0u64)
+                let master_id_opt: Option<u32> = anydoc.shared.binary.get_u32(body, 12u64)
+                match persist_ref_opt {
+                    .Some(persist_ref) => {
+                        match master_id_opt {
+                            .Some(master_id) => {
+                                match persist.lookup(persist_ref) {
+                                    .Some(off) => {
+                                        match anydoc.shared.officeart.record_at(data, off) {
+                                            .Some(mrec) => {
+                                                if mrec.rec_type == 0x03F8u16 {
+                                                    let master: [u8] = data[mrec.body_start..mrec.body_start + mrec.body_len]
+                                                    out.push((master_id, master_styles(master)))
+                                                }
+                                            },
+                                            .None => {},
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    if out.is_empty() {
+        let offs: Vec<u64> = []
+        for v in persist.values_view() {
+            offs.push(v)
+        }
+        offs.sort()
+        for off in offs {
+            match anydoc.shared.officeart.record_at(data, off) {
+                .Some(mrec) => {
+                    if mrec.rec_type == 0x03F8u16 {
+                        let master: [u8] = data[mrec.body_start..mrec.body_start + mrec.body_len]
+                        out.push((0u32, master_styles(master)))
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+/// The persist-resolved layout of the presentation: slide/notes lists from
+/// the current DocumentContainer, persist id -> offset for every container.
+struct DocLayout {
+    persist: Map<u32, u64>
+    slide_list: (u64, u64)
+    notes_list: Option<(u64, u64)>
+    master_list: Option<(u64, u64)>
+}
+
+/// Resolve the UserEditAtom chain into the persist directory and find the
+/// DocumentContainer's SlideListWithText instances. `None` means the persist
+/// directory is unusable and the caller falls back to raw-order recovery.
+fn locate_document(data: [u8], current_user: [u8]) -> Option<DocLayout> {
+    let persist: Map<u32, u64> = Map.new<u32, u64>()
+    let doc_persist: Option<u32> = .None
+    let edit_off: u64 = match anydoc.shared.binary.get_u32(current_user, 16u64) {
+        .Some(v) => v.to_u64(),
+        .None => return .None,
+    }
+    let steps: u64 = 0u64
+    while steps < 100u64 {
+        if edit_off == 0u64 {
+            break
+        }
+        let rec_opt: Option<anydoc.shared.officeart.Record> = anydoc.shared.officeart.record_at(data, edit_off)
+        let rec: anydoc.shared.officeart.Record = match rec_opt {
+            .Some(r) => r,
+            .None => return .None,
+        }
+        if rec.rec_type != 0x0FF5u16 {
+            return .None
+        }
+        let body: [u8] = data[rec.body_start..rec.body_start + rec.body_len]
+        if doc_persist.is_none() {
+            doc_persist = anydoc.shared.binary.get_u32(body, 16u64)
+        }
+        let dir_off: u64 = match anydoc.shared.binary.get_u32(body, 12u64) {
+            .Some(v) => v.to_u64(),
+            .None => return .None,
+        }
+        match anydoc.shared.officeart.record_at(data, dir_off) {
+            .Some(dir_rec) => {
+                if dir_rec.rec_type == 0x1772u16 {
+                    let dir: [u8] = data[dir_rec.body_start..dir_rec.body_start + dir_rec.body_len]
+                    let pos: u64 = 0u64
+                    while pos + 4u64 <= dir.len() {
+                        let head: u32 = match anydoc.shared.binary.get_u32(dir, pos) {
+                            .Some(v) => v,
+                            .None => return .None,
+                        }
+                        let id: u32 = head & 0xFFFFFu32
+                        let count: u64 = (head >> 20u8).to_u64()
+                        pos = pos + 4u64
+                        let k: u64 = 0u64
+                        while k < count {
+                            let off: u32 = match anydoc.shared.binary.get_u32(dir, pos) {
+                                .Some(v) => v,
+                                .None => return .None,
+                            }
+                            let key: u32 = id + k.to_u32()
+                            // Newer edits win: keep the first offset seen.
+                            if !persist.contains(key) {
+                                persist.insert(key, off.to_u64())
+                            }
+                            pos = pos + 4u64
+                            k = k + 1u64
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+        let prev: u64 = match anydoc.shared.binary.get_u32(body, 8u64) {
+            .Some(v) => v.to_u64(),
+            .None => return .None,
+        }
+        if prev == edit_off {
+            break
+        }
+        edit_off = prev
+        steps = steps + 1u64
+    }
+
+    let dp: u32 = match doc_persist {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let doc_off: u64 = match persist.lookup(dp) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let doc_rec: anydoc.shared.officeart.Record = match anydoc.shared.officeart.record_at(data, doc_off) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if doc_rec.rec_type != 0x03E8u16 {
+        return .None
+    }
+    let doc: [u8] = data[doc_rec.body_start..doc_rec.body_start + doc_rec.body_len]
+    let slide_span: Option<(u64, u64)> = .None
+    let notes_span: Option<(u64, u64)> = .None
+    let master_span: Option<(u64, u64)> = .None
+    for rec in children(doc, doc_rec.body_start) {
+        if rec.rec_type == 0x0FF0u16 {
+            let inst: u16 = rec.ver_inst >> 4u16
+            if inst == 0u16 && slide_span.is_none() {
+                slide_span = .Some((rec.body_start, rec.body_len))
+            } else if inst == 2u16 && notes_span.is_none() {
+                notes_span = .Some((rec.body_start, rec.body_len))
+            } else if inst == 1u16 && master_span.is_none() {
+                master_span = .Some((rec.body_start, rec.body_len))
+            }
+        }
+    }
+    let slide_list: (u64, u64) = match slide_span {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    .Some(DocLayout { persist, slide_list, notes_list: notes_span, master_list: master_span })
+}
+
+/// A text shape being accumulated: header type, text, then styling.
+struct PendingShape {
+    tx_type: u8
+    text: str
+    styles: Option<anydoc.formats.ppt.styletext.StyleRuns>
+}
+
+struct Extractor {
+    /// Finished segments: (blocks, pairing id, is_notes).
+    segments: Vec<(Vec<anydoc.model.Block>, Option<u32>, bool)>
+    current: Vec<anydoc.model.Block>
+    current_is_notes: bool
+    list_run: Vec<anydoc.shared.list.ListEntry>
+    pending: Option<PendingShape>
+    /// Master style tables in master-list order: (masterId, styles).
+    masters: Vec<(u32, Map<u16, Vec<anydoc.formats.ppt.styletext.MasterLevel>>)>
+    /// Index into `masters` for the slide being extracted (0 fallback).
+    active_master: u64
+    shape_counter: u64
+    encrypted: bool
+    /// Raw-stream recovery: no persist lists, so notes descend inline.
+    recovering: bool
+    /// Records visited across the whole extraction, capped.
+    records: u64
+}
+
+fn Extractor.new() -> Extractor {
+    Extractor {
+        segments: [],
+        current: [],
+        current_is_notes: false,
+        list_run: [],
+        pending: .None,
+        masters: [],
+        active_master: 0u64,
+        shape_counter: 0u64,
+        encrypted: false,
+        recovering: false,
+        records: 0u64,
+    }
+}
+
+fn resolve_tri(a: Option<bool>, b: Option<bool>) -> bool {
+    match a {
+        .Some(v) => v,
+        .None => match b {
+            .Some(v) => v,
+            .None => false,
+        },
+    }
+}
+
+fn para_props(r: Option<anydoc.formats.ppt.styletext.ParaProps>) -> (u16, Option<bool>) {
+    match r {
+        .Some(p) => (p.depth, p.bullet),
+        .None => (0u16, .None),
+    }
+}
+
+fn level_default(levels: Vec<anydoc.formats.ppt.styletext.MasterLevel>, depth: u16) -> anydoc.formats.ppt.styletext.MasterLevel {
+    match levels.get_cloned(depth.to_u64()) {
+        .Some(v) => v,
+        .None => anydoc.formats.ppt.styletext.MasterLevel { bullet: .None, bold: .None, italic: .None },
+    }
+}
+
+fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0u64
+    for c in text.chars() {
+        let cp: u32 = c.to_u64().to_u32()
+        if cp > 65535u32 {
+            n = n + 2u64
+        } else {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// Walk slides in presentation order: the UserEditAtom chain yields the
+/// persist directory, the DocumentContainer's SlideListWithText yields
+/// slide order and outline text, each slide container its own textboxes.
+/// `Ok(false)` means the persist directory was unusable.
+fn Extractor.parse_slides(mut ex: Extractor, data: [u8], current_user: [u8]) -> Result<bool, anydoc.error.ConvertError> {
+    let layout: DocLayout = match locate_document(data, current_user) {
+        .Some(l) => l,
+        .None => return .Ok(false),
+    }
+    ex.masters = collect_masters(layout.master_list, layout.persist, data)
+    let slide_list: [u8] = data[layout.slide_list.0..layout.slide_list.0 + layout.slide_list.1]
+    ex.walk_slide_list(slide_list, layout.persist, data, false, 0x03EEu16)?
+    match layout.notes_list {
+        .Some(span) => {
+            let notes_list: [u8] = data[span.0..span.0 + span.1]
+            ex.walk_slide_list(notes_list, layout.persist, data, true, 0x03F0u16)?
+        },
+        .None => {},
+    }
+    .Ok(true)
+}
+
+fn Extractor.walk_slide_list(
+    mut ex: Extractor,
+    list: [u8],
+    persist: Map<u32, u64>,
+    data: [u8],
+    is_notes: bool,
+    container_type: u16,
+) -> Result<(), anydoc.error.ConvertError> {
+    // (persistIdRef, slideId) of the page whose container is pending.
+    let pending: Option<(u32, u32)> = .None
+    for rec in children(list, 0u64) {
+        let body: [u8] = list[rec.body_start..rec.body_start + rec.body_len]
+        if rec.rec_type == 0x03F3u16 {
+            // SlidePersistAtom: the next slide/notes page begins.
+            let taken: Option<(u32, u32)> = std.mem.replace(mut pending, .None)
+            let id: Option<u32> = ex.finish_slide(taken, persist, data, container_type, is_notes)?
+            ex.end_segment(id)
+            ex.current_is_notes = is_notes
+            pending = match anydoc.shared.binary.get_u32(body, 0u64) {
+                .Some(p) => .Some((p, anydoc.shared.binary.get_u32(body, 12u64) ?? 0u32)),
+                .None => .None,
+            }
+            if !is_notes {
+                let slide_ref: Option<u32> = match pending {
+                    .Some(pair) => .Some(pair.0),
+                    .None => .None,
+                }
+                ex.select_master(slide_ref, persist, data)
+            }
+        } else {
+            ex.record(rec.ver_inst, rec.rec_type, body)?
+        }
+    }
+    let id: Option<u32> = ex.finish_slide(pending, persist, data, container_type, is_notes)?
+    ex.end_segment(id)
+    .Ok(())
+}
+
+/// Emit a slide's own textboxes after its outline text. Returns the
+/// segment's pairing id: the slideId for slides, or the owning slide's
+/// id (NotesAtom slideIdRef) for notes pages.
+fn Extractor.finish_slide(
+    mut ex: Extractor,
+    pending: Option<(u32, u32)>,
+    persist: Map<u32, u64>,
+    data: [u8],
+    container_type: u16,
+    is_notes: bool,
+) -> Result<Option<u32>, anydoc.error.ConvertError> {
+    let (persist_ref, slide_id) = match pending {
+        .Some(p) => p,
+        .None => return .Ok(.None),
+    }
+    let id: Option<u32> = if is_notes {
+        .None
+    } else if slide_id != 0u32 {
+        .Some(slide_id)
+    } else {
+        .None
+    }
+    match persist.lookup(persist_ref) {
+        .Some(off) => {
+            match anydoc.shared.officeart.record_at(data, off) {
+                .Some(rec) => {
+                    if rec.rec_type == container_type {
+                        let body: [u8] = data[rec.body_start..rec.body_start + rec.body_len]
+                        if is_notes {
+                            // NotesAtom.slideIdRef names the owning slide (0 = none).
+                            id = .None
+                            for child in children(body, 0u64) {
+                                if child.rec_type == 0x03F1u16 {
+                                    let atom: [u8] = body[child.body_start..child.body_start + child.body_len]
+                                    match anydoc.shared.binary.get_u32(atom, 0u64) {
+                                        .Some(v) => {
+                                            if v != 0u32 {
+                                                id = .Some(v)
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        ex.walk(body)?
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    .Ok(id)
+}
+
+fn Extractor.end_segment(mut ex: Extractor, id: Option<u32>) {
+    ex.flush_shape()
+    anydoc.shared.list.flush_list(mut ex.current, mut ex.list_run)
+    if !ex.current.is_empty() {
+        let blocks: Vec<anydoc.model.Block> = std.mem.take(mut ex.current)
+        ex.segments.push((blocks, id, ex.current_is_notes))
+    }
+}
+
+fn Extractor.into_blocks(mut ex: Extractor) -> Vec<anydoc.model.Block> {
+    ex.end_segment(.None)
+    let segments: Vec<(Vec<anydoc.model.Block>, Option<u32>, bool)> = std.mem.take(mut ex.segments)
+    let slides: Vec<(Option<u32>, Vec<anydoc.model.Block>)> = []
+    let notes: Vec<(Option<u32>, Vec<anydoc.model.Block>)> = []
+    for seg in move segments {
+        let (blocks, id, is_notes) = seg
+        if is_notes {
+            notes.push((id, blocks))
+        } else {
+            slides.push((id, blocks))
+        }
+    }
+    // Notes pages pair to slides by their stored slide id, not by list
+    // position: the notes list may be sparse (notes on only some
+    // slides), which order-based zipping would misattribute.
+    let used: Vec<bool> = []
+    let ui: u64 = 0u64
+    while ui < notes.len() {
+        used.push(false)
+        ui = ui + 1u64
+    }
+    let out: Vec<anydoc.model.Block> = []
+    for slide in move slides {
+        let (sid, blocks) = slide
+        for b in move blocks {
+            out.push(b)
+        }
+        let ni: u64 = 0u64
+        while ni < notes.len() {
+            let nid: Option<u32> = notes[ni].0
+            if !used[ni] && sid.is_some() && nid == sid {
+                used[ni] = true
+                let nblocks: Vec<anydoc.model.Block> = std.mem.take(mut notes[ni].1)
+                out.push(anydoc.model.Block.BlockQuote(nblocks))
+            }
+            ni = ni + 1u64
+        }
+    }
+    // Notes without a resolvable owner keep document order at the end.
+    let ni2: u64 = 0u64
+    while ni2 < notes.len() {
+        if !used[ni2] && !notes[ni2].1.is_empty() {
+            let nblocks: Vec<anydoc.model.Block> = std.mem.take(mut notes[ni2].1)
+            out.push(anydoc.model.Block.BlockQuote(nblocks))
+        }
+        ni2 = ni2 + 1u64
+    }
+    out
+}
+
+/// Pick the master the slide references (SlideAtom.masterIdRef at
+/// offset 12); the first listed master is the deterministic fallback.
+fn Extractor.select_master(mut ex: Extractor, slide: Option<u32>, persist: Map<u32, u64>, data: [u8]) {
+    let mid_opt: Option<u32> = .None
+    match slide {
+        .Some(id) => {
+            match persist.lookup(id) {
+                .Some(off) => {
+                    match anydoc.shared.officeart.record_at(data, off) {
+                        .Some(rec) => {
+                            if rec.rec_type == 0x03EEu16 {
+                                let body: [u8] = data[rec.body_start..rec.body_start + rec.body_len]
+                                for child in children(body, 0u64) {
+                                    if child.rec_type == 0x03EFu16 {
+                                        let atom: [u8] = body[child.body_start..child.body_start + child.body_len]
+                                        mid_opt = anydoc.shared.binary.get_u32(atom, 12u64)
+                                        break
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let idx: u64 = 0u64
+    match mid_opt {
+        .Some(mid) => {
+            let found: bool = false
+            let i: u64 = 0u64
+            while i < ex.masters.len() {
+                if ex.masters[i].0 == mid {
+                    idx = i
+                    found = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !found {
+                idx = 0u64
+            }
+        },
+        .None => {},
+    }
+    ex.active_master = idx
+}
+
+/// Iterative container walk over an explicit stack with fixed depth and
+/// record-count bounds - nesting or record counts beyond any real
+/// presentation are attack shapes and hard-fail.
+fn Extractor.walk(mut ex: Extractor, data: [u8]) -> Result<(), anydoc.error.ConvertError> {
+    let remaining: u64 = if ex.records >= anydoc.package.limits.MAX_RECORDS {
+        0u64
+    } else {
+        anydoc.package.limits.MAX_RECORDS - ex.records
+    }
+    let outcome: WalkOutcome = walk_bounded(
+        data,
+        anydoc.package.limits.MAX_RECORD_DEPTH,
+        remaining,
+        ex.recovering,
+    )
+    ex.records = ex.records + outcome.visited
+    match outcome.error {
+        WalkError.MaxRecordDepth => {
+            return .Err(anydoc.error.ConvertError.ResourceLimit {
+                limit: "max_record_depth",
+                detail: "record nesting exceeds ${anydoc.package.limits.MAX_RECORD_DEPTH}",
+            })
+        },
+        WalkError.MaxRecords => {
+            return .Err(anydoc.error.ConvertError.ResourceLimit {
+                limit: "max_records",
+                detail: "record stream exceeds ${anydoc.package.limits.MAX_RECORDS} records",
+            })
+        },
+        WalkError.NoError => {},
+    }
+    for ev in move outcome.events {
+        if ev.kind == 0u8 {
+            let body: [u8] = data[ev.body_start..ev.body_start + ev.body_len]
+            ex.atom(ev.rec_type, body)
+        } else if ev.kind == 2u8 {
+            ex.encrypted = true
+        } else if ev.kind == 3u8 {
+            let body: [u8] = data[ev.body_start..ev.body_start + ev.body_len]
+            // A NotesAtom slideIdRef in the masters range (high bit set)
+            // marks the notes master: template chrome, excluded.
+            let master: bool = false
+            for child in children(body, 0u64) {
+                if child.rec_type == 0x03F1u16 {
+                    let atom: [u8] = body[child.body_start..child.body_start + child.body_len]
+                    match anydoc.shared.binary.get_u32(atom, 0u64) {
+                        .Some(id) => {
+                            if (id & 0x80000000u32) != 0u32 {
+                                master = true
+                            }
+                        },
+                        .None => {},
+                    }
+                    break
+                }
+            }
+            if !master {
+                ex.end_segment(.None)
+                ex.current_is_notes = true
+                ex.walk(body)?
+                ex.end_segment(.None)
+                ex.current_is_notes = false
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// One record outside `walk` (slide-list traversal): containers descend
+/// through the bounded walk, atoms extract directly.
+fn Extractor.record(mut ex: Extractor, ver_inst: u16, rec_type: u16, body: [u8]) -> Result<(), anydoc.error.ConvertError> {
+    ex.charge_record()?
+    if (ver_inst & 15u16) == 15u16 {
+        if rec_type == 0x2F14u16 {
+            ex.encrypted = true
+        } else if rec_type == 0x03F0u16 || rec_type == 0x03F8u16 || rec_type == 0x0FC9u16 {
+            // walked via their own lists
+        } else if rec_type == 0x0FF0u16 && (ver_inst >> 4u16) != 0u16 {
+            // only instance 0 holds slide text
+        } else {
+            ex.walk(body)?
+        }
+    } else {
+        ex.atom(rec_type, body)
+    }
+    .Ok(())
+}
+
+fn Extractor.charge_record(mut ex: Extractor) -> Result<(), anydoc.error.ConvertError> {
+    ex.records = ex.records + 1u64
+    if ex.records > anydoc.package.limits.MAX_RECORDS {
+        return .Err(anydoc.error.ConvertError.ResourceLimit {
+            limit: "max_records",
+            detail: "record stream exceeds ${anydoc.package.limits.MAX_RECORDS} records",
+        })
+    }
+    .Ok(())
+}
+
+fn Extractor.atom(mut ex: Extractor, rec_type: u16, body: [u8]) {
+    if rec_type == 0x0F9Fu16 {
+        // TextHeaderAtom: a new text shape begins.
+        ex.flush_shape()
+        let tx_type: u8 = if body.len() > 0u64 { body[0] } else { 1u8 }
+        ex.pending = .Some(PendingShape { tx_type, text: "", styles: .None })
+    } else if rec_type == 0x0FA0u16 {
+        // TextCharsAtom: UTF-16LE.
+        let units: Vec<u16> = anydoc.shared.binary.utf16le_units(body)
+        let text: str = std.utf16.utf16_to_utf8_lossy(units.view_of())
+        ex.push_text(text)
+    } else if rec_type == 0x0FA8u16 {
+        // TextBytesAtom: low bytes of UTF-16 code units.
+        let text: str = ""
+        for b in body {
+            text.push(std.text.from_scalar(b.to_u32()))
+        }
+        ex.push_text(text)
+    } else if rec_type == 0x0FA1u16 {
+        // StyleTextPropAtom: styling for the pending shape's text.
+        let cur: Option<PendingShape> = std.mem.replace(mut ex.pending, .None)
+        match cur {
+            .Some(p) => {
+                let len: u64 = utf16_len(p.text)
+                p.styles = .Some(anydoc.formats.ppt.styletext.parse_style_text(body, len))
+                ex.pending = .Some(p)
+            },
+            .None => {},
+        }
+    } else if rec_type == 0x0FD3u16 {
+        // ExHyperlinkAtom: explicit degradation - hyperlink targets in
+        // the legacy record stream are not resolved to link inlines.
+    }
+}
+
+fn Extractor.push_text(mut ex: Extractor, text: str) {
+    let cur: Option<PendingShape> = std.mem.replace(mut ex.pending, .None)
+    match cur {
+        .Some(p) => {
+            p.text.push(text)
+            ex.pending = .Some(p)
+        },
+        .None => {
+            ex.pending = .Some(PendingShape { tx_type: 1u8, text: text.clone(), styles: .None })
+        },
+    }
+}
+
+/// Emit the pending shape: paragraphs split on CR, styled by the
+/// character runs, listed by paragraph depth/bullet with master defaults.
+fn Extractor.flush_shape(mut ex: Extractor) {
+    let shape_opt: Option<PendingShape> = std.mem.replace(mut ex.pending, .None)
+    let shape: PendingShape = match shape_opt {
+        .Some(s) => s,
+        .None => return,
+    }
+    if shape.text.is_empty() {
+        return
+    }
+    ex.shape_counter = ex.shape_counter + 1u64
+    let shape_id: u64 = ex.shape_counter
+    let is_title: bool = shape.tx_type == 0u8 || shape.tx_type == 6u8
+    let styles: anydoc.formats.ppt.styletext.StyleRuns = match shape.styles {
+        .Some(s) => s,
+        .None => anydoc.formats.ppt.styletext.StyleRuns.new(),
+    }
+    // The active master's per-level defaults for this text type; local
+    // exceptions are tri-state and resolve over these.
+    let master_levels: Vec<anydoc.formats.ppt.styletext.MasterLevel> = []
+    if ex.active_master < ex.masters.len() {
+        let tx_key: u16 = shape.tx_type.to_u16()
+        match ex.masters[ex.active_master].1.lookup(tx_key) {
+            .Some(levels) => master_levels = levels.clone(),
+            .None => {},
+        }
+    }
+
+    // Cursors over the style runs, counted in UTF-16 units.
+    let chars: Vec<anydoc.formats.ppt.styletext.CharProps> = styles.chars.clone()
+    let paras: Vec<anydoc.formats.ppt.styletext.ParaProps> = styles.paragraphs.clone()
+    let char_idx: u64 = 0u64
+    let char_run: Option<anydoc.formats.ppt.styletext.CharProps> = if chars.len() > 0u64 { .Some(chars[0]) } else { .None }
+    let char_left: u64 = match char_run {
+        .Some(r) => r.count,
+        .None => std.u64.MAX,
+    }
+    let para_idx: u64 = 0u64
+    let para_run: Option<anydoc.formats.ppt.styletext.ParaProps> = if paras.len() > 0u64 { .Some(paras[0]) } else { .None }
+    let para_left: u64 = match para_run {
+        .Some(r) => r.count,
+        .None => std.u64.MAX,
+    }
+
+    let paragraphs: Vec<(Vec<anydoc.model.Inline>, u16, Option<bool>)> = []
+    let inlines: Vec<anydoc.model.Inline> = []
+    let run_text: str = ""
+    let run_style: anydoc.model.Style = anydoc.model.Style.plain()
+
+    for c in shape.text.chars() {
+        let cp: u32 = c.to_u64().to_u32()
+        let pp = para_props(para_run)
+        let d: anydoc.formats.ppt.styletext.MasterLevel = level_default(master_levels, pp.0)
+        let char_bold: Option<bool> = match char_run {
+            .Some(r) => r.bold,
+            .None => .None,
+        }
+        let char_italic: Option<bool> = match char_run {
+            .Some(r) => r.italic,
+            .None => .None,
+        }
+        let style: anydoc.model.Style = anydoc.model.Style {
+            bold: resolve_tri(char_bold, d.bold),
+            italic: resolve_tri(char_italic, d.italic),
+            strike: false,
+            code: false,
+        }
+        if cp == 13u32 {
+            if !run_text.is_empty() {
+                let raw: str = std.mem.replace(mut run_text, "")
+                let text: str = anydoc.shared.text.clean_text(raw)
+                if !text.is_empty() {
+                    inlines.push(anydoc.model.Inline.Text { text, style: run_style })
+                }
+            }
+            let (depth, bullet) = para_props(para_run)
+            let taken: Vec<anydoc.model.Inline> = std.mem.take(mut inlines)
+            paragraphs.push((taken, depth, bullet))
+        } else if cp == 11u32 {
+            if !run_text.is_empty() {
+                let raw: str = std.mem.replace(mut run_text, "")
+                let text: str = anydoc.shared.text.clean_text(raw)
+                if !text.is_empty() {
+                    inlines.push(anydoc.model.Inline.Text { text, style: run_style })
+                }
+            }
+            inlines.push(anydoc.model.Inline.LineBreak)
+        } else {
+            if style != run_style && !run_text.is_empty() {
+                let raw: str = std.mem.replace(mut run_text, "")
+                let text: str = anydoc.shared.text.clean_text(raw)
+                if !text.is_empty() {
+                    inlines.push(anydoc.model.Inline.Text { text, style: run_style })
+                }
+            }
+            run_style = style
+            run_text.push(std.text.from_scalar(cp))
+        }
+        // Advance run cursors by the character's UTF-16 width.
+        let width: u64 = if cp > 65535u32 { 2u64 } else { 1u64 }
+        char_left = std.u64.saturating_sub(char_left, width)
+        if char_left == 0u64 {
+            char_idx = char_idx + 1u64
+            char_run = if char_idx < chars.len() { .Some(chars[char_idx]) } else { .None }
+            char_left = match char_run {
+                .Some(r) => r.count,
+                .None => std.u64.MAX,
+            }
+        }
+        para_left = std.u64.saturating_sub(para_left, width)
+        if para_left == 0u64 {
+            para_idx = para_idx + 1u64
+            para_run = if para_idx < paras.len() { .Some(paras[para_idx]) } else { .None }
+            para_left = match para_run {
+                .Some(r) => r.count,
+                .None => std.u64.MAX,
+            }
+        }
+    }
+    if !run_text.is_empty() {
+        let text: str = anydoc.shared.text.clean_text(run_text)
+        if !text.is_empty() {
+            inlines.push(anydoc.model.Inline.Text { text, style: run_style })
+        }
+    }
+    if !inlines.is_empty() {
+        let (depth, bullet) = para_props(para_run)
+        let taken: Vec<anydoc.model.Inline> = std.mem.take(mut inlines)
+        paragraphs.push((taken, depth, bullet))
+    }
+
+    for para in move paragraphs {
+        let (inlines, depth, bullet) = para
+        if anydoc.model.inlines_are_empty(inlines) {
+            anydoc.shared.list.flush_list(mut ex.current, mut ex.list_run)
+            continue
+        }
+        if is_title {
+            anydoc.shared.list.flush_list(mut ex.current, mut ex.list_run)
+            let d: anydoc.formats.ppt.styletext.MasterLevel = level_default(master_levels, depth)
+            let base: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta {
+                bold: d.bold,
+                italic: d.italic,
+                strike: .None,
+                code: .None,
+            }
+            anydoc.shared.delta.rebase_emphasis(mut inlines, base.resolve())
+            let anchor: Option<str> = .Some(anydoc.model.inlines_to_plain_text(inlines))
+            ex.current.push(anydoc.model.Block.Heading { level: 2u8, anchor, content: inlines })
+            continue
+        }
+        let d2: anydoc.formats.ppt.styletext.MasterLevel = level_default(master_levels, depth)
+        let is_bullet: bool = match bullet {
+            .Some(v) => v,
+            .None => match d2.bullet {
+                .Some(v) => v,
+                .None => false,
+            },
+        }
+        if is_bullet {
+            ex.list_run.push(anydoc.shared.list.ListEntry {
+                level: depth.to_u64(),
+                key: anydoc.shared.list.ListKey {
+                    instance: shape_id,
+                    marker: anydoc.model.MarkerKind.Bullet,
+                },
+                number: 0u64,
+                label: .None,
+                blocks: [anydoc.model.Block.Paragraph(inlines)],
+            })
+        } else {
+            anydoc.shared.list.flush_list(mut ex.current, mut ex.list_run)
+            ex.current.push(anydoc.model.Block.Paragraph(inlines))
+        }
+    }
+}
+
+/// Retain the deck's embedded pictures from the `Pictures` stream (OfficeArt
+/// BStore file blocks). Pictures are document-level assets; per-slide
+/// placement is not resolved. Unsupported formats degrade with a log.
+fn collect_pictures(ole: anydoc.shared.binary.CompoundFile) -> Result<Vec<anydoc.model.Asset>, anydoc.error.ConvertError> {
+    let pictures_res: Result<Vec<u8>, anydoc.error.ConvertError> = anydoc.shared.binary.read_ole_stream(ole, "Pictures")
+    let pictures: Vec<u8> = match pictures_res {
+        .Ok(p) => p,
+        .Err(_) => return .Ok([]),
+    }
+    let sink: anydoc.shared.assets.AssetSink = anydoc.shared.assets.AssetSink.new()
+    let pos: u64 = 0u64
+    let index: u32 = 0u32
+    while true {
+        let rec_opt: Option<anydoc.shared.officeart.Record> = anydoc.shared.officeart.record_at(pictures.view_of(), pos)
+        let rec: anydoc.shared.officeart.Record = match rec_opt {
+            .Some(r) => r,
+            .None => break,
+        }
+        pos = rec.body_start + rec.body_len
+        index = index + 1u32
+        if index > 100000u32 {
+            break
+        }
+        let cap: u64 = anydoc.package.limits.MAX_ENTRY_BYTES
+        let body: [u8] = pictures[rec.body_start..rec.body_start + rec.body_len]
+        let blip_opt: Option<anydoc.shared.officeart.Blip> = if rec.rec_type == 0xF007u16 {
+            anydoc.shared.officeart.fbse_blip(body, cap)
+        } else {
+            anydoc.shared.officeart.decode_blip(rec.ver_inst, rec.rec_type, body, cap)
+        }
+        match blip_opt {
+            .Some(blip) => {
+                let origin: str = "pictures/${index}.${blip.extension}"
+                let _ = sink.add(blip.media_type, origin, blip.bytes.view_of())?
+            },
+            .None => {},
+        }
+    }
+    let assets: Vec<anydoc.model.Asset> = std.mem.take(mut sink.assets)
+    .Ok(assets)
+}
+
+pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let ole_res: Result<anydoc.shared.binary.CompoundFile, str> = anydoc.shared.binary.CompoundFile.open(bytes.clone())
+    let ole: anydoc.shared.binary.CompoundFile = match ole_res {
+        .Ok(o) => o,
+        .Err(e) => return .Err(anydoc.error.malformed("not an OLE2 compound file: ${e}")),
+    }
+    let data: Vec<u8> = anydoc.shared.binary.read_ole_stream(ole, "PowerPoint Document")?
+    let current_user_res: Result<Vec<u8>, anydoc.error.ConvertError> = anydoc.shared.binary.read_ole_stream(ole, "Current User")
+    let current_user: Vec<u8> = match current_user_res {
+        .Ok(u) => u,
+        .Err(_) => [],
+    }
+    if anydoc.shared.binary.get_u32(current_user.view_of(), 12u64) == .Some(0xF3D1C4DFu32) {
+        return .Err(anydoc.error.ConvertError.Encrypted)
+    }
+
+    let ex: Extractor = Extractor.new()
+    let parsed: bool = ex.parse_slides(data.view_of(), current_user.view_of())?
+    if !parsed {
+        // Labelled recovery path: the persist directory is unusable, so text
+        // is taken in raw stream order (may include superseded edits).
+        ex = Extractor.new()
+        ex.recovering = true
+        ex.walk(data.view_of())?
+        ex.end_segment(.None)
+    }
+    if ex.encrypted {
+        return .Err(anydoc.error.ConvertError.Encrypted)
+    }
+    let assets: Vec<anydoc.model.Asset> = collect_pictures(ole)?
+    let blocks: Vec<anydoc.model.Block> = ex.into_blocks()
+    .Ok(anydoc.model.Document { blocks, notes: [], assets })
+}

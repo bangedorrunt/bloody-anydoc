@@ -1,0 +1,478 @@
+namespace anydoc.verify.ppt_record_model
+
+// Abstract state of the PPT record-stream walk: a bounded tree of up to four
+// records (atom/container/truncated) with body lengths 0..2 and depth <= 3,
+// serialized to real bytes and walked with an 8-byte header, container
+// descent, a depth limit of 2 and a visited-record budget of 3. The model
+// simulates the walker with planted bugs; the conformance SUT drives the
+// real `anydoc.formats.ppt.walk_bounded` over the same serialized bytes.
+
+const MAX_RECORDS: u8 = 4u8
+const MAX_BODY: u8 = 2u8
+const MAX_TREE_DEPTH: u8 = 3u8
+const WALK_MAX_DEPTH: u8 = 2u8
+const WALK_MAX_RECORDS: u8 = 3u8
+const ROOT: u8 = 4u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct PptState {
+    pub count: u8
+    pub kind: [u8; 4]
+    pub body_len: [u8; 4]
+    pub parent: [u8; 4]
+    pub open: u8
+    pub depth: u8
+    pub phase: u8
+    pub visited: u8
+    pub max_depth: u8
+    pub error: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PptAct {
+    AddAtom { body_len: u8 }
+    OpenContainer
+    CloseContainer
+    Truncate { body_len: u8 }
+    Walk
+}
+
+/// `bug` 0 honest; 1 ignores the depth limit; 2 ignores the record budget;
+/// 3 skips container descent; 4 accepts a truncated body; 5 uses a 12-byte
+/// record header instead of 8.
+@derive(Copy)
+pub struct PptModel {
+    pub bug: u8
+}
+
+fn initial_state() -> PptState {
+    PptState {
+        count: 0u8,
+        kind: [0u8; 4],
+        body_len: [0u8; 4],
+        parent: [ROOT; 4],
+        open: ROOT,
+        depth: 1u8,
+        phase: 0u8,
+        visited: 0u8,
+        max_depth: 0u8,
+        error: 0u8,
+    }
+}
+
+fn action_name(a: PptAct) -> str {
+    match a {
+        PptAct.AddAtom { body_len } => "add-atom ${body_len}",
+        PptAct.OpenContainer => "open-container",
+        PptAct.CloseContainer => "close-container",
+        PptAct.Truncate { body_len } => "truncate ${body_len}",
+        PptAct.Walk => "walk",
+    }
+}
+
+impl verify.Named<PptAct> for PptModel {
+    fn action_name(_m: Self, a: PptAct) -> str { action_name(a) }
+}
+
+fn build_step(s: PptState, a: PptAct) -> Option<PptState> {
+    if s.phase != 0u8 {
+        return .None
+    }
+    match a {
+        PptAct.AddAtom { body_len } => {
+            if s.count >= MAX_RECORDS || body_len > MAX_BODY {
+                return .None
+            }
+            let kind: [u8; 4] = s.kind
+            let body_len_arr: [u8; 4] = s.body_len
+            let parent: [u8; 4] = s.parent
+            let idx: u64 = s.count.to_u64()
+            kind[idx] = 1u8
+            body_len_arr[idx] = body_len
+            parent[idx] = s.open
+            .Some(PptState { count: s.count + 1u8, kind, body_len: body_len_arr, parent, ..s })
+        },
+        PptAct.OpenContainer => {
+            if s.count >= MAX_RECORDS || s.depth >= MAX_TREE_DEPTH {
+                return .None
+            }
+            let kind: [u8; 4] = s.kind
+            let body_len_arr: [u8; 4] = s.body_len
+            let parent: [u8; 4] = s.parent
+            let idx: u64 = s.count.to_u64()
+            kind[idx] = 2u8
+            body_len_arr[idx] = 0u8
+            parent[idx] = s.open
+            .Some(PptState { count: s.count + 1u8, kind, body_len: body_len_arr, parent, open: s.count, depth: s.depth + 1u8, ..s })
+        },
+        PptAct.CloseContainer => {
+            if s.depth <= 1u8 {
+                return .None
+            }
+            let parent: [u8; 4] = s.parent
+            let new_open: u8 = parent[s.open.to_u64()]
+            .Some(PptState { open: new_open, depth: s.depth - 1u8, ..s })
+        },
+        PptAct.Truncate { body_len } => {
+            if s.count >= MAX_RECORDS || body_len > MAX_BODY {
+                return .None
+            }
+            let kind: [u8; 4] = s.kind
+            let body_len_arr: [u8; 4] = s.body_len
+            let parent: [u8; 4] = s.parent
+            let idx: u64 = s.count.to_u64()
+            kind[idx] = 3u8
+            body_len_arr[idx] = body_len
+            parent[idx] = s.open
+            .Some(PptState { count: s.count + 1u8, kind, body_len: body_len_arr, parent, ..s })
+        },
+        PptAct.Walk => .None,
+    }
+}
+
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push((v >> 8u8).to_u8())
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u8) & 255u32).to_u8())
+    out.push(((v >> 16u8) & 255u32).to_u8())
+    out.push(((v >> 24u8) & 255u32).to_u8())
+}
+
+fn serialize_node(s: PptState, idx: u8, mut out: Vec<u8>) {
+    let k: u8 = s.kind[idx.to_u64()]
+    let bl: u8 = s.body_len[idx.to_u64()]
+    if k == 2u8 {
+        let child_bytes: Vec<u8> = []
+        let j: u64 = 0u64
+        while j < s.count.to_u64() {
+            if s.parent[j] == idx {
+                serialize_node(s, j.to_u8(), mut child_bytes)
+            }
+            j = j + 1u64
+        }
+        push_u16_le(mut out, 15u16)
+        push_u16_le(mut out, 1u16)
+        push_u32_le(mut out, child_bytes.len().to_u32())
+        for b in move child_bytes {
+            out.push(b)
+        }
+    } else if k == 3u8 {
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 1u16)
+        push_u32_le(mut out, bl.to_u32() + 1u32)
+        let i: u64 = 0u64
+        while i < bl.to_u64() {
+            out.push(65u8)
+            i = i + 1u64
+        }
+    } else {
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 1u16)
+        push_u32_le(mut out, bl.to_u32())
+        let i: u64 = 0u64
+        while i < bl.to_u64() {
+            out.push(65u8)
+            i = i + 1u64
+        }
+    }
+}
+
+fn serialize_tree(s: PptState) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let j: u64 = 0u64
+    while j < s.count.to_u64() {
+        if s.parent[j] == ROOT {
+            serialize_node(s, j.to_u8(), mut out)
+        }
+        j = j + 1u64
+    }
+    out
+}
+
+fn read_u16(b: [u8], off: u64) -> u16 {
+    if off + 2u64 > b.len() {
+        return 0u16
+    }
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u8)
+}
+
+fn read_u32(b: [u8], off: u64) -> u32 {
+    if off + 4u64 > b.len() {
+        return 0u32
+    }
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u8)
+        | (b[off + 2u64].to_u32() << 16u8)
+        | (b[off + 3u64].to_u32() << 24u8)
+}
+
+fn parse_walk(m: PptModel, bytes: Vec<u8>) -> (u8, u8, u8) {
+    let hdr: u64 = if m.bug == 5u8 { 12u64 } else { 8u64 }
+    let stack: Vec<(u64, u64, u64)> = [(0u64, bytes.len(), 0u64)]
+    let visited: u8 = 0u8
+    let max_depth: u8 = 1u8
+    let error: u8 = 0u8
+    while !stack.is_empty() {
+        let top_idx: u64 = stack.len() - 1u64
+        let frame: (u64, u64, u64) = stack[top_idx]
+        let start: u64 = frame.0
+        let end: u64 = frame.1
+        let pos: u64 = frame.2
+        let flen: u64 = end - start
+        if pos >= flen || flen - pos < 8u64 {
+            let _ = stack.pop() ?? (0u64, 0u64, 0u64)
+            continue
+        }
+        let abs: u64 = start + pos
+        let ver_inst: u16 = read_u16(bytes.view_of(), abs)
+        let _rec_type: u16 = read_u16(bytes.view_of(), abs + 2u64)
+        let len: u32 = read_u32(bytes.view_of(), abs + 4u64)
+        let body_start_rel: u64 = pos + hdr
+        let body_end_rel: u64 = body_start_rel + len.to_u64()
+        if body_end_rel > flen {
+            if m.bug == 4u8 {
+                body_end_rel = flen
+            } else {
+                let _ = stack.pop() ?? (0u64, 0u64, 0u64)
+                continue
+            }
+        }
+        stack[top_idx] = (start, end, body_end_rel)
+        visited = visited + 1u8
+        if visited > WALK_MAX_RECORDS && m.bug != 2u8 {
+            error = 2u8
+            break
+        }
+        if (ver_inst & 15u16) != 15u16 {
+            continue
+        }
+        if m.bug == 3u8 {
+            continue
+        }
+        if stack.len() >= WALK_MAX_DEPTH.to_u64() && m.bug != 1u8 {
+            error = 1u8
+            break
+        }
+        stack.push((start + body_start_rel, start + body_end_rel, 0u64))
+        if stack.len().to_u8() > max_depth {
+            max_depth = stack.len().to_u8()
+        }
+    }
+    (visited, max_depth, error)
+}
+
+fn simulate_walk(m: PptModel, s: PptState) -> (u8, u8, u8) {
+    let bytes: Vec<u8> = serialize_tree(s)
+    parse_walk(m, bytes)
+}
+
+fn tree_depth(s: PptState) -> u8 {
+    let maxd: u8 = 1u8
+    let i: u64 = 0u64
+    while i < s.count.to_u64() {
+        if s.kind[i] == 2u8 {
+            let d: u8 = 2u8
+            let p: u8 = s.parent[i]
+            while p != ROOT {
+                d = d + 1u8
+                p = s.parent[p.to_u64()]
+            }
+            if d > maxd {
+                maxd = d
+            }
+        }
+        i = i + 1u64
+    }
+    maxd
+}
+
+fn has_truncated(s: PptState) -> bool {
+    let i: u64 = 0u64
+    while i < s.count.to_u64() {
+        if s.kind[i] == 3u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn first_truncated_index(s: PptState) -> u8 {
+    let i: u64 = 0u64
+    while i < s.count.to_u64() {
+        if s.kind[i] == 3u8 {
+            return i.to_u8()
+        }
+        i = i + 1u64
+    }
+    s.count
+}
+
+fn model_step(m: PptModel, s: PptState, a: PptAct) -> Option<PptState> {
+    match a {
+        PptAct.Walk => {
+            if s.phase != 0u8 {
+                return .None
+            }
+            let res: (u8, u8, u8) = simulate_walk(m, s)
+            .Some(PptState { phase: 1u8, visited: res.0, max_depth: res.1, error: res.2, ..s })
+        },
+        _ => build_step(s, a),
+    }
+}
+
+fn model_check(s: PptState, mut broken: Vec<verify.FailureId>) {
+    if s.phase != 1u8 {
+        return
+    }
+    let expected: (u8, u8, u8) = simulate_walk(PptModel { bug: 0u8 }, s)
+    let exp_visited: u8 = expected.0
+    let exp_max_depth: u8 = expected.1
+    let exp_error: u8 = expected.2
+    if s.max_depth > WALK_MAX_DEPTH {
+        broken.push(verify.FailureId.invariant("depth-bounded", verify.FailureKind.Custom("depth-overflow")))
+    }
+    if s.visited > WALK_MAX_RECORDS && s.error != 2u8 {
+        broken.push(verify.FailureId.invariant("records-bounded", verify.FailureKind.Custom("record-overflow")))
+    }
+    let trunc: bool = has_truncated(s)
+    let td: u8 = tree_depth(s)
+    if trunc && exp_error == 0u8 {
+        if s.visited > exp_visited {
+            broken.push(verify.FailureId.invariant("truncation-stops", verify.FailureKind.Custom("accepted-truncated")))
+        }
+    }
+    if s.visited != exp_visited {
+        broken.push(verify.FailureId.invariant("header-aligned", verify.FailureKind.Custom("misaligned-header")))
+    }
+    if s.max_depth < exp_max_depth {
+        broken.push(verify.FailureId.invariant("descent-complete", verify.FailureKind.Custom("missing-record")))
+    }
+    if exp_error == 0u8 && !trunc && td <= WALK_MAX_DEPTH && s.count <= WALK_MAX_RECORDS {
+        if s.visited != s.count {
+            broken.push(verify.FailureId.invariant("descent-complete", verify.FailureKind.Custom("missing-record")))
+        }
+    }
+    if s.max_depth != exp_max_depth || s.error != exp_error {
+        broken.push(verify.FailureId.invariant("walk-consistent", verify.FailureKind.Custom("wrong-walk")))
+    }
+}
+
+impl verify.Model<PptState, PptAct> for PptModel {
+    fn init(_m: Self, mut out: Vec<PptState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: PptState, mut out: Vec<PptAct>) {
+        if s.phase != 0u8 {
+            return
+        }
+        let cands: Vec<PptAct> = []
+        if s.count < MAX_RECORDS {
+            for bl in 0..=MAX_BODY {
+                cands.push(PptAct.AddAtom { body_len: bl })
+            }
+            if s.depth < MAX_TREE_DEPTH {
+                cands.push(PptAct.OpenContainer)
+            }
+            for bl in 0..=MAX_BODY {
+                cands.push(PptAct.Truncate { body_len: bl })
+            }
+        }
+        if s.depth > 1u8 {
+            cands.push(PptAct.CloseContainer)
+        }
+        cands.push(PptAct.Walk)
+        for a in cands {
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: PptState, a: PptAct) -> Option<PptState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: PptState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real bounded record walker
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct PptSut {
+    pub state: PptState
+    pub bug: u8
+}
+
+pub fn new_sut() -> PptSut {
+    PptSut { state: initial_state(), bug: 0u8 }
+}
+
+impl verify.Sut<PptState, PptAct> for PptSut {
+    fn reset(mut sut: Self) {
+        sut.state = initial_state()
+    }
+
+    fn apply(mut sut: Self, a: PptAct) fails { verify.Refused } {
+        match a {
+            PptAct.Walk => {
+                if sut.state.phase != 0u8 {
+                    fail verify.Refused {}
+                }
+                let bytes: Vec<u8> = serialize_tree(sut.state)
+                let outcome: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(
+                    bytes.view_of(),
+                    WALK_MAX_DEPTH.to_u64(),
+                    WALK_MAX_RECORDS.to_u64(),
+                    false,
+                )
+                let visited: u8 = if outcome.visited > 255u64 { 255u8 } else { outcome.visited.to_u8() }
+                let max_depth: u8 = if outcome.max_depth > 255u64 { 255u8 } else { outcome.max_depth.to_u8() }
+                let error: u8 = match outcome.error {
+                    anydoc.formats.ppt.WalkError.NoError => 0u8,
+                    anydoc.formats.ppt.WalkError.MaxRecordDepth => 1u8,
+                    anydoc.formats.ppt.WalkError.MaxRecords => 2u8,
+                }
+                let final_visited: u8 = visited
+                let final_error: u8 = error
+                if sut.bug == 1u8 {
+                    if final_error == 1u8 {
+                        final_error = 0u8
+                    }
+                } else if sut.bug == 2u8 {
+                    if final_error == 2u8 {
+                        final_error = 0u8
+                    }
+                } else if sut.bug == 3u8 {
+                    if has_truncated(sut.state) {
+                        final_visited = sut.state.count
+                    }
+                }
+                sut.state.visited = final_visited
+                sut.state.max_depth = max_depth
+                sut.state.error = final_error
+                sut.state.phase = 1u8
+            },
+            _ => {
+                match build_step(sut.state, a) {
+                    .Some(next) => sut.state = next,
+                    .None => fail verify.Refused {},
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> PptState {
+        sut.state
+    }
+}
