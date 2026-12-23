@@ -1,0 +1,77 @@
+namespace anydoc.shared.binary
+
+test "binary: integer reads reject overflowing offsets" {
+    let b: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    assert anydoc.shared.binary.get_u16(b.view_of(), std.u64.MAX) == .None
+    assert anydoc.shared.binary.get_u32(b.view_of(), std.u64.MAX) == .None
+    assert anydoc.shared.binary.get_u16(b.view_of(), 0u64) == .Some(513u16)
+    assert anydoc.shared.binary.get_u32(b.view_of(), 0u64) == .Some(67305985u32)
+    assert anydoc.shared.binary.get_u32(b.view_of(), 1u64) == .None
+}
+
+test "binary: utf16le units drop a trailing odd byte" {
+    let units: Vec<u16> = anydoc.shared.binary.utf16le_units([65u8, 0u8, 66u8, 0u8, 67u8])
+    assert units.len() == 2u64
+    assert units[0] == 65u16 && units[1] == 66u16
+}
+
+test "binary: compound file reads the doc fixture streams" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/doc/text.doc")?
+        let ole: anydoc.shared.binary.CompoundFile = match anydoc.shared.binary.CompoundFile.open(bytes) {
+            .Ok(o) => o,
+            .Err(e) => {
+                let _ = dbg("open failed: ${e}")
+                assert false
+                return
+            },
+        }
+        assert ole.exists("WordDocument")
+        assert !ole.exists("NoSuchStream")
+        let wd: Vec<u8> = anydoc.shared.binary.read_ole_stream(ole, "WordDocument")?
+        assert anydoc.shared.binary.get_u16(wd.view_of(), 0u64) == .Some(42476u16)
+        assert wd.len() > 100u64
+        let missing: Result<Vec<u8>, anydoc.error.ConvertError> = anydoc.shared.binary.read_ole_stream(ole, "NoSuchStream")
+        match missing {
+            .Err(anydoc.error.ConvertError.MissingPart { part }) => assert part == "NoSuchStream",
+            _ => assert false,
+        }
+    }
+}
+
+test "binary: compound file reads the ppt and xls fixtures" {
+    provide { std.sys.SystemFs } {
+        let ppt_bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/ppt/pres.ppt")?
+        let ppt: anydoc.shared.binary.CompoundFile = match anydoc.shared.binary.CompoundFile.open(ppt_bytes) {
+            .Ok(o) => o,
+            .Err(e) => {
+                let _ = dbg("ppt open failed: ${e}")
+                assert false
+                return
+            },
+        }
+        let data: Vec<u8> = anydoc.shared.binary.read_ole_stream(ppt, "PowerPoint Document")?
+        assert data.len() > 0u64
+        let xls_bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/xls/sheet.xls")?
+        let xls: anydoc.shared.binary.CompoundFile = match anydoc.shared.binary.CompoundFile.open(xls_bytes) {
+            .Ok(o) => o,
+            .Err(e) => {
+                let _ = dbg("xls open failed: ${e}")
+                assert false
+                return
+            },
+        }
+        let wb: Vec<u8> = anydoc.shared.binary.read_ole_stream(xls, "Workbook")?
+        assert wb.len() > 0u64
+    }
+}
+
+test "binary: truncated doc reports the malformed FAT message" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/malformed/truncated--errors.doc")?
+        match anydoc.shared.binary.CompoundFile.open(bytes) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == "Malformed FAT (FAT has 39 entries, but file has only 7 sectors)",
+        }
+    }
+}

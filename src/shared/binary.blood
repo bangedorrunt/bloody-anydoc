@@ -1,0 +1,761 @@
+namespace anydoc.shared.binary
+
+// Shared primitives for the legacy OLE2 binary formats (DOC, PPT, XLS):
+// checked little-endian integer readers and a bounded compound-file (CFB)
+// reader ported from the `cfb` crate's permissive mode.
+
+const MAX_REGULAR_SECTOR: u32 = 4294967290u32
+const INVALID_SECTOR: u32 = 4294967291u32
+const DIFAT_SECTOR: u32 = 4294967292u32
+const FAT_SECTOR: u32 = 4294967293u32
+const END_OF_CHAIN: u32 = 4294967294u32
+const FREE_SECTOR: u32 = 4294967295u32
+const NO_STREAM: u32 = 4294967295u32
+const MAX_REGULAR_STREAM_ID: u32 = 4294967290u32
+const MINI_SECTOR_LEN: u64 = 64u64
+const MINI_STREAM_CUTOFF: u64 = 4096u64
+
+/// Little-endian `u16` at `off`; `None` when out of bounds.
+pub fn get_u16(b: [u8], off: u64) -> Option<u16> {
+    if off >= b.len() || b.len() - off < 2u64 {
+        return .None
+    }
+    .Some(b[off].to_u16() | (b[off + 1u64].to_u16() << 8u8))
+}
+
+/// Little-endian `u32` at `off`; `None` when out of bounds.
+pub fn get_u32(b: [u8], off: u64) -> Option<u32> {
+    if off >= b.len() || b.len() - off < 4u64 {
+        return .None
+    }
+    .Some(
+        b[off].to_u32()
+            | (b[off + 1u64].to_u32() << 8u8)
+            | (b[off + 2u64].to_u32() << 16u8)
+            | (b[off + 3u64].to_u32() << 24u8),
+    )
+}
+
+fn get_u64(b: [u8], off: u64) -> Option<u64> {
+    if off >= b.len() || b.len() - off < 8u64 {
+        return .None
+    }
+    let lo: u64 = get_u32(b, off)?.to_u64()
+    let hi: u64 = get_u32(b, off + 4u64)?.to_u64()
+    .Some(lo | (hi << 32u64))
+}
+
+/// The UTF-16LE code units of `bytes`; a trailing odd byte is dropped.
+pub fn utf16le_units(bytes: [u8]) -> Vec<u16> {
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i + 1u64 < bytes.len() {
+        units.push(bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u8))
+        i = i + 2u64
+    }
+    units
+}
+
+fn hex8(v: u32) -> str {
+    let out: str = ""
+    for i in 0..8u64 {
+        let shift: u32 = ((7u64 - i) * 4u64).to_u32()
+        let nib: u32 = (v >> shift) & 15u32
+        if nib < 10u32 {
+            out.push(std.text.from_scalar(48u32 + nib))
+        } else {
+            out.push(std.text.from_scalar(55u32 + nib))
+        }
+    }
+    out
+}
+
+struct DirEntry {
+    name: str
+    obj_type: u8
+    color: u8
+    left: u32
+    right: u32
+    child: u32
+    start_sector: u32
+    stream_len: u64
+}
+
+/// A parsed OLE2 compound file: header, FAT/DIFAT, directory, and MiniFAT.
+pub struct CompoundFile {
+    data: Vec<u8>
+    sector_len: u64
+    num_sectors: u64
+    fat: Vec<u32>
+    minifat: Vec<u32>
+    entries: Vec<DirEntry>
+    root_start: u32
+    root_len: u64
+}
+
+fn read_u32_at(data: Vec<u8>, off: u64) -> Result<u32, str> {
+    match get_u32(data.view_of(), off) {
+        .Some(v) => .Ok(v),
+        .None => .Err("failed to fill whole buffer"),
+    }
+}
+
+fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+fn is_ascii_str(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) >= 128u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// CFB directory-name ordering: case-insensitive shortlex over UTF-16 units.
+fn compare_names(a: str, b: str) -> i32 {
+    if is_ascii_str(a) && is_ascii_str(b) {
+        if a.len() != b.len() {
+            return if a.len() < b.len() { -1i32 } else { 1i32 }
+        }
+        let i: u64 = 0u64
+        while i < a.len() {
+            let ca: u8 = ascii_upper_byte(a.byte(i))
+            let cb: u8 = ascii_upper_byte(b.byte(i))
+            if ca != cb {
+                return if ca < cb { -1i32 } else { 1i32 }
+            }
+            i = i + 1u64
+        }
+        return 0i32
+    }
+    let ua: Vec<u16> = std.utf16.utf8_to_utf16(a)
+    let ub: Vec<u16> = std.utf16.utf8_to_utf16(b)
+    if ua.len() != ub.len() {
+        return if ua.len() < ub.len() { -1i32 } else { 1i32 }
+    }
+    let ca: Vec<u32> = upper_scalars(a)
+    let cb: Vec<u32> = upper_scalars(b)
+    let i: u64 = 0u64
+    while i < ca.len() && i < cb.len() {
+        if ca[i] != cb[i] {
+            return if ca[i] < cb[i] { -1i32 } else { 1i32 }
+        }
+        i = i + 1u64
+    }
+    0i32
+}
+
+fn upper_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in s.chars() {
+        let c: u32 = ch.to_u64().to_u32()
+        let up: str = std.text.upper(std.text.from_scalar(c))
+        let first: u32 = c
+        for u in up.chars() {
+            first = u.to_u64().to_u32()
+            break
+        }
+        out.push(first)
+    }
+    out
+}
+
+fn parse_dir_entry(data: Vec<u8>, off: u64, version: u32) -> Result<DirEntry, str> {
+    if off + 128u64 > data.len() {
+        return .Err("failed to fill whole buffer")
+    }
+    let units: Vec<u16> = []
+    let k: u64 = 0u64
+    while k < 32u64 {
+        let u: u16 = get_u16(data.view_of(), off + k * 2u64) ?? 0u16
+        units.push(u)
+        k = k + 1u64
+    }
+    let name_len_bytes: u16 = get_u16(data.view_of(), off + 64u64) ?? 0u16
+    if name_len_bytes > 64u16 {
+        return .Err("Malformed directory entry (name length too large: ${name_len_bytes})")
+    }
+    if name_len_bytes % 2u16 != 0u16 {
+        return .Err("Malformed directory entry (odd name length: ${name_len_bytes})")
+    }
+    let name_len_chars: u64 = if name_len_bytes > 0u16 {
+        (name_len_bytes / 2u16).to_u64() - 1u64
+    } else {
+        0u64
+    }
+    let name_units: Vec<u16> = []
+    let n: u64 = 0u64
+    while n < name_len_chars && n < 32u64 {
+        name_units.push(units[n])
+        n = n + 1u64
+    }
+    let name_res: Result<str, std.Malformed> = try {
+        .Ok(std.utf16.utf16_to_utf8_strict(name_units.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    let mut_name: str = match name_res {
+        .Ok(s) => s,
+        .Err(_) => return .Err("Malformed directory entry (name not valid UTF-16)"),
+    }
+    let obj_type: u8 = data[off + 66u64]
+    if obj_type != 0u8 && obj_type != 1u8 && obj_type != 2u8 && obj_type != 5u8 {
+        return .Err("Malformed directory entry (invalid object type: ${obj_type})")
+    }
+    if obj_type == 5u8 {
+        mut_name = "Root Entry"
+    } else {
+        let name_u16: Vec<u16> = std.utf16.utf8_to_utf16(mut_name)
+        if name_u16.len() > 31u64 {
+            return .Err("Object name cannot be more than 31 UTF-16 code units (was ${name_u16.len()})")
+        }
+        if mut_name.contains("/") || mut_name.contains("\\") || mut_name.contains(":") || mut_name.contains("!") {
+            return .Err("Object name cannot contain /, \\, : or !")
+        }
+    }
+    let color: u8 = data[off + 67u64]
+    if color != 0u8 && color != 1u8 {
+        return .Err("Malformed directory entry (invalid color: ${color})")
+    }
+    let left: u32 = get_u32(data.view_of(), off + 68u64) ?? 0u32
+    if left != NO_STREAM && left > MAX_REGULAR_STREAM_ID {
+        return .Err("Malformed directory entry (invalid left sibling: ${left})")
+    }
+    let right: u32 = get_u32(data.view_of(), off + 72u64) ?? 0u32
+    if right != NO_STREAM && right > MAX_REGULAR_STREAM_ID {
+        return .Err("Malformed directory entry (invalid right sibling: ${right})")
+    }
+    let child: u32 = get_u32(data.view_of(), off + 76u64) ?? 0u32
+    if child != NO_STREAM {
+        if obj_type == 2u8 {
+            return .Err("Malformed directory entry (non-empty stream child: ${child})")
+        }
+        if child > MAX_REGULAR_STREAM_ID {
+            return .Err("Malformed directory entry (invalid child: ${child})")
+        }
+    }
+    let start_sector: u32 = get_u32(data.view_of(), off + 116u64) ?? 0u32
+    let stream_len: u64 = get_u64(data.view_of(), off + 120u64) ?? 0u64
+    if version == 3u32 {
+        stream_len = stream_len & 4294967295u64
+    }
+    if obj_type == 1u8 {
+        stream_len = 0u64
+    }
+    .Ok(DirEntry {
+        name: mut_name,
+        obj_type,
+        color,
+        left,
+        right,
+        child,
+        start_sector,
+        stream_len,
+    })
+}
+
+fn collect_chain(fat: Vec<u32>, start: u32, limit: u64) -> Result<Vec<u32>, str> {
+    let ids: Vec<u32> = []
+    let cur: u32 = start
+    let first: u32 = start
+    while cur != END_OF_CHAIN {
+        if cur.to_u64() >= fat.len() {
+            return .Err("Found reference to sector ${cur}, but FAT has only ${fat.len()} entries")
+        }
+        ids.push(cur)
+        let next: u32 = fat[cur.to_u64()]
+        if next != END_OF_CHAIN && (next > MAX_REGULAR_SECTOR || next.to_u64() >= fat.len()) {
+            return .Err("next_id (${next}) is invalid")
+        }
+        if next == first {
+            return .Err("Chain contained duplicate sector id ${next}")
+        }
+        cur = next
+        if ids.len() > limit {
+            return .Err("Chain contained duplicate sector id ${cur}")
+        }
+    }
+    .Ok(ids)
+}
+
+fn collect_mini_chain(minifat: Vec<u32>, start: u32) -> Result<Vec<u32>, str> {
+    let ids: Vec<u32> = []
+    let cur: u32 = start
+    let first: u32 = start
+    while cur != END_OF_CHAIN {
+        if cur.to_u64() >= minifat.len() {
+            return .Err("Found reference to mini sector ${cur}, but MiniFAT has only ${minifat.len()} entries")
+        }
+        ids.push(cur)
+        let next: u32 = minifat[cur.to_u64()]
+        if next != END_OF_CHAIN && (next > MAX_REGULAR_SECTOR || next.to_u64() >= minifat.len()) {
+            return .Err("next_id (${next}) is invalid")
+        }
+        if next == first {
+            return .Err("Minichain contained duplicate sector id ${next}")
+        }
+        cur = next
+        if ids.len() > minifat.len() + 1u64 {
+            return .Err("Minichain contained duplicate sector id ${cur}")
+        }
+    }
+    .Ok(ids)
+}
+
+pub fn CompoundFile.open(move data: Vec<u8>) -> Result<CompoundFile, str> {
+    let len: u64 = data.len()
+    if len < 512u64 {
+        return .Err("Invalid CFB file (${len} bytes is too small)")
+    }
+    let magic: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
+    let m: u64 = 0u64
+    while m < 8u64 {
+        if data[m] != magic[m] {
+            return .Err("Invalid CFB file (wrong magic number)")
+        }
+        m = m + 1u64
+    }
+    let byte_order: u16 = get_u16(data.view_of(), 28u64) ?? 0u16
+    if byte_order != 65534u16 {
+        return .Err("Invalid CFB byte order mark (expected 0xFFFE, found 0x${hex8(byte_order.to_u32())})")
+    }
+    let version: u32 = (get_u16(data.view_of(), 26u64) ?? 0u16).to_u32()
+    if version != 3u32 && version != 4u32 {
+        return .Err("CFB version ${version} is not supported")
+    }
+    let sector_shift: u16 = get_u16(data.view_of(), 30u64) ?? 0u16
+    let want_shift: u16 = if version == 4u32 { 12u16 } else { 9u16 }
+    if sector_shift != want_shift {
+        return .Err("Incorrect sector shift for CFB version ${version} (expected ${want_shift}, found ${sector_shift})")
+    }
+    let mini_shift: u16 = get_u16(data.view_of(), 32u64) ?? 0u16
+    if mini_shift != 6u16 {
+        return .Err("Incorrect mini sector shift (expected 6, found ${mini_shift})")
+    }
+    let sector_len: u64 = 1u64 << sector_shift.to_u64()
+    if len > (MAX_REGULAR_SECTOR.to_u64() + 1u64) * sector_len {
+        return .Err("Invalid CFB file (${len} bytes is too large)")
+    }
+    if len < sector_len {
+        return .Err("Invalid CFB file (length of ${len} < sector length of ${sector_len})")
+    }
+    let num_sectors: u64 = (len + sector_len - 1u64) / sector_len - 1u64
+    let num_fat: u32 = get_u32(data.view_of(), 44u64) ?? 0u32
+    let first_dir: u32 = get_u32(data.view_of(), 48u64) ?? 0u32
+    let cutoff: u32 = get_u32(data.view_of(), 56u64) ?? 0u32
+    if cutoff != 4096u32 {
+        return .Err("Incorrect mini stream cutoff (expected 4096, found ${cutoff})")
+    }
+    let first_minifat: u32 = get_u32(data.view_of(), 60u64) ?? 0u32
+    let first_difat_raw: u32 = get_u32(data.view_of(), 68u64) ?? 0u32
+    let first_difat: u32 = if first_difat_raw == FREE_SECTOR { END_OF_CHAIN } else { first_difat_raw }
+
+    let difat: Vec<u32> = []
+    let d: u64 = 0u64
+    while d < 109u64 {
+        let next: u32 = get_u32(data.view_of(), 76u64 + d * 4u64) ?? FREE_SECTOR
+        if next == FREE_SECTOR {
+            break
+        }
+        if next > MAX_REGULAR_SECTOR {
+            return .Err("Initial DIFAT array refers to invalid sector index 0x${hex8(next)}")
+        }
+        difat.push(next)
+        d = d + 1u64
+    }
+
+    let difat_sector_ids: Vec<u32> = []
+    let seen_difat: Set<u32> = Set.new<u32>()
+    let cur_difat: u32 = first_difat
+    while cur_difat != END_OF_CHAIN && cur_difat != FREE_SECTOR {
+        if cur_difat > MAX_REGULAR_SECTOR {
+            return .Err("DIFAT chain includes invalid sector index ${cur_difat}")
+        }
+        if cur_difat.to_u64() >= num_sectors {
+            return .Err("DIFAT chain includes sector index ${cur_difat}, but sector count is only ${num_sectors}")
+        }
+        if seen_difat.contains(cur_difat) {
+            return .Err("DIFAT chain includes duplicate sector index ${cur_difat}")
+        }
+        seen_difat.insert(cur_difat)
+        difat_sector_ids.push(cur_difat)
+        let base: u64 = (cur_difat.to_u64() + 1u64) * sector_len
+        let count: u64 = sector_len / 4u64 - 1u64
+        let k: u64 = 0u64
+        while k < count {
+            let next: u32 = read_u32_at(data.clone(), base + k * 4u64)?
+            if next != FREE_SECTOR && next > MAX_REGULAR_SECTOR {
+                return .Err("DIFAT refers to invalid sector index ${next}")
+            }
+            difat.push(next)
+            k = k + 1u64
+        }
+        cur_difat = read_u32_at(data.clone(), base + sector_len - 4u64)?
+    }
+
+    while difat.len() > 109u64 && difat.len() > num_fat.to_u64() && difat[difat.len() - 1u64] == 0u32 {
+        let _ = difat.pop() ?? 0u32
+    }
+    while !difat.is_empty() && difat[difat.len() - 1u64] == FREE_SECTOR {
+        let _ = difat.pop() ?? 0u32
+    }
+
+    let fat: Vec<u32> = []
+    for sector_index in difat {
+        if sector_index.to_u64() >= num_sectors {
+            return .Err("DIFAT refers to sector ${sector_index}, but sector count is only ${num_sectors}")
+        }
+        let base: u64 = (sector_index.to_u64() + 1u64) * sector_len
+        let count: u64 = sector_len / 4u64
+        let k: u64 = 0u64
+        while k < count {
+            let v: u32 = read_u32_at(data.clone(), base + k * 4u64)?
+            fat.push(v)
+            k = k + 1u64
+        }
+    }
+    while fat.len() > num_sectors {
+        let last: u32 = fat[fat.len() - 1u64]
+        if last == 0u32 || last == DIFAT_SECTOR || last == FAT_SECTOR || last == FREE_SECTOR {
+            let _ = fat.pop() ?? 0u32
+        } else {
+            break
+        }
+    }
+    while fat.len() > num_sectors && fat[fat.len() - 1u64] == FREE_SECTOR {
+        let _ = fat.pop() ?? 0u32
+    }
+    while fat.len() < num_sectors {
+        fat.push(FREE_SECTOR)
+    }
+
+    if fat.len() > num_sectors {
+        return .Err("Malformed FAT (FAT has ${fat.len()} entries, but file has only ${num_sectors} sectors)")
+    }
+    for ds in difat_sector_ids {
+        if ds.to_u64() >= fat.len() {
+            return .Err("Malformed FAT (FAT has ${fat.len()} entries, but DIFAT lists ${ds} as a DIFAT sector)")
+        }
+        fat[ds.to_u64()] = DIFAT_SECTOR
+    }
+    for fs in difat {
+        if fs.to_u64() >= fat.len() {
+            return .Err("Malformed FAT (FAT has ${fat.len()} entries, but DIFAT lists ${fs} as a FAT sector)")
+        }
+        fat[fs.to_u64()] = FAT_SECTOR
+    }
+    let pointees: Set<u32> = Set.new<u32>()
+    let fi: u64 = 0u64
+    while fi < fat.len() {
+        let to: u32 = fat[fi]
+        if to <= MAX_REGULAR_SECTOR {
+            if to.to_u64() >= fat.len() {
+                return .Err("Malformed FAT (FAT has ${fat.len()} entries, but sector ${fi} points to ${to})")
+            }
+            if pointees.contains(to) {
+                return .Err("Malformed FAT (sector ${to} pointed to twice)")
+            }
+            pointees.insert(to)
+        } else if to == INVALID_SECTOR {
+            return .Err("Malformed FAT (0x${hex8(to)} is not a valid FAT entry)")
+        }
+        fi = fi + 1u64
+    }
+
+    let entries: Vec<DirEntry> = []
+    let seen_dir: Set<u32> = Set.new<u32>()
+    let cur_dir: u32 = first_dir
+    let per_sector: u64 = if version == 4u32 { 16u64 } else { 4u64 }
+    while cur_dir != END_OF_CHAIN {
+        if cur_dir > MAX_REGULAR_SECTOR {
+            return .Err("Directory chain includes invalid sector index ${cur_dir}")
+        }
+        if cur_dir.to_u64() >= num_sectors {
+            return .Err("Directory chain includes sector index ${cur_dir}, but sector count is only ${num_sectors}")
+        }
+        if seen_dir.contains(cur_dir) {
+            return .Err("Directory chain includes duplicate sector index ${cur_dir}")
+        }
+        seen_dir.insert(cur_dir)
+        let base: u64 = (cur_dir.to_u64() + 1u64) * sector_len
+        let e: u64 = 0u64
+        while e < per_sector {
+            let entry: DirEntry = parse_dir_entry(data.clone(), base + e * 128u64, version)?
+            entries.push(entry)
+            e = e + 1u64
+        }
+        if cur_dir.to_u64() >= fat.len() {
+            return .Err("Found reference to sector ${cur_dir}, but FAT has only ${fat.len()} entries")
+        }
+        let next: u32 = fat[cur_dir.to_u64()]
+        if next != END_OF_CHAIN && (next > MAX_REGULAR_SECTOR || next.to_u64() >= fat.len()) {
+            return .Err("next_id (${next}) is invalid")
+        }
+        cur_dir = next
+    }
+
+    if entries.is_empty() {
+        return .Err("Malformed directory (root entry is missing)")
+    }
+    if entries[0].stream_len % MINI_SECTOR_LEN != 0u64 {
+        return .Err("Malformed directory (root stream len is ${entries[0].stream_len}, but should be multiple of 64)")
+    }
+    let visited: Set<u32> = Set.new<u32>()
+    let stack: Vec<(u32, bool)> = [(0u32, false)]
+    while !stack.is_empty() {
+        let top: (u32, bool) = stack.pop() ?? (0u32, false)
+        let sid: u32 = top.0
+        let parent_is_red: bool = top.1
+        if visited.contains(sid) {
+            return .Err("Malformed directory (loop in tree)")
+        }
+        visited.insert(sid)
+        let de: DirEntry = entries[sid.to_u64()].clone()
+        if sid == 0u32 {
+            if de.obj_type != 5u8 {
+                return .Err("Malformed directory (root entry has object type ${de.obj_type})")
+            }
+        } else if de.obj_type != 1u8 && de.obj_type != 2u8 {
+            return .Err("Malformed directory (non-root entry with object type ${de.obj_type})")
+        }
+        let node_is_red: bool = de.color == 0u8
+        if de.left != NO_STREAM {
+            if de.left.to_u64() >= entries.len() {
+                return .Err("Malformed directory (left sibling index is ${de.left}, but directory entry count is ${entries.len()})")
+            }
+            let le: DirEntry = entries[de.left.to_u64()].clone()
+            if compare_names(le.name, de.name) != -1i32 {
+                return .Err("Malformed directory (name ordering, \"${de.name}\" vs \"${le.name}\")")
+            }
+            stack.push((de.left, node_is_red))
+        }
+        if de.right != NO_STREAM {
+            if de.right.to_u64() >= entries.len() {
+                return .Err("Malformed directory (right sibling index is ${de.right}, but directory entry count is ${entries.len()})")
+            }
+            let re: DirEntry = entries[de.right.to_u64()].clone()
+            if compare_names(de.name, re.name) != -1i32 {
+                return .Err("Malformed directory (name ordering, \"${de.name}\" vs \"${re.name}\")")
+            }
+            stack.push((de.right, node_is_red))
+        }
+        if de.child != NO_STREAM {
+            if de.child.to_u64() >= entries.len() {
+                return .Err("Malformed directory (child index is ${de.child}, but directory entry count is ${entries.len()})")
+            }
+            stack.push((de.child, false))
+        }
+    }
+
+    let minifat: Vec<u32> = []
+    let mf_ids: Vec<u32> = collect_chain(fat.clone(), first_minifat, num_sectors + 2u64)?
+    for sid in mf_ids {
+        let base: u64 = (sid.to_u64() + 1u64) * sector_len
+        let count: u64 = sector_len / 4u64
+        let k: u64 = 0u64
+        while k < count {
+            let v: u32 = read_u32_at(data.clone(), base + k * 4u64)?
+            minifat.push(v)
+            k = k + 1u64
+        }
+    }
+    while !minifat.is_empty() && minifat[minifat.len() - 1u64] == FREE_SECTOR {
+        let _ = minifat.pop() ?? 0u32
+    }
+    let root_mini: u64 = entries[0].stream_len / MINI_SECTOR_LEN
+    while minifat.len() > root_mini {
+        let _ = minifat.pop() ?? 0u32
+    }
+    let mini_pointees: Set<u32> = Set.new<u32>()
+    let mi: u64 = 0u64
+    while mi < minifat.len() {
+        let to: u32 = minifat[mi]
+        if to <= MAX_REGULAR_SECTOR {
+            if to.to_u64() >= minifat.len() {
+                return .Err("Malformed MiniFAT (MiniFAT has ${minifat.len()} entries, but mini sector ${mi} points to ${to})")
+            }
+            if mini_pointees.contains(to) {
+                return .Err("Malformed MiniFAT (mini sector ${to} pointed to twice)")
+            }
+            mini_pointees.insert(to)
+        }
+        mi = mi + 1u64
+    }
+
+    let root_start: u32 = entries[0].start_sector
+    let root_len: u64 = entries[0].stream_len
+    .Ok(CompoundFile {
+        data,
+        sector_len,
+        num_sectors,
+        fat,
+        minifat,
+        entries,
+        root_start,
+        root_len,
+    })
+}
+
+fn find_stream_id(ole: CompoundFile, name: str) -> Option<u32> {
+    if ole.entries.is_empty() {
+        return .None
+    }
+    let sid: u32 = ole.entries[0].child
+    let guard: u64 = 0u64
+    while sid != NO_STREAM {
+        if sid.to_u64() >= ole.entries.len() {
+            return .None
+        }
+        let de: DirEntry = ole.entries[sid.to_u64()].clone()
+        let ord: i32 = compare_names(name, de.name)
+        if ord == 0i32 {
+            return .Some(sid)
+        }
+        if ord < 0i32 {
+            sid = de.left
+        } else {
+            sid = de.right
+        }
+        guard = guard + 1u64
+        if guard > ole.entries.len() + 1u64 {
+            return .None
+        }
+    }
+    .None
+}
+
+/// True when a stream or storage with this name exists in the root storage.
+pub fn CompoundFile.exists(ole: CompoundFile, name: str) -> bool {
+    match find_stream_id(ole, name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Names of the entries directly under the root storage.
+pub fn CompoundFile.root_children(ole: CompoundFile) -> Vec<str> {
+    let out: Vec<str> = []
+    if ole.entries.is_empty() {
+        return out
+    }
+    let stack: Vec<u32> = []
+    let start: u32 = ole.entries[0].child
+    if start != NO_STREAM {
+        stack.push(start)
+    }
+    let guard: u64 = 0u64
+    while !stack.is_empty() {
+        let sid: u32 = stack.pop() ?? NO_STREAM
+        if sid == NO_STREAM || sid.to_u64() >= ole.entries.len() {
+            continue
+        }
+        let de: DirEntry = ole.entries[sid.to_u64()].clone()
+        out.push(de.name.clone())
+        if de.left != NO_STREAM {
+            stack.push(de.left)
+        }
+        if de.right != NO_STREAM {
+            stack.push(de.right)
+        }
+        guard = guard + 1u64
+        if guard > ole.entries.len() + 1u64 {
+            break
+        }
+    }
+    out
+}
+
+fn read_fat_chain(ole: CompoundFile, start: u32, want: u64) -> Result<Vec<u8>, str> {
+    let ids: Vec<u32> = collect_chain(ole.fat.clone(), start, ole.num_sectors + 2u64)?
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < ids.len() && out.len() < want {
+        let base: u64 = (ids[i].to_u64() + 1u64) * ole.sector_len
+        let remaining: u64 = want - out.len()
+        let take: u64 = if ole.sector_len < remaining { ole.sector_len } else { remaining }
+        if base + take > ole.data.len() {
+            return .Err("failed to fill whole buffer")
+        }
+        let k: u64 = 0u64
+        while k < take {
+            out.push(ole.data[base + k])
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    if out.len() < want {
+        return .Err("failed to fill whole buffer")
+    }
+    .Ok(out)
+}
+
+fn read_mini_chain(ole: CompoundFile, mini: Vec<u8>, start: u32, want: u64) -> Result<Vec<u8>, str> {
+    let ids: Vec<u32> = collect_mini_chain(ole.minifat.clone(), start)?
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < ids.len() && out.len() < want {
+        let base: u64 = ids[i].to_u64() * MINI_SECTOR_LEN
+        let remaining: u64 = want - out.len()
+        let take: u64 = if MINI_SECTOR_LEN < remaining { MINI_SECTOR_LEN } else { remaining }
+        if base + take > mini.len() {
+            return .Err("failed to fill whole buffer")
+        }
+        let k: u64 = 0u64
+        while k < take {
+            out.push(mini[base + k])
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    if out.len() < want {
+        return .Err("failed to fill whole buffer")
+    }
+    .Ok(out)
+}
+
+/// Read a named stream from an OLE2 compound file. A missing stream is
+/// `MissingPart`; the read is hard-capped at `MAX_ENTRY_BYTES` so a corrupt
+/// sector chain cannot expand without bound.
+pub fn read_ole_stream(
+    ole: CompoundFile,
+    name: str,
+) -> Result<Vec<u8>, anydoc.error.ConvertError> {
+    let sid: u32 = match find_stream_id(ole, name) {
+        .Some(id) => id,
+        .None => return .Err(anydoc.error.ConvertError.MissingPart { part: name.clone() }),
+    }
+    let de: DirEntry = ole.entries[sid.to_u64()].clone()
+    if de.obj_type != 2u8 {
+        return .Err(anydoc.error.ConvertError.MissingPart { part: name.clone() })
+    }
+    let stream_len: u64 = de.stream_len
+    let cap: u64 = anydoc.package.limits.MAX_ENTRY_BYTES + 1u64
+    let want: u64 = if stream_len < cap { stream_len } else { cap }
+    let res: Result<Vec<u8>, str> = if stream_len < MINI_STREAM_CUTOFF {
+        let root_res: Result<Vec<u8>, str> = read_fat_chain(ole, ole.root_start, ole.root_len)
+        match root_res {
+            .Ok(mini) => read_mini_chain(ole, mini, de.start_sector, want),
+            .Err(e) => .Err(e),
+        }
+    } else {
+        read_fat_chain(ole, de.start_sector, want)
+    }
+    let bytes: Vec<u8> = match res {
+        .Ok(b) => b,
+        .Err(e) => return .Err(anydoc.error.ConvertError.Malformed {
+            part: .Some(name.clone()),
+            detail: "unreadable stream: ${e}",
+        }),
+    }
+    if bytes.len() > anydoc.package.limits.MAX_ENTRY_BYTES {
+        return .Err(anydoc.error.ConvertError.ResourceLimit {
+            limit: "max_entry_bytes",
+            detail: "${name} stream exceeds the read cap",
+        })
+    }
+    .Ok(bytes)
+}
