@@ -1,0 +1,260 @@
+namespace anydoc.formats.pptx.cascade
+
+// PresentationML text-property cascade: run properties resolve through
+// paragraph `pPr` -> shape `lstStyle` -> layout placeholder -> master
+// placeholder / `txStyles` -> presentation `defaultTextStyle`, with
+// explicit-off states honored at every layer.
+
+pub const LEVELS: u64 = 9u64
+
+/// The punctuation an `ST_TextAutoNumberScheme` wraps around the ordinal.
+@derive(Copy, Eq)
+pub enum NumWrap {
+    Period
+    ParenR
+    ParenBoth
+    Plain
+}
+
+pub fn NumWrap.label(w: NumWrap, marker: anydoc.model.MarkerKind, n: u64) -> Option<str> {
+    match w {
+        NumWrap.Period => .None,
+        NumWrap.ParenR => .Some("${marker.ordinal(n)})"),
+        NumWrap.ParenBoth => .Some("(${marker.ordinal(n)})"),
+        NumWrap.Plain => .Some(marker.ordinal(n)),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Bullet {
+    /// Not specified at this layer; inherit from the next one.
+    Inherit
+    /// Explicitly no bullet (`a:buNone`).
+    None
+    /// Character bullet (`a:buChar`).
+    Char
+    /// Auto-numbered (`a:buAutoNum`).
+    AutoNum { marker: anydoc.model.MarkerKind, start: u64, wrap: NumWrap }
+}
+
+@derive(Copy)
+pub struct TextProps {
+    pub delta: anydoc.shared.delta.StyleDelta
+    pub bullet: Bullet
+}
+
+pub fn TextProps.default() -> TextProps {
+    TextProps { delta: anydoc.shared.delta.StyleDelta.empty(), bullet: Bullet.Inherit }
+}
+
+/// Overlay `over` on `self`: explicit values win, `Inherit` falls through.
+pub fn TextProps.merge(base: TextProps, over: TextProps) -> TextProps {
+    let bullet: Bullet = if over.bullet == Bullet.Inherit { base.bullet } else { over.bullet }
+    TextProps { delta: base.delta.merge(over.delta), bullet }
+}
+
+/// Per-level text properties from a `lstStyle`-shaped element
+/// (`a:lvl1pPr`..`a:lvl9pPr` children).
+pub struct LevelStyle {
+    levels: Vec<TextProps>
+}
+
+pub fn LevelStyle.default() -> LevelStyle {
+    let levels: Vec<TextProps> = []
+    let i: u64 = 0u64
+    while i < LEVELS {
+        levels.push(TextProps.default())
+        i = i + 1u64
+    }
+    LevelStyle { levels }
+}
+
+pub fn LevelStyle.level(s: LevelStyle, lvl: u64) -> TextProps {
+    let idx: u64 = if lvl < LEVELS - 1u64 { lvl } else { LEVELS - 1u64 }
+    s.levels[idx]
+}
+
+pub fn parse_level_styles(dom: anydoc.package.xml.Dom, elem: Option<u64>) -> LevelStyle {
+    let out: LevelStyle = LevelStyle.default()
+    let eid: u64 = match elem {
+        .Some(e) => e,
+        .None => return out,
+    }
+    let i: u64 = 0u64
+    while i < LEVELS {
+        let name: str = "lvl${i + 1u64}pPr"
+        for c in dom.child_elems(eid) {
+            if dom.is(c, anydoc.package.xml.NS_A, name) {
+                out.levels[i] = paragraph_props(dom, c)
+                break
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Properties carried by one `pPr`-shaped element (direct paragraph
+/// properties or one `lvlNpPr` level).
+pub fn paragraph_props(dom: anydoc.package.xml.Dom, ppr: u64) -> TextProps {
+    let bullet: Bullet = match dom.find(ppr, anydoc.package.xml.NS_A, "buNone") {
+        .Some(_) => Bullet.None,
+        .None => match dom.find(ppr, anydoc.package.xml.NS_A, "buAutoNum") {
+            .Some(auto) => {
+                let scheme: str = match dom.attr(auto, anydoc.package.xml.NS_A, "type") {
+                    .Some(v) => v,
+                    .None => "",
+                }
+                let marker: anydoc.model.MarkerKind = if scheme.starts_with("alphaLc") {
+                    anydoc.model.MarkerKind.LowerAlpha
+                } else if scheme.starts_with("alphaUc") {
+                    anydoc.model.MarkerKind.UpperAlpha
+                } else if scheme.starts_with("romanLc") {
+                    anydoc.model.MarkerKind.LowerRoman
+                } else if scheme.starts_with("romanUc") {
+                    anydoc.model.MarkerKind.UpperRoman
+                } else {
+                    anydoc.model.MarkerKind.Decimal
+                }
+                let wrap: NumWrap = if scheme.ends_with("ParenBoth") {
+                    NumWrap.ParenBoth
+                } else if scheme.ends_with("ParenR") {
+                    NumWrap.ParenR
+                } else if scheme.ends_with("Plain") {
+                    NumWrap.Plain
+                } else {
+                    NumWrap.Period
+                }
+                // ST_TextBulletStartAtNum: 1..=32767; untrusted values are
+                // clamped so counters can never overflow.
+                let start: u64 = match dom.attr(auto, anydoc.package.xml.NS_A, "startAt") {
+                    .Some(v) => {
+                        let parsed: Option<i64> = try { .Some(std.num.parse_i64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                        match parsed {
+                            .Some(n) => {
+                                if n < 1i64 {
+                                    1u64
+                                } else if n > 32767i64 {
+                                    32767u64
+                                } else {
+                                    n.to_u64()
+                                }
+                            },
+                            .None => 1u64,
+                        }
+                    },
+                    .None => 1u64,
+                }
+                Bullet.AutoNum { marker, start, wrap }
+            },
+            .None => match dom.find(ppr, anydoc.package.xml.NS_A, "buChar") {
+                .Some(_) => Bullet.Char,
+                .None => Bullet.Inherit,
+            },
+        },
+    }
+    let delta: anydoc.shared.delta.StyleDelta = match dom.find(ppr, anydoc.package.xml.NS_A, "defRPr") {
+        .Some(rpr) => rpr_delta(dom, rpr),
+        .None => anydoc.shared.delta.StyleDelta.empty(),
+    }
+    TextProps { delta, bullet }
+}
+
+fn on_off(dom: anydoc.package.xml.Dom, rpr: u64, name: str) -> Option<bool> {
+    match dom.attr(rpr, anydoc.package.xml.NS_A, name) {
+        .Some(v) => .Some(v == "1" || v == "true" || v == "on"),
+        .None => .None,
+    }
+}
+
+/// Delta from an `a:rPr`/`a:defRPr` element's attributes.
+pub fn rpr_delta(dom: anydoc.package.xml.Dom, rpr: u64) -> anydoc.shared.delta.StyleDelta {
+    let strike: Option<bool> = match dom.attr(rpr, anydoc.package.xml.NS_A, "strike") {
+        .Some(v) => .Some(v == "sngStrike" || v == "dblStrike"),
+        .None => .None,
+    }
+    anydoc.shared.delta.StyleDelta {
+        bold: on_off(dom, rpr, "b"),
+        italic: on_off(dom, rpr, "i"),
+        strike,
+        code: .None,
+    }
+}
+
+/// A placeholder shape's identity and level styles inside a layout/master.
+pub struct Placeholder {
+    pub ph_type: str
+    pub idx: Option<str>
+    pub styles: LevelStyle
+}
+
+pub fn collect_placeholders(dom: anydoc.package.xml.Dom, sp_tree: u64) -> Vec<Placeholder> {
+    let out: Vec<Placeholder> = []
+    for sp in dom.descendants(sp_tree, anydoc.package.xml.NS_P, "sp") {
+        let ph: u64 = match dom.first_descendant(sp, anydoc.package.xml.NS_P, "ph") {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let lst: Option<u64> = match dom.find(sp, anydoc.package.xml.NS_P, "txBody") {
+            .Some(tx) => dom.find(tx, anydoc.package.xml.NS_A, "lstStyle"),
+            .None => .None,
+        }
+        let styles: LevelStyle = parse_level_styles(dom, lst)
+        let ph_type: str = match dom.attr(ph, anydoc.package.xml.NS_P, "type") {
+            .Some(v) => v,
+            .None => "body",
+        }
+        let idx: Option<str> = dom.attr(ph, anydoc.package.xml.NS_P, "idx")
+        out.push(Placeholder { ph_type, idx, styles })
+    }
+    out
+}
+
+/// Find the placeholder a shape inherits from: match by `idx` first, then by
+/// type (title variants unify).
+pub fn match_placeholder(
+    placeholders: Vec<Placeholder>,
+    ph_type: str,
+    idx: Option<str>,
+) -> Option<Placeholder> {
+    match idx {
+        .Some(want) => {
+            for p in placeholders {
+                match p.idx.clone() {
+                    .Some(pi) => {
+                        if pi == want {
+                            return .Some(p.clone())
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let class: TitleClass = title_class(ph_type)
+    for p in placeholders {
+        if title_class(p.ph_type) == class && (class == TitleClass.Title || p.ph_type == ph_type) {
+            return .Some(p.clone())
+        }
+    }
+    for p in placeholders {
+        if title_class(p.ph_type) == class {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum TitleClass {
+    Title
+    Body
+}
+
+pub fn title_class(ph_type: str) -> TitleClass {
+    match ph_type {
+        "title" | "ctrTitle" => TitleClass.Title,
+        _ => TitleClass.Body,
+    }
+}
