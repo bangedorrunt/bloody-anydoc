@@ -1,0 +1,227 @@
+namespace anydoc.formats.docx
+
+// OOXML WordprocessingML (.docx / .docm).
+//
+// Resolution pipeline: package parts -> style/numbering models ->
+// spec-order property resolution -> document model.
+
+
+fn has_ole_magic(bytes: Vec<u8>) -> bool {
+    if bytes.len() < 8u64 {
+        return false
+    }
+    let magic: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if bytes[i] != magic[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    if has_ole_magic(bytes) {
+        let probe: Option<anydoc.error.ConvertError> =
+            anydoc.package.archive.probe_ole(bytes)
+        match probe {
+            .Some(e) => return .Err(e),
+            .None => {},
+        }
+    }
+    let pkg: anydoc.package.archive.Package = match anydoc.package.archive.Package.open(bytes) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(normalize_open_error(e)),
+    }
+
+    // OPC part discovery: the main part comes from the package-level
+    // officeDocument relationship; its own parts (styles, numbering, notes)
+    // from the main part's typed relationships. Conventional paths are the
+    // fallback for packages with missing or unusable rels.
+    let root_rels: anydoc.package.relationships.Relationships =
+        anydoc.package.relationships.read_rels(mut pkg, "_rels/.rels")?
+    let main_part: str = match root_rels.first_of_type(
+        anydoc.package.relationships.REL_OFFICE_DOCUMENT,
+    ) {
+        .Some(rel) => match anydoc.package.path.resolve("", rel.target) {
+            .Ok(t) => t.path,
+            .Err(_) => "word/document.xml",
+        },
+        .None => "word/document.xml",
+    }
+    let doc_rels: anydoc.package.relationships.Relationships = anydoc.package.relationships.read_rels(
+        mut pkg,
+        anydoc.package.relationships.rels_part_for(main_part),
+    )?
+
+    let styles_part: str = typed_part_path(
+        doc_rels,
+        main_part,
+        anydoc.package.relationships.REL_STYLES,
+        "styles.xml",
+    )
+    let styles_tree: Option<anydoc.package.xml.Dom> = pkg.optional_xml_part(styles_part)?
+    let styles: anydoc.formats.docx.styles.Styles = match styles_tree {
+        .Some(tree) => {
+            let root_opt: Option<u64> = tree.find(0u64, anydoc.package.xml.NS_W, "styles")
+            match root_opt {
+                .Some(root) => anydoc.formats.docx.styles.Styles.parse(move tree, root),
+                .None => anydoc.formats.docx.styles.Styles.empty(),
+            }
+        },
+        .None => anydoc.formats.docx.styles.Styles.empty(),
+    }
+
+    let numbering_part: str = typed_part_path(
+        doc_rels,
+        main_part,
+        anydoc.package.relationships.REL_NUMBERING,
+        "numbering.xml",
+    )
+    let numbering_tree: Option<anydoc.package.xml.Dom> = pkg.optional_xml_part(numbering_part)?
+    let numbering: anydoc.formats.docx.numbering.Numbering = match numbering_tree {
+        .Some(tree) => match tree.find(0u64, anydoc.package.xml.NS_W, "numbering") {
+            .Some(root) => anydoc.formats.docx.numbering.parse(
+                tree,
+                root,
+                { style_id => styles.direct_num_id(style_id) },
+            )?,
+            .None => anydoc.formats.docx.numbering.Numbering.empty(),
+        },
+        .None => anydoc.formats.docx.numbering.Numbering.empty(),
+    }
+
+    let doc_tree: anydoc.package.xml.Dom = pkg.required_xml_part(main_part)?
+    let body: u64 = match doc_tree.find(0u64, anydoc.package.xml.NS_W, "document") {
+        .Some(d) => match doc_tree.find(d, anydoc.package.xml.NS_W, "body") {
+            .Some(b) => b,
+            .None => return .Err(anydoc.error.malformed_part(main_part, "no document body")),
+        },
+        .None => return .Err(anydoc.error.malformed_part(main_part, "no document body")),
+    }
+
+    let footnotes_part: str = typed_part_path(
+        doc_rels,
+        main_part,
+        anydoc.package.relationships.REL_FOOTNOTES,
+        "footnotes.xml",
+    )
+    let endnotes_part: str = typed_part_path(
+        doc_rels,
+        main_part,
+        anydoc.package.relationships.REL_ENDNOTES,
+        "endnotes.xml",
+    )
+
+    let ctx: anydoc.formats.docx.content.Ctx = anydoc.formats.docx.content.Ctx {
+        pkg,
+        rels: doc_rels,
+        base_part: main_part.clone(),
+        styles,
+        numbering,
+        counters: anydoc.formats.docx.numbering.Counters.new(),
+        assets: anydoc.shared.assets.AssetSink.new(),
+    }
+    let blocks: Vec<anydoc.model.Block> = anydoc.formats.docx.content.parse_blocks(doc_tree, body, mut ctx)?
+
+    let notes: Vec<anydoc.model.Note> = []
+    let cases: [(str, str, str, str, anydoc.model.NoteKind); 2] = [
+        (footnotes_part, "footnotes", "footnote", "fn", anydoc.model.NoteKind.Footnote),
+        (endnotes_part, "endnotes", "endnote", "en", anydoc.model.NoteKind.Endnote),
+    ]
+    for c in cases {
+        let part: str = c.0.clone()
+        let root_name: str = c.1.clone()
+        let elem_name: str = c.2.clone()
+        let prefix: str = c.3.clone()
+        let kind: anydoc.model.NoteKind = c.4
+        let tree_opt: Option<anydoc.package.xml.Dom> = ctx.pkg.optional_xml_part(part)?
+        let tree: anydoc.package.xml.Dom = match tree_opt {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let root_opt: Option<u64> = tree.find(0u64, anydoc.package.xml.NS_W, root_name)
+        let root: u64 = match root_opt {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let note_rels: anydoc.package.relationships.Relationships = anydoc.package.relationships.read_rels(
+            mut ctx.pkg,
+            anydoc.package.relationships.rels_part_for(part),
+        )?
+        let old_rels: anydoc.package.relationships.Relationships = ctx.rels.clone()
+        let old_base: str = ctx.base_part.clone()
+        ctx.rels = note_rels
+        ctx.base_part = part.clone()
+        for note in tree.find_all(root, anydoc.package.xml.NS_W, elem_name) {
+            let skip: bool = match tree.attr(note, anydoc.package.xml.NS_W, "type") {
+                .Some(t) => {
+                    t == "separator"
+                        || t == "continuationSeparator"
+                        || t == "continuationNotice"
+                },
+                .None => false,
+            }
+            if skip {
+                continue
+            }
+            let id: str = match tree.attr(note, anydoc.package.xml.NS_W, "id") {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let note_blocks: Vec<anydoc.model.Block> =
+                anydoc.formats.docx.content.parse_blocks(tree, note, mut ctx)?
+            notes.push(anydoc.model.Note { id: "${prefix}${id}", kind, blocks: note_blocks })
+        }
+        ctx.rels = old_rels
+        ctx.base_part = old_base
+    }
+
+    let assets: Vec<anydoc.model.Asset> = std.mem.take(mut ctx.assets.assets)
+    .Ok(anydoc.model.Document { blocks, notes, assets })
+}
+
+/// The shared zip layer reports its own error names; the reference maps a
+/// missing EOCD to the zip crate's message. Normalize that one case so DOCX
+/// error text matches the reference snapshots.
+fn normalize_open_error(e: anydoc.error.ConvertError) -> anydoc.error.ConvertError {
+    match e {
+        anydoc.error.ConvertError.Malformed { part, detail } => {
+            let p: Option<str> = part.clone()
+            let d: str = detail.clone()
+            if d == "not a readable zip archive: Error.Truncated"
+                || d == "not a readable zip archive: Error.Malformed"
+            {
+                anydoc.error.ConvertError.Malformed {
+                    part: p,
+                    detail: "not a readable zip archive: invalid Zip archive: Could not find EOCD",
+                }
+            } else {
+                anydoc.error.ConvertError.Malformed { part: p, detail: d }
+            }
+        },
+        _ => e.clone(),
+    }
+}
+
+/// Path of a typed related part, resolved against the main part; falls back
+/// to the conventional sibling name when the relationship is absent.
+fn typed_part_path(
+    rels: anydoc.package.relationships.Relationships,
+    base: str,
+    rel_type: str,
+    fallback: str,
+) -> str {
+    let reference: str = match rels.first_of_type(rel_type) {
+        .Some(rel) => rel.target,
+        .None => fallback.clone(),
+    }
+    match anydoc.package.path.resolve(base, reference) {
+        .Ok(target) => target.path,
+        .Err(_) => match anydoc.package.path.resolve(base, fallback) {
+            .Ok(t) => t.path,
+            .Err(_) => fallback.clone(),
+        },
+    }
+}
