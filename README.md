@@ -1,4 +1,4 @@
-# bloodyanydoc
+# bloody-anydoc
 
 A pure-Blood port of [firecrawl/anydoc](https://github.com/firecrawl/anydoc)
 v0.2.5 (MIT, pinned at `6feb6c2aedd69b97fa8af112ffeb187dcf79986e`): a fast
