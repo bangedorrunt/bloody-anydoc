@@ -1,0 +1,435 @@
+namespace anydoc.verify.style_model
+
+// Abstract state of the style-chain cascade protocol: up to two styles,
+// each with a parent and a tri-state delta for bold/italic (strike/code are
+// covered by the StyleDelta property tests). Resolution walks child-to-root,
+// child explicit values win, absent values default off, and a cycle
+// hard-fails.
+
+const NONE_PARENT: u8 = 3u8
+const ERROR: u8 = 255u8
+const MAX_STYLES: u8 = 2u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct StyleState {
+    pub len: u8
+    pub parents: [u8; 3]
+    pub bold: [u8; 3]
+    pub italic: [u8; 3]
+    pub resolved: u8
+    pub resolved_id: u8
+    pub cycle: bool
+    pub resolved_once: bool
+    pub ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum StyleAct {
+    Add { parent: u8, bold: u8, italic: u8 }
+    Resolve { id: u8 }
+}
+
+/// `bug` 0 honest; 1 parent wins over child; 2 cycles are not rejected;
+/// 3 parent is ignored; 4 absent defaults to on.
+@derive(Copy)
+pub struct StyleModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> StyleState {
+    StyleState {
+        len: 0u8,
+        parents: [3u8; 3],
+        bold: [0u8; 3],
+        italic: [0u8; 3],
+        resolved: 0u8,
+        resolved_id: 0u8,
+        cycle: false,
+        resolved_once: false,
+        ok: true,
+    }
+}
+
+fn action_name(a: StyleAct) -> str {
+    match a {
+        StyleAct.Add { parent, bold, italic } => "add p${parent} b${bold} i${italic}",
+        StyleAct.Resolve { id } => "resolve ${id}",
+    }
+}
+
+impl verify.Named<StyleAct> for StyleModel {
+    fn action_name(_m: Self, a: StyleAct) -> str { action_name(a) }
+}
+
+fn tri_value(v: u8) -> Option<bool> {
+    if v == 1u8 {
+        .Some(true)
+    } else if v == 2u8 {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+fn encode_style(bold: bool, italic: bool) -> u8 {
+    let v: u8 = 0u8
+    if bold { v = v | 1u8 }
+    if italic { v = v | 2u8 }
+    v
+}
+
+/// Reference resolution used by the invariant: child explicit values win,
+/// absent values default off, cycles are errors.
+fn reference_resolve(s: StyleState, id: u8) -> (u8, bool) {
+    let visited: [bool; 3] = [false; 3]
+    let chain: Vec<u8> = []
+    let cur: u8 = id
+    let done: bool = false
+    while !done {
+        if cur >= s.len {
+            break
+        }
+        if visited[cur] {
+            return (ERROR, true)
+        }
+        visited[cur] = true
+        chain.push(cur)
+        let p: u8 = s.parents[cur]
+        if p >= s.len {
+            break
+        }
+        cur = p
+    }
+    let b: bool = false
+    let it: bool = false
+    let bset: bool = false
+    let iset: bool = false
+    for idx in chain {
+        if !bset {
+            match tri_value(s.bold[idx]) {
+                .Some(v) => { b = v; bset = true },
+                .None => {},
+            }
+        }
+        if !iset {
+            match tri_value(s.italic[idx]) {
+                .Some(v) => { it = v; iset = true },
+                .None => {},
+            }
+        }
+    }
+    (encode_style(b, it), false)
+}
+
+fn model_resolve(m: StyleModel, s: StyleState, id: u8) -> (u8, bool) {
+    let visited: [bool; 3] = [false; 3]
+    let chain: Vec<u8> = []
+    let cur: u8 = id
+    let done: bool = false
+    while !done {
+        if cur >= s.len {
+            break
+        }
+        if visited[cur] {
+            if m.bug == 2u8 {
+                return (0u8, false)
+            }
+            return (ERROR, true)
+        }
+        visited[cur] = true
+        chain.push(cur)
+        let p: u8 = s.parents[cur]
+        if p >= s.len {
+            break
+        }
+        cur = p
+    }
+    let b: bool = m.bug == 4u8
+    let it: bool = m.bug == 4u8
+    let bset: bool = false
+    let iset: bool = false
+    if m.bug == 1u8 {
+        for idx in chain {
+            match tri_value(s.bold[idx]) {
+                .Some(v) => { b = v; bset = true },
+                .None => {},
+            }
+            match tri_value(s.italic[idx]) {
+                .Some(v) => { it = v; iset = true },
+                .None => {},
+            }
+        }
+    } else if m.bug == 3u8 {
+        if !chain.is_empty() {
+            let idx: u8 = chain[0]
+            match tri_value(s.bold[idx]) {
+                .Some(v) => { b = v; bset = true },
+                .None => {},
+            }
+            match tri_value(s.italic[idx]) {
+                .Some(v) => { it = v; iset = true },
+                .None => {},
+            }
+        }
+    } else {
+        for idx in chain {
+            if !bset {
+                match tri_value(s.bold[idx]) {
+                    .Some(v) => { b = v; bset = true },
+                    .None => {},
+                }
+            }
+            if !iset {
+                match tri_value(s.italic[idx]) {
+                    .Some(v) => { it = v; iset = true },
+                    .None => {},
+                }
+            }
+        }
+    }
+    (encode_style(b, it), false)
+}
+
+fn model_step(m: StyleModel, s: StyleState, a: StyleAct) -> Option<StyleState> {
+    match a {
+        StyleAct.Add { parent, bold, italic } => {
+            if s.len >= MAX_STYLES {
+                return .None
+            }
+            if parent > NONE_PARENT {
+                return .None
+            }
+            if bold > 2u8 || italic > 2u8 {
+                return .None
+            }
+            let idx: u8 = s.len
+            let parents: [u8; 3] = s.parents
+            let bolds: [u8; 3] = s.bold
+            let italics: [u8; 3] = s.italic
+            parents[idx] = parent
+            bolds[idx] = bold
+            italics[idx] = italic
+            .Some(StyleState {
+                len: s.len + 1u8,
+                parents,
+                bold: bolds,
+                italic: italics,
+                resolved: 0u8,
+                cycle: false,
+                resolved_once: false,
+                ..s
+            })
+        },
+        StyleAct.Resolve { id } => {
+            if id >= s.len {
+                return .None
+            }
+            let (resolved, cycle) = model_resolve(m, s, id)
+            .Some(StyleState { resolved, resolved_id: id, cycle, resolved_once: true, ..s })
+        },
+    }
+}
+
+fn model_check(s: StyleState, mut broken: Vec<verify.FailureId>) {
+    if !s.ok {
+        broken.push(verify.FailureId.invariant("style-invariant", verify.FailureKind.Custom("broken-style")))
+    }
+    if s.resolved_once {
+        let (want, want_cycle) = reference_resolve(s, s.resolved_id)
+        if want_cycle != s.cycle {
+            broken.push(verify.FailureId.invariant("cycle-rejected", verify.FailureKind.Custom("cycle-mismatch")))
+        }
+        if !want_cycle && s.resolved != want {
+            broken.push(verify.FailureId.invariant("child-precedence", verify.FailureKind.Custom("wrong-resolution")))
+        }
+        if s.cycle && s.resolved != ERROR {
+            broken.push(verify.FailureId.invariant("cycle-rejected", verify.FailureKind.Custom("cycle-not-rejected")))
+        }
+    }
+}
+
+impl verify.Model<StyleState, StyleAct> for StyleModel {
+    fn init(_m: Self, mut out: Vec<StyleState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: StyleState, mut out: Vec<StyleAct>) {
+        if s.len < MAX_STYLES {
+            let p: u64 = 0u64
+            while p <= 3u64 {
+                let parent: u8 = p.to_u8()
+                for b in 0..=2u8 {
+                    for it in 0..=2u8 {
+                        let a: StyleAct = StyleAct.Add { parent, bold: b, italic: it }
+                        match model_step(m, s, a) {
+                            .Some(_) => out.push(a),
+                            .None => {},
+                        }
+                    }
+                }
+                p = p + 1u64
+            }
+        }
+        let id: u8 = 0u8
+        while id < s.len {
+            let a: StyleAct = StyleAct.Resolve { id }
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+            id = id + 1u8
+        }
+    }
+
+    fn step(m: Self, s: StyleState, a: StyleAct) -> Option<StyleState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: StyleState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real StyleChains + StyleDelta
+// ---------------------------------------------------------------------------
+
+pub struct StyleSut {
+    pub chains: anydoc.shared.chain.StyleChains
+    pub defs: Vec<anydoc.shared.delta.StyleDelta>
+    pub parents: [u8; 3]
+    pub len: u8
+    pub resolved: u8
+    pub resolved_id: u8
+    pub cycle: bool
+    pub resolved_once: bool
+    pub bug: u8
+}
+
+pub fn new_sut() -> StyleSut {
+    StyleSut {
+        chains: anydoc.shared.chain.StyleChains.new(),
+        defs: [],
+        parents: [3u8; 3],
+        len: 0u8,
+        resolved: 0u8,
+        resolved_id: 0u8,
+        cycle: false,
+        resolved_once: false,
+        bug: 0u8,
+    }
+}
+
+fn delta_of(bold: u8, italic: u8) -> anydoc.shared.delta.StyleDelta {
+    anydoc.shared.delta.StyleDelta {
+        bold: tri_value(bold),
+        italic: tri_value(italic),
+        strike: .None,
+        code: .None,
+    }
+}
+
+fn encode_style_from(s: anydoc.model.Style) -> u8 {
+    encode_style(s.bold, s.italic)
+}
+
+impl verify.Sut<StyleState, StyleAct> for StyleSut {
+    fn reset(mut sut: Self) {
+        sut.chains = anydoc.shared.chain.StyleChains.new()
+        sut.defs = []
+        sut.parents = [3u8; 3]
+        sut.len = 0u8
+        sut.resolved = 0u8
+        sut.resolved_id = 0u8
+        sut.cycle = false
+        sut.resolved_once = false
+    }
+
+    fn apply(mut sut: Self, a: StyleAct) fails { verify.Refused } {
+        match a {
+            StyleAct.Add { parent, bold, italic } => {
+                if sut.len >= MAX_STYLES { fail verify.Refused {} }
+                if parent > NONE_PARENT { fail verify.Refused {} }
+                let id: str = "s${sut.len}"
+                let par: Option<str> = if parent == NONE_PARENT { .None } else { .Some("s${parent}") }
+                let def_idx: u64 = sut.defs.len()
+                sut.defs.push(delta_of(bold, italic))
+                sut.chains.insert(id, def_idx, par)
+                sut.parents[sut.len] = parent
+                sut.len = sut.len + 1u8
+                sut.resolved = 0u8
+                sut.cycle = false
+                sut.resolved_once = false
+            },
+            StyleAct.Resolve { id } => {
+                if id >= sut.len { fail verify.Refused {} }
+                let res: Result<Vec<u64>, anydoc.error.ConvertError> = sut.chains.walk("s${id}")
+                match res {
+                    .Err(_) => {
+                        if sut.bug == 2u8 {
+                            sut.resolved = 0u8
+                            sut.cycle = false
+                        } else {
+                            sut.resolved = ERROR
+                            sut.cycle = true
+                        }
+                    },
+                    .Ok(chain) => {
+                        let acc: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta.empty()
+                        if sut.bug == 1u8 {
+                            for def_id in chain {
+                                acc = acc.merge(sut.defs[def_id].clone())
+                            }
+                        } else if sut.bug == 3u8 {
+                            if !chain.is_empty() {
+                                acc = acc.merge(sut.defs[chain[0]].clone())
+                            }
+                        } else {
+                            let i: u64 = chain.len()
+                            while i > 0u64 {
+                                let def_id: u64 = chain[i - 1u64]
+                                acc = acc.merge(sut.defs[def_id].clone())
+                                i = i - 1u64
+                            }
+                        }
+                        sut.resolved = encode_style_from(acc.resolve())
+                        sut.cycle = false
+                    },
+                }
+                sut.resolved_id = id
+                sut.resolved_once = true
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> StyleState {
+        let bold: [u8; 3] = [0u8; 3]
+        let italic: [u8; 3] = [0u8; 3]
+        let i: u64 = 0u64
+        while i < sut.len.to_u64() {
+            let d: anydoc.shared.delta.StyleDelta = sut.defs[i].clone()
+            bold[i] = tri_code(d.bold)
+            italic[i] = tri_code(d.italic)
+            i = i + 1u64
+        }
+        StyleState {
+            len: sut.len,
+            parents: sut.parents,
+            bold,
+            italic,
+            resolved: sut.resolved,
+            resolved_id: sut.resolved_id,
+            cycle: sut.cycle,
+            resolved_once: sut.resolved_once,
+            ok: true,
+        }
+    }
+}
+
+fn tri_code(v: Option<bool>) -> u8 {
+    match v {
+        .Some(true) => 1u8,
+        .Some(false) => 2u8,
+        .None => 0u8,
+    }
+}

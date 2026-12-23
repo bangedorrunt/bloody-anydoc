@@ -1,0 +1,610 @@
+namespace anydoc.verify.list_model
+
+// Abstract state of the flat-list assembly protocol: up to four entries
+// (level 0/1, instance 0/1, marker decimal/bullet/lower-alpha, number 1..4)
+// folded into nested lists, splitting at identity/marker changes and
+// ordered-sequence discontinuities.
+
+const MAX_ENTRIES: u8 = 3u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct ListState {
+    pub len: u8
+    pub levels: [u8; 4]
+    pub instances: [u8; 4]
+    pub markers: [u8; 4]
+    pub numbers: [u8; 4]
+    pub flushed: bool
+    pub out_len: u8
+    pub out_marker: [u8; 4]
+    pub out_start: [u8; 4]
+    pub out_items: [u8; 4]
+    pub out_nested: [u8; 4]
+    pub ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ListAct {
+    Push { level: u8, instance: u8, marker: u8, number: u8 }
+    Flush
+}
+
+/// `bug` 0 honest; 1 no restart split; 2 no instance split; 3 no marker
+/// split; 4 drops nesting; 5 emits empty lists.
+@derive(Copy)
+pub struct ListModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> ListState {
+    ListState {
+        len: 0u8,
+        levels: [0u8; 4],
+        instances: [0u8; 4],
+        markers: [0u8; 4],
+        numbers: [0u8; 4],
+        flushed: false,
+        out_len: 0u8,
+        out_marker: [0u8; 4],
+        out_start: [0u8; 4],
+        out_items: [0u8; 4],
+        out_nested: [0u8; 4],
+        ok: true,
+    }
+}
+
+fn action_name(a: ListAct) -> str {
+    match a {
+        ListAct.Push { level, instance, marker, number } => "push l${level} i${instance} m${marker} n${number}",
+        ListAct.Flush => "flush",
+    }
+}
+
+impl verify.Named<ListAct> for ListModel {
+    fn action_name(_m: Self, a: ListAct) -> str { action_name(a) }
+}
+
+fn ordered(marker: u8) -> bool {
+    marker != 1u8
+}
+
+fn marker_code(m: anydoc.model.MarkerKind) -> u8 {
+    match m {
+        anydoc.model.MarkerKind.Bullet => 1u8,
+        anydoc.model.MarkerKind.Decimal => 0u8,
+        anydoc.model.MarkerKind.LowerAlpha => 2u8,
+        anydoc.model.MarkerKind.UpperAlpha => 3u8,
+        anydoc.model.MarkerKind.LowerRoman => 4u8,
+        anydoc.model.MarkerKind.UpperRoman => 5u8,
+    }
+}
+
+fn marker_of(code: u8) -> anydoc.model.MarkerKind {
+    match code {
+        1u8 => anydoc.model.MarkerKind.Bullet,
+        2u8 => anydoc.model.MarkerKind.LowerAlpha,
+        3u8 => anydoc.model.MarkerKind.UpperAlpha,
+        4u8 => anydoc.model.MarkerKind.LowerRoman,
+        5u8 => anydoc.model.MarkerKind.UpperRoman,
+        _ => anydoc.model.MarkerKind.Decimal,
+    }
+}
+
+/// Model of `build_lists` over the bounded entry arrays.
+fn model_build(m: ListModel, s: ListState) -> ListState {
+    let out_len: u8 = 0u8
+    let out_marker: [u8; 4] = [0u8; 4]
+    let out_start: [u8; 4] = [0u8; 4]
+    let out_items: [u8; 4] = [0u8; 4]
+    let out_nested: [u8; 4] = [0u8; 4]
+    if s.len == 0u8 {
+        return ListState { flushed: true, out_len: 0u8, out_marker, out_start, out_items, out_nested, ..s }
+    }
+    let min_lvl: u8 = s.levels[0]
+    let k: u64 = 0u64
+    while k < s.len.to_u64() {
+        if s.levels[k] < min_lvl {
+            min_lvl = s.levels[k]
+        }
+        k = k + 1u64
+    }
+    let has_cur: bool = false
+    let cur_marker: u8 = 0u8
+    let cur_start: u8 = 1u8
+    let cur_items: u8 = 0u8
+    let cur_nested: u8 = 0u8
+    let cur_instance: u8 = 0u8
+    let cur_last: u8 = 0u8
+    let i: u64 = 0u64
+    while i < s.len.to_u64() {
+        let level: u8 = s.levels[i]
+        if level <= min_lvl {
+            let instance: u8 = s.instances[i]
+            let marker: u8 = s.markers[i]
+            let number: u8 = s.numbers[i]
+            let split: bool = if !has_cur {
+                true
+            } else {
+                let key_diff: bool = cur_instance != instance || cur_marker != marker
+                let restart: bool = ordered(marker) && cur_last + 1u8 != number
+                if m.bug == 1u8 {
+                    key_diff
+                } else if m.bug == 2u8 {
+                    cur_marker != marker || restart
+                } else if m.bug == 3u8 {
+                    cur_instance != instance || restart
+                } else {
+                    key_diff || restart
+                }
+            }
+            if split {
+                if has_cur && (cur_items > 0u8 || m.bug == 5u8) {
+                    if out_len < 4u8 {
+                        out_marker[out_len] = cur_marker
+                        out_start[out_len] = cur_start
+                        out_items[out_len] = cur_items
+                        out_nested[out_len] = cur_nested
+                        out_len = out_len + 1u8
+                    }
+                }
+                cur_marker = marker
+                cur_start = if ordered(marker) { number } else { 1u8 }
+                cur_items = 0u8
+                cur_nested = 0u8
+                cur_instance = instance
+                cur_last = number
+                has_cur = true
+            }
+            cur_items = cur_items + 1u8
+            cur_last = number
+            i = i + 1u64
+        } else {
+            // Collect the sub-run and count its top-level lists.
+            let sub_start: u64 = i
+            while i < s.len.to_u64() && s.levels[i] > min_lvl {
+                i = i + 1u64
+            }
+            let sub_count: u8 = count_sublists(m, s, sub_start, i, min_lvl)
+            if sub_count == 0u8 {
+                continue
+            }
+            if !has_cur {
+                cur_marker = 1u8
+                cur_start = 1u8
+                cur_items = 0u8
+                cur_nested = 0u8
+                cur_instance = 255u8
+                cur_last = 0u8
+                has_cur = true
+            }
+            if cur_items == 0u8 {
+                cur_items = 1u8
+            }
+            if m.bug != 4u8 {
+                cur_nested = cur_nested + sub_count
+            }
+        }
+    }
+    if has_cur && (cur_items > 0u8 || m.bug == 5u8) {
+        if out_len < 4u8 {
+            out_marker[out_len] = cur_marker
+            out_start[out_len] = cur_start
+            out_items[out_len] = cur_items
+            out_nested[out_len] = cur_nested
+            out_len = out_len + 1u8
+        }
+    }
+    if m.bug == 5u8 && out_len < 4u8 {
+        out_marker[out_len] = 0u8
+        out_start[out_len] = 1u8
+        out_items[out_len] = 0u8
+        out_nested[out_len] = 0u8
+        out_len = out_len + 1u8
+    }
+    ListState { flushed: true, out_len, out_marker, out_start, out_items, out_nested, ..s }
+}
+
+/// Count the top-level lists a sub-run produces (entries all above min_lvl).
+fn count_sublists(m: ListModel, s: ListState, from: u64, to: u64, parent_lvl: u8) -> u8 {
+    if from >= to {
+        return 0u8
+    }
+    let min_lvl: u8 = s.levels[from]
+    let k: u64 = from
+    while k < to {
+        if s.levels[k] < min_lvl {
+            min_lvl = s.levels[k]
+        }
+        k = k + 1u64
+    }
+    let _ = parent_lvl;
+    let count: u8 = 0u8
+    let has_cur: bool = false
+    let cur_instance: u8 = 0u8
+    let cur_marker: u8 = 0u8
+    let cur_last: u8 = 0u8
+    let i: u64 = from
+    while i < to {
+        let level: u8 = s.levels[i]
+        if level <= min_lvl {
+            let instance: u8 = s.instances[i]
+            let marker: u8 = s.markers[i]
+            let number: u8 = s.numbers[i]
+            let split: bool = if !has_cur {
+                true
+            } else {
+                let key_diff: bool = cur_instance != instance || cur_marker != marker
+                let restart: bool = ordered(marker) && cur_last + 1u8 != number
+                if m.bug == 1u8 {
+                    key_diff
+                } else if m.bug == 2u8 {
+                    cur_marker != marker || restart
+                } else if m.bug == 3u8 {
+                    cur_instance != instance || restart
+                } else {
+                    key_diff || restart
+                }
+            }
+            if split {
+                count = count + 1u8
+                cur_instance = instance
+                cur_marker = marker
+                cur_last = number
+                has_cur = true
+            }
+            cur_last = number
+            i = i + 1u64
+        } else {
+            let sub_from: u64 = i
+            while i < to && s.levels[i] > min_lvl {
+                i = i + 1u64
+            }
+            let sub_count: u8 = count_sublists(m, s, sub_from, i, min_lvl)
+            if sub_count > 0u8 {
+                if !has_cur {
+                    count = count + 1u8
+                    cur_marker = 1u8
+                    cur_instance = 255u8
+                    cur_last = 0u8
+                    has_cur = true
+                }
+            }
+        }
+    }
+    count
+}
+
+fn model_step(m: ListModel, s: ListState, a: ListAct) -> Option<ListState> {
+    match a {
+        ListAct.Push { level, instance, marker, number } => {
+            if s.flushed || s.len >= MAX_ENTRIES {
+                return .None
+            }
+            if level > 1u8 || instance > 1u8 || marker > 1u8 || number < 1u8 || number > 2u8 {
+                return .None
+            }
+            let idx: u8 = s.len
+            let levels: [u8; 4] = s.levels
+            let instances: [u8; 4] = s.instances
+            let markers: [u8; 4] = s.markers
+            let numbers: [u8; 4] = s.numbers
+            levels[idx] = level
+            instances[idx] = instance
+            markers[idx] = marker
+            numbers[idx] = number
+            .Some(ListState { len: s.len + 1u8, levels, instances, markers, numbers, ..s })
+        },
+        ListAct.Flush => {
+            if s.flushed {
+                return .None
+            }
+            .Some(model_build(m, s))
+        },
+    }
+}
+
+fn model_check(s: ListState, mut broken: Vec<verify.FailureId>) {
+    if !s.ok {
+        broken.push(verify.FailureId.invariant("list-invariant", verify.FailureKind.Custom("broken-list")))
+    }
+    if s.flushed {
+        // Every emitted list has at least one item unless the bug emits empties.
+        let i: u8 = 0u8
+        while i < s.out_len {
+            if s.out_items[i] == 0u8 {
+                broken.push(verify.FailureId.invariant("non-empty-lists", verify.FailureKind.Custom("empty-list")))
+            }
+            i = i + 1u8
+        }
+        // Contiguous ordered entries with one identity produce one list.
+        let all_top: bool = true
+        let k: u64 = 0u64
+        while k < s.len.to_u64() {
+            if s.levels[k] != 0u8 {
+                all_top = false
+            }
+            k = k + 1u64
+        }
+        if all_top && s.len > 0u8 {
+            let same_key: bool = true
+            let contiguous: bool = true
+            let k2: u64 = 1u64
+            while k2 < s.len.to_u64() {
+                if s.instances[k2] != s.instances[0] || s.markers[k2] != s.markers[0] {
+                    same_key = false
+                }
+                if ordered(s.markers[k2]) && s.numbers[k2] != s.numbers[k2 - 1u64] + 1u8 {
+                    contiguous = false
+                }
+                k2 = k2 + 1u64
+            }
+            if same_key && contiguous && s.out_len != 1u8 {
+                broken.push(verify.FailureId.invariant("contiguous-one-list", verify.FailureKind.Custom("wrong-split")))
+            }
+            if !same_key && s.out_len < 2u8 {
+                broken.push(verify.FailureId.invariant("identity-splits", verify.FailureKind.Custom("missing-split")))
+            }
+            if same_key && !contiguous && s.out_len < 2u8 {
+                broken.push(verify.FailureId.invariant("restart-splits", verify.FailureKind.Custom("missing-restart")))
+            }
+        }
+        // Any entry deeper than the shallowest level must produce a nested
+        // list somewhere.
+        let min_lvl: u8 = s.levels[0]
+        let k3: u64 = 0u64
+        while k3 < s.len.to_u64() {
+            if s.levels[k3] < min_lvl {
+                min_lvl = s.levels[k3]
+            }
+            k3 = k3 + 1u64
+        }
+        let has_nested_entry: bool = false
+        let k4: u64 = 0u64
+        while k4 < s.len.to_u64() {
+            if s.levels[k4] > min_lvl {
+                has_nested_entry = true
+            }
+            k4 = k4 + 1u64
+        }
+        if has_nested_entry {
+            let nested_total: u8 = 0u8
+            let j: u8 = 0u8
+            while j < s.out_len {
+                nested_total = nested_total + s.out_nested[j]
+                j = j + 1u8
+            }
+            if nested_total == 0u8 {
+                broken.push(verify.FailureId.invariant("nesting-preserved", verify.FailureKind.Custom("dropped-nesting")))
+            }
+        }
+    }
+}
+
+impl verify.Model<ListState, ListAct> for ListModel {
+    fn init(_m: Self, mut out: Vec<ListState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: ListState, mut out: Vec<ListAct>) {
+        if s.flushed {
+            return
+        }
+        if s.len < MAX_ENTRIES {
+            for level in 0..=1u8 {
+                for instance in 0..=1u8 {
+                    for marker in 0..=1u8 {
+                        for number in 1..=2u8 {
+                            let a: ListAct = ListAct.Push { level, instance, marker, number }
+                            match model_step(m, s, a) {
+                                .Some(_) => out.push(a),
+                                .None => {},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let a: ListAct = ListAct.Flush
+        match model_step(m, s, a) {
+            .Some(_) => out.push(a),
+            .None => {},
+        }
+    }
+
+    fn step(m: Self, s: ListState, a: ListAct) -> Option<ListState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: ListState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real shared list assembly
+// ---------------------------------------------------------------------------
+
+pub struct ListSut {
+    pub run: Vec<anydoc.shared.list.ListEntry>
+    pub blocks: Vec<anydoc.model.Block>
+    pub levels: [u8; 4]
+    pub instances: [u8; 4]
+    pub markers: [u8; 4]
+    pub numbers: [u8; 4]
+    pub len: u8
+    pub flushed: bool
+    pub bug: u8
+}
+
+pub fn new_sut() -> ListSut {
+    ListSut {
+        run: [],
+        blocks: [],
+        levels: [0u8; 4],
+        instances: [0u8; 4],
+        markers: [0u8; 4],
+        numbers: [0u8; 4],
+        len: 0u8,
+        flushed: false,
+        bug: 0u8,
+    }
+}
+
+impl verify.Sut<ListState, ListAct> for ListSut {
+    fn reset(mut sut: Self) {
+        sut.run = []
+        sut.blocks = []
+        sut.levels = [0u8; 4]
+        sut.instances = [0u8; 4]
+        sut.markers = [0u8; 4]
+        sut.numbers = [0u8; 4]
+        sut.len = 0u8
+        sut.flushed = false
+    }
+
+    fn apply(mut sut: Self, a: ListAct) fails { verify.Refused } {
+        match a {
+            ListAct.Push { level, instance, marker, number } => {
+                if sut.flushed || sut.len >= MAX_ENTRIES { fail verify.Refused {} }
+                if level > 1u8 || instance > 1u8 || marker > 1u8 || number < 1u8 || number > 2u8 {
+                    fail verify.Refused {}
+                }
+                let idx: u64 = sut.len.to_u64()
+                sut.levels[idx] = level
+                sut.instances[idx] = instance
+                sut.markers[idx] = marker
+                sut.numbers[idx] = number
+                sut.run.push(anydoc.shared.list.ListEntry {
+                    level: level.to_u64(),
+                    key: anydoc.shared.list.ListKey {
+                        instance: instance.to_u64(),
+                        marker: marker_of(marker),
+                    },
+                    number: number.to_u64(),
+                    label: .None,
+                    blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("x")])],
+                })
+                sut.len = sut.len + 1u8
+            },
+            ListAct.Flush => {
+                if sut.flushed { fail verify.Refused {} }
+                anydoc.shared.list.flush_list(mut sut.blocks, mut sut.run)
+                if sut.bug == 1u8 {
+                    // Drop nested lists from every item.
+                    let r: u64 = 0u64
+                    while r < sut.blocks.len() {
+                        match sut.blocks[r].clone() {
+                            anydoc.model.Block.List(l) => {
+                                let items: Vec<anydoc.model.ListItem> = l.items.clone()
+                                let j: u64 = 0u64
+                                while j < items.len() {
+                                    let item: anydoc.model.ListItem = items[j].clone()
+                                    let kept: Vec<anydoc.model.Block> = []
+                                    for ib in item.blocks {
+                                        match ib {
+                                            anydoc.model.Block.List(_) => {},
+                                            _ => kept.push(ib.clone()),
+                                        }
+                                    }
+                                    items[j] = anydoc.model.ListItem { blocks: kept, marker_label: item.marker_label.clone() }
+                                    j = j + 1u64
+                                }
+                                sut.blocks[r] = anydoc.model.Block.List(anydoc.model.List {
+                                    marker: l.marker,
+                                    start: l.start,
+                                    items,
+                                })
+                            },
+                            _ => {},
+                        }
+                        r = r + 1u64
+                    }
+                } else if sut.bug == 2u8 {
+                    // Merge every top-level list into one.
+                    let merged: Vec<anydoc.model.ListItem> = []
+                    let first: Option<anydoc.model.List> = .None
+                    let rest: Vec<anydoc.model.Block> = []
+                    for b in sut.blocks {
+                        match b {
+                            anydoc.model.Block.List(l) => {
+                                match first {
+                                    .None => {
+                                        first = .Some(l.clone())
+                                    },
+                                    .Some(_) => {},
+                                }
+                                for item in l.items {
+                                    merged.push(item.clone())
+                                }
+                            },
+                            _ => rest.push(b.clone()),
+                        }
+                    }
+                    let out: Vec<anydoc.model.Block> = []
+                    match first {
+                        .Some(l) => {
+                            out.push(anydoc.model.Block.List(anydoc.model.List {
+                                marker: l.marker,
+                                start: l.start,
+                                items: merged,
+                            }))
+                        },
+                        .None => {},
+                    }
+                    for b in rest {
+                        out.push(b.clone())
+                    }
+                    sut.blocks = out
+                } else if sut.bug == 3u8 {
+                    sut.blocks = []
+                }
+                sut.flushed = true
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> ListState {
+        let out_len: u8 = 0u8
+        let out_marker: [u8; 4] = [0u8; 4]
+        let out_start: [u8; 4] = [0u8; 4]
+        let out_items: [u8; 4] = [0u8; 4]
+        let out_nested: [u8; 4] = [0u8; 4]
+        for b in sut.blocks {
+            match b {
+                anydoc.model.Block.List(l) => {
+                    if out_len < 4u8 {
+                        out_marker[out_len] = marker_code(l.marker)
+                        out_start[out_len] = l.start.to_u8()
+                        out_items[out_len] = l.items.len().to_u8()
+                        let nested: u8 = 0u8
+                        for item in l.items {
+                            for ib in item.blocks {
+                                match ib {
+                                    anydoc.model.Block.List(_) => nested = nested + 1u8,
+                                    _ => {},
+                                }
+                            }
+                        }
+                        out_nested[out_len] = nested
+                        out_len = out_len + 1u8
+                    }
+                },
+                _ => {},
+            }
+        }
+        ListState {
+            len: sut.len,
+            levels: sut.levels,
+            instances: sut.instances,
+            markers: sut.markers,
+            numbers: sut.numbers,
+            flushed: sut.flushed,
+            out_len,
+            out_marker,
+            out_start,
+            out_items,
+            out_nested,
+            ok: true,
+        }
+    }
+}

@@ -1,0 +1,94 @@
+namespace anydoc.verify.list_model
+
+test "list model: exhaustive exploration and conformance over real flush_list" {
+    let model = ListModel { bug: 0 }
+    let sp = verify.spec<ListModel, ListState, ListAct>(model)
+    let found = sp.try_explore(.{ name: "list_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "list_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "list model: planted no-restart-split bug is caught" {
+    let mutant = verify.spec<ListModel, ListState, ListAct>(ListModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "list_model_mutant_restart" }).verdict
+    let verdict = verify.breaks("no-restart-split", proof, op: .Some("restart-splits"), kind: .Some(verify.FailureKind.Custom("missing-restart")))
+    verdict.assert_caught()
+}
+
+test "list model: planted no-instance-split bug is caught" {
+    let mutant = verify.spec<ListModel, ListState, ListAct>(ListModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "list_model_mutant_instance" }).verdict
+    let verdict = verify.breaks("no-instance-split", proof, op: .Some("identity-splits"), kind: .Some(verify.FailureKind.Custom("missing-split")))
+    verdict.assert_caught()
+}
+
+test "list model: planted no-marker-split bug is caught" {
+    let mutant = verify.spec<ListModel, ListState, ListAct>(ListModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "list_model_mutant_marker" }).verdict
+    let verdict = verify.breaks("no-marker-split", proof, op: .Some("identity-splits"), kind: .Some(verify.FailureKind.Custom("missing-split")))
+    verdict.assert_caught()
+}
+
+test "list model: planted no-nesting bug is caught" {
+    let mutant = verify.spec<ListModel, ListState, ListAct>(ListModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "list_model_mutant_nesting" }).verdict
+    let verdict = verify.breaks("no-nesting", proof, op: .Some("nesting-preserved"), kind: .Some(verify.FailureKind.Custom("dropped-nesting")))
+    verdict.assert_caught()
+}
+
+test "list model: planted empty-list bug is caught" {
+    let mutant = verify.spec<ListModel, ListState, ListAct>(ListModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "list_model_mutant_empty" }).verdict
+    let verdict = verify.breaks("empty-list", proof, op: .Some("non-empty-lists"), kind: .Some(verify.FailureKind.Custom("empty-list")))
+    verdict.assert_caught()
+}
+
+test "list model: honest proof survives the mutation gate" {
+    let honest = verify.spec<ListModel, ListState, ListAct>(ListModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "list_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "list model: conformance catches a broken SUT that drops nesting" {
+    let sp = verify.spec<ListModel, ListState, ListAct>(ListModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "list_model_sut_nesting" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "list_model_sut_nesting" })
+    let verdict = verify.breaks("sut-drop-nesting", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "list model: conformance catches a broken SUT that merges lists" {
+    let sp = verify.spec<ListModel, ListState, ListAct>(ListModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "list_model_sut_merge" })
+    let broken = new_sut()
+    broken.bug = 2u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "list_model_sut_merge" })
+    let verdict = verify.breaks("sut-merge-lists", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "list model: conformance catches a broken SUT that drops output" {
+    let sp = verify.spec<ListModel, ListState, ListAct>(ListModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "list_model_sut_drop" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "list_model_sut_drop" })
+    let verdict = verify.breaks("sut-drop-output", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

@@ -1,0 +1,87 @@
+namespace anydoc.verify.style_model
+
+test "style model: exhaustive exploration and conformance over real StyleChains" {
+    let model = StyleModel { bug: 0 }
+    let sp = verify.spec<StyleModel, StyleState, StyleAct>(model)
+    let found = sp.try_explore(.{ name: "style_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "style_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "style model: planted parent-wins bug is caught" {
+    let mutant = verify.spec<StyleModel, StyleState, StyleAct>(StyleModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "style_model_mutant_parent_wins" }).verdict
+    let verdict = verify.breaks("parent-wins", proof, op: .Some("child-precedence"), kind: .Some(verify.FailureKind.Custom("wrong-resolution")))
+    verdict.assert_caught()
+}
+
+test "style model: planted no-cycle bug is caught" {
+    let mutant = verify.spec<StyleModel, StyleState, StyleAct>(StyleModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "style_model_mutant_no_cycle" }).verdict
+    let verdict = verify.breaks("no-cycle", proof, op: .Some("cycle-rejected"), kind: .Some(verify.FailureKind.Custom("cycle-mismatch")))
+    verdict.assert_caught()
+}
+
+test "style model: planted ignore-parent bug is caught" {
+    let mutant = verify.spec<StyleModel, StyleState, StyleAct>(StyleModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "style_model_mutant_ignore_parent" }).verdict
+    let verdict = verify.breaks("ignore-parent", proof, op: .Some("child-precedence"), kind: .Some(verify.FailureKind.Custom("wrong-resolution")))
+    verdict.assert_caught()
+}
+
+test "style model: planted default-on bug is caught" {
+    let mutant = verify.spec<StyleModel, StyleState, StyleAct>(StyleModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "style_model_mutant_default_on" }).verdict
+    let verdict = verify.breaks("default-on", proof, op: .Some("child-precedence"), kind: .Some(verify.FailureKind.Custom("wrong-resolution")))
+    verdict.assert_caught()
+}
+
+test "style model: honest proof survives the mutation gate" {
+    let honest = verify.spec<StyleModel, StyleState, StyleAct>(StyleModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "style_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "style model: conformance catches a broken SUT that lets parents win" {
+    let sp = verify.spec<StyleModel, StyleState, StyleAct>(StyleModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "style_model_sut_parent_wins" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "style_model_sut_parent_wins" })
+    let verdict = verify.breaks("sut-parent-wins", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "style model: conformance catches a broken SUT that ignores cycles" {
+    let sp = verify.spec<StyleModel, StyleState, StyleAct>(StyleModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "style_model_sut_no_cycle" })
+    let broken = new_sut()
+    broken.bug = 2u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "style_model_sut_no_cycle" })
+    let verdict = verify.breaks("sut-no-cycle", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "style model: conformance catches a broken SUT that ignores parents" {
+    let sp = verify.spec<StyleModel, StyleState, StyleAct>(StyleModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "style_model_sut_ignore_parent" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "style_model_sut_ignore_parent" })
+    let verdict = verify.breaks("sut-ignore-parent", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
