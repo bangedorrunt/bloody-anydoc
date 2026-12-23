@@ -1,0 +1,267 @@
+namespace anydoc.formats.doc.stsh
+
+// Full STSH (style sheet) parsing per MS-DOC: STD records with their
+// `istdBase` inheritance chains and UPX formatting payloads, resolved into
+// effective per-style character formatting and paragraph properties.
+
+const ISTD_NIL: u16 = 0x0FFFu16
+
+pub struct ResolvedStyle {
+    /// Effective character formatting of the chain.
+    pub chp: anydoc.model.Style
+    /// Effective paragraph properties of the chain.
+    pub pap: anydoc.formats.doc.sprm.PapDelta
+    /// Heading level for built-in `heading N` styles.
+    pub heading: Option<u8>
+    /// The block container the style's name designates.
+    pub block: Option<anydoc.shared.blockstyle.BlockStyle>
+}
+
+pub fn ResolvedStyle.default() -> ResolvedStyle {
+    ResolvedStyle {
+        chp: anydoc.model.Style.plain(),
+        pap: anydoc.formats.doc.sprm.PapDelta.default(),
+        heading: .None,
+        block: .None,
+    }
+}
+
+pub struct Stylesheet {
+    resolved: Map<u16, ResolvedStyle> = Map.new<u16, ResolvedStyle>()
+    /// Returned for unknown istds so `get` never allocates.
+    default: ResolvedStyle
+}
+
+pub fn Stylesheet.new() -> Stylesheet {
+    Stylesheet { resolved: Map.new<u16, ResolvedStyle>(), default: ResolvedStyle.default() }
+}
+
+pub fn Stylesheet.get(sheet: Stylesheet, istd: u16) -> ResolvedStyle {
+    match sheet.resolved.lookup(istd) {
+        .Some(r) => r,
+        .None => sheet.default.clone(),
+    }
+}
+
+pub struct Std {
+    pub sti: u16
+    pub istd_base: u16
+    /// The block container this style's name designates.
+    pub block: Option<anydoc.shared.blockstyle.BlockStyle>
+    /// Paragraph style: (papx grpprl incl. leading istd, chpx grpprl);
+    /// character style: (empty, chpx grpprl).
+    pub upx_papx: Vec<u8>
+    pub upx_chpx: Vec<u8>
+    pub is_paragraph: bool
+}
+
+pub fn parse(word_doc: [u8], table: [u8]) -> Stylesheet {
+    let fc: u64 = match anydoc.shared.binary.get_u32(word_doc, 0xA2u64) {
+        .Some(v) => v.to_u64(),
+        .None => return Stylesheet.new(),
+    }
+    let lcb: u64 = match anydoc.shared.binary.get_u32(word_doc, 0xA6u64) {
+        .Some(v) => v.to_u64(),
+        .None => return Stylesheet.new(),
+    }
+    if fc > table.len() || lcb > table.len() - fc {
+        return Stylesheet.new()
+    }
+    let stsh: [u8] = table[fc..fc + lcb]
+    let cb_stshi: u16 = match anydoc.shared.binary.get_u16(stsh, 0u64) {
+        .Some(v) => v,
+        .None => return Stylesheet.new(),
+    }
+    let cstd: u16 = match anydoc.shared.binary.get_u16(stsh, 2u64) {
+        .Some(v) => v,
+        .None => return Stylesheet.new(),
+    }
+    let cb_std_base: u16 = match anydoc.shared.binary.get_u16(stsh, 4u64) {
+        .Some(v) => v,
+        .None => return Stylesheet.new(),
+    }
+
+    let stds: Map<u16, Std> = Map.new<u16, Std>()
+    let pos: u64 = 2u64 + cb_stshi.to_u64()
+    let istd: u64 = 0u64
+    while istd < cstd.to_u64() {
+        let cb_std: u16 = match anydoc.shared.binary.get_u16(stsh, pos) {
+            .Some(v) => v,
+            .None => break,
+        }
+        pos = pos + 2u64
+        if cb_std == 0u16 {
+            istd = istd + 1u64
+            continue
+        }
+        let cb: u64 = cb_std.to_u64()
+        if pos > stsh.len() || cb > stsh.len() - pos {
+            break
+        }
+        let record: [u8] = stsh[pos..pos + cb]
+        pos = pos + cb
+        match parse_std(record, cb_std_base.to_u64()) {
+            .Some(std) => {
+                stds.insert(istd.to_u16(), std)
+            },
+            .None => {},
+        }
+        istd = istd + 1u64
+    }
+
+    let sheet: Stylesheet = Stylesheet.new()
+    let memo: Map<u16, ResolvedStyle> = Map.new<u16, ResolvedStyle>()
+    for istd_key in stds.keys_view() {
+        let resolved: ResolvedStyle = resolve(istd_key, stds, mut memo)
+        sheet.resolved.insert(istd_key, resolved)
+    }
+    sheet
+}
+
+fn parse_std(record: [u8], cb_std_base: u64) -> Option<Std> {
+    let first: u16 = match anydoc.shared.binary.get_u16(record, 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sti: u16 = first & 0x0FFFu16
+    let second: u16 = match anydoc.shared.binary.get_u16(record, 2u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sgc: u16 = second & 0x000Fu16 // 1 = paragraph, 2 = character
+    let istd_base: u16 = (second >> 4u8) & 0x0FFFu16
+    let cupx: u16 = match anydoc.shared.binary.get_u16(record, 4u64) {
+        .Some(v) => v & 0x000Fu16,
+        .None => 0u16,
+    }
+
+    // The name (Xstz) follows the fixed STDF area; UPX payloads follow the
+    // name, each 2-byte aligned relative to the record start.
+    let name_off: u64 = if cb_std_base > 10u64 { cb_std_base } else { 10u64 }
+    let name_len: u64 = match anydoc.shared.binary.get_u16(record, name_off) {
+        .Some(v) => v.to_u64(),
+        .None => return .None,
+    }
+    // Unicode name: length prefix + UTF-16 chars + terminator.
+    let name_bytes: u64 = name_len * 2u64
+    let name_units: Vec<u16> = []
+    if name_off <= record.len() && record.len() - name_off >= 2u64 {
+        let rest: [u8] = record[name_off + 2u64..]
+        if name_bytes <= rest.len() {
+            name_units = anydoc.shared.binary.utf16le_units(rest[0u64..name_bytes])
+        }
+    }
+    let name: str = std.utf16.utf16_to_utf8_lossy(name_units.view_of())
+    let upx_pos: u64 = name_off + 4u64 + name_bytes
+
+    let upx: Vec<Vec<u8>> = []
+    let u: u64 = 0u64
+    while u < cupx.to_u64() {
+        if upx_pos % 2u64 == 1u64 {
+            upx_pos = upx_pos + 1u64
+        }
+        let cb: u64 = match anydoc.shared.binary.get_u16(record, upx_pos) {
+            .Some(v) => v.to_u64(),
+            .None => return .None,
+        }
+        if upx_pos > record.len() || record.len() - upx_pos < 2u64 {
+            return .None
+        }
+        let payload_rest: [u8] = record[upx_pos + 2u64..]
+        if cb > payload_rest.len() {
+            return .None
+        }
+        upx.push(payload_rest[0u64..cb].to_vec())
+        upx_pos = upx_pos + 2u64 + cb
+        u = u + 1u64
+    }
+
+    let is_paragraph: bool = sgc == 1u16
+    let upx_papx: Vec<u8> = []
+    let upx_chpx: Vec<u8> = []
+    if is_paragraph {
+        if upx.len() > 0u64 {
+            upx_papx = upx[0].clone()
+        }
+        if upx.len() > 1u64 {
+            upx_chpx = upx[1].clone()
+        }
+    } else if upx.len() > 0u64 {
+        upx_chpx = upx[0].clone()
+    }
+    .Some(Std {
+        sti,
+        istd_base,
+        block: anydoc.shared.blockstyle.from_style_name(name),
+        upx_papx,
+        upx_chpx,
+        is_paragraph,
+    })
+}
+
+/// Resolve one style's `istdBase` chain, memoized across styles. Cycles
+/// (self-referencing bases exist in corrupt files) are cut by a visited set
+/// and resolve from their acyclic prefix; valid chains of any depth resolve
+/// fully.
+pub fn resolve(istd: u16, stds: Map<u16, Std>, mut memo: Map<u16, ResolvedStyle>) -> ResolvedStyle {
+    match memo.lookup(istd) {
+        .Some(hit) => return hit,
+        .None => {},
+    }
+    // Walk root-ward collecting the unresolved suffix of the chain.
+    let chain: Vec<u16> = []
+    let visiting: Set<u16> = Set.new<u16>()
+    let base: ResolvedStyle = ResolvedStyle.default()
+    let has_cursor: bool = true
+    let cursor: u16 = istd
+    while has_cursor {
+        let cur: u16 = cursor
+        match memo.lookup(cur) {
+            .Some(hit) => {
+                base = hit
+                break
+            },
+            .None => {},
+        }
+        if !visiting.insert(cur) {
+            break
+        }
+        let std: Std = match stds.lookup(cur) {
+            .Some(s) => s,
+            .None => break,
+        }
+        chain.push(cur)
+        if std.istd_base != ISTD_NIL && std.istd_base != cur {
+            cursor = std.istd_base
+        } else {
+            has_cursor = false
+        }
+    }
+    // Apply the chain root-to-leaf over the resolved base.
+    let idx: u64 = chain.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let cur: u16 = chain[idx]
+        let std: Std = match stds.lookup(cur) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if std.is_paragraph && std.upx_papx.len() >= 2u64 {
+            // The paragraph UPX starts with the style's own istd.
+            let delta: anydoc.formats.doc.sprm.PapDelta = anydoc.formats.doc.sprm.PapDelta.default()
+            let empty: Vec<u8> = []
+            anydoc.formats.doc.sprm.apply_pap_sprms(std.upx_papx.view_of()[2u64..], empty.view_of(), mut delta)
+            base.pap = anydoc.formats.doc.sprm.PapDelta.merge(base.pap.clone(), delta)
+        }
+        base.chp = anydoc.formats.doc.sprm.apply_style_chpx(std.upx_chpx.view_of(), base.chp)
+        if std.sti >= 1u16 && std.sti <= 9u16 {
+            base.heading = .Some(std.sti.to_u8())
+        }
+        base.block = match std.block {
+            .Some(b) => .Some(b),
+            .None => base.block,
+        }
+        memo.insert(cur, base.clone())
+    }
+    base
+}

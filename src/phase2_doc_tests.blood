@@ -1,0 +1,728 @@
+namespace anydoc.phase2_doc_tests
+
+priv fn snapshot_body(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text(path)?
+    let lines: Vec<str> = text.lines()
+    let out: str = ""
+    let i: u64 = 4u64
+    while i < lines.len() {
+        if i > 4u64 {
+            out.push("\n")
+        }
+        out.push(lines[i].clone())
+        i = i + 1u64
+    }
+    out.push("\n")
+    out
+}
+
+priv fn check_fixture(dir: str, fixture: str, snap: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read("reference/anydoc/tests/fixtures/${dir}/${fixture}")? } catch { std.sys.IoError { .. } => return .Err("io error reading ${fixture}") }
+    let want: str = try { snapshot_body("reference/anydoc/tests/snapshots/${snap}")? } catch { _ => return .Err("io error reading ${snap}") }
+    let fmt: Option<anydoc.Format> = match anydoc.Format.from_bytes(bytes.clone()) {
+        .Some(f) => .Some(f),
+        .None => anydoc.Format.from_path("${dir}/${fixture}"),
+    }
+    let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, fmt)
+    let got: str = match res {
+        .Ok(md) => md,
+        .Err(e) => "ERROR: ${e.message()}",
+    }
+    let got_line: str = got.clone()
+    if !got_line.ends_with("\n") {
+        got_line.push("\n")
+    }
+    if got_line != want {
+        return .Err("snapshot mismatch for ${dir}/${fixture}\n--- want ---\n${want}\n--- got ---\n${got_line}\n")
+    }
+    .Ok(())
+}
+
+test "phase2 doc snapshots: doc fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 4] = [
+            ("handmade-blockstyle.doc", "snapshots__doc__handmade-blockstyle.doc.snap"),
+            ("handmade-cyrillic.doc", "snapshots__doc__handmade-cyrillic.doc.snap"),
+            ("handmade-shiftjis.doc", "snapshots__doc__handmade-shiftjis.doc.snap"),
+            ("text.doc", "snapshots__doc__text.doc.snap"),
+        ]
+        let failures: Vec<str> = []
+        for (fixture, snap) in cases {
+            match check_fixture("doc", fixture, snap) {
+                .Ok(_) => {},
+                .Err(msg) => failures.push(msg),
+            }
+        }
+        if !failures.is_empty() {
+            let all: str = ""
+            for f in failures {
+                all.push(f)
+                all.push("\n")
+            }
+            let _ = dbg(all.clone())
+            assert false
+        }
+    }
+}
+
+test "phase2 doc snapshots: malformed truncated doc matches reference snapshot" {
+    provide { std.sys.SystemFs } {
+        match check_fixture("malformed", "truncated--errors.doc", "snapshots__malformed__truncated--errors.doc.snap") {
+            .Ok(_) => assert true,
+            .Err(msg) => {
+                let _ = dbg(msg.clone())
+                assert false
+            },
+        }
+    }
+}
+
+test "phase2 doc: inline picture is retained" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/doc/text.doc")?
+        let doc: anydoc.model.Document = anydoc.to_document(bytes, .Some(anydoc.Format.Doc))?
+        let found: bool = false
+        for a in doc.assets {
+            if a.media_type.starts_with("image/") {
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported unit tests from reference/anydoc/src/formats/doc/*.rs
+
+test "doc lists: lvl parses the complete metadata" {
+    let lvl: Vec<u8> = []
+    let z: u64 = 0u64
+    while z < 28u64 {
+        lvl.push(0u8)
+        z = z + 1u64
+    }
+    lvl[0] = 5u8
+    lvl[4] = 4u8
+    lvl[5] = 0x08u8
+    lvl[6] = 1u8
+    lvl[7] = 3u8
+    lvl[26] = 1u8
+    lvl.push(4u8)
+    lvl.push(0u8)
+    let chars: [u16; 4] = [0x0000u16, 45u16, 0x0001u16, 41u16]
+    for ch in chars {
+        lvl.push((ch & 0xFFu16).to_u8())
+        lvl.push((ch >> 8u8).to_u8())
+    }
+    match anydoc.formats.doc.lists.parse_lvl(lvl.view_of(), 0u64) {
+        .Some(pair) => {
+            let def: anydoc.formats.doc.lists.LevelDef = pair.0
+            assert pair.1 == lvl.len()
+            assert def.start == 5u64
+            assert def.marker == .Some(anydoc.model.MarkerKind.LowerAlpha)
+            assert def.restart == .Some(1u32)
+            assert !def.pattern.legal
+            assert def.pattern.text.len() == 4u64
+            match def.pattern.text[0].clone() {
+                anydoc.shared.numbering.NumberText.Level(l) => assert l == 0u8,
+                _ => assert false,
+            }
+            match def.pattern.text[1].clone() {
+                anydoc.shared.numbering.NumberText.Literal(s) => assert s == "-",
+                _ => assert false,
+            }
+            match def.pattern.text[2].clone() {
+                anydoc.shared.numbering.NumberText.Level(l) => assert l == 1u8,
+                _ => assert false,
+            }
+            match def.pattern.text[3].clone() {
+                anydoc.shared.numbering.NumberText.Literal(s) => assert s == ")",
+                _ => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}
+
+test "doc lists: default restart when fNoRestart is clear" {
+    let lvl: Vec<u8> = []
+    let z: u64 = 0u64
+    while z < 28u64 {
+        lvl.push(0u8)
+        z = z + 1u64
+    }
+    lvl[0] = 1u8
+    lvl[4] = 0u8
+    lvl[26] = 3u8
+    lvl.push(0u8)
+    lvl.push(0u8)
+    match anydoc.formats.doc.lists.parse_lvl(lvl.view_of(), 0u64) {
+        .Some(pair) => {
+            let def: anydoc.formats.doc.lists.LevelDef = pair.0
+            assert def.restart == .None
+        },
+        .None => assert false,
+    }
+}
+
+priv fn test_list(lsid: u32) -> anydoc.formats.doc.lists.ListDef {
+    let levels: Vec<anydoc.formats.doc.lists.LevelDef> = []
+    let i: u64 = 0u64
+    while i < anydoc.formats.doc.lists.LEVELS {
+        levels.push(anydoc.formats.doc.lists.LevelDef.default())
+        i = i + 1u64
+    }
+    levels[0].marker = .Some(anydoc.model.MarkerKind.Decimal)
+    levels[1].marker = .Some(anydoc.model.MarkerKind.LowerAlpha)
+    let overrides: Vec<Option<u64>> = []
+    let j: u64 = 0u64
+    while j < anydoc.formats.doc.lists.LEVELS {
+        overrides.push(.None)
+        j = j + 1u64
+    }
+    anydoc.formats.doc.lists.ListDef { lsid, levels, start_override: overrides }
+}
+
+test "doc counters: shared lsid continues across ilfos" {
+    let c: anydoc.formats.doc.Counters = anydoc.formats.doc.Counters.new()
+    let l: anydoc.formats.doc.lists.ListDef = test_list(7u32)
+    assert c.next(1u16, l.clone(), 0u64).0 == 1u64
+    assert c.next(2u16, l.clone(), 0u64).0 == 2u64
+}
+
+test "doc counters: first-use override restarts the shared sequence" {
+    let c: anydoc.formats.doc.Counters = anydoc.formats.doc.Counters.new()
+    let l: anydoc.formats.doc.lists.ListDef = test_list(7u32)
+    let over: anydoc.formats.doc.lists.ListDef = test_list(7u32)
+    over.start_override[0] = .Some(10u64)
+    assert c.next(1u16, l.clone(), 0u64).0 == 1u64
+    assert c.next(1u16, l.clone(), 0u64).0 == 2u64
+    assert c.next(2u16, over.clone(), 0u64).0 == 10u64
+    assert c.next(2u16, over.clone(), 0u64).0 == 11u64
+    assert c.next(1u16, l.clone(), 0u64).0 == 12u64
+}
+
+test "doc counters: no-restart level survives shallower items" {
+    let c: anydoc.formats.doc.Counters = anydoc.formats.doc.Counters.new()
+    let l: anydoc.formats.doc.lists.ListDef = test_list(7u32)
+    l.levels[1].restart = .Some(0u32)
+    assert c.next(1u16, l.clone(), 0u64).0 == 1u64
+    assert c.next(1u16, l.clone(), 1u64).0 == 1u64
+    assert c.next(1u16, l.clone(), 0u64).0 == 2u64
+    assert c.next(1u16, l.clone(), 1u64).0 == 2u64
+    let restarting: anydoc.formats.doc.lists.ListDef = test_list(8u32)
+    assert c.next(3u16, restarting.clone(), 0u64).0 == 1u64
+    assert c.next(3u16, restarting.clone(), 1u64).0 == 1u64
+    assert c.next(3u16, restarting.clone(), 0u64).0 == 2u64
+    assert c.next(3u16, restarting.clone(), 1u64).0 == 1u64
+}
+
+test "doc counters: restart limit distinguishes trigger levels" {
+    let c: anydoc.formats.doc.Counters = anydoc.formats.doc.Counters.new()
+    let l: anydoc.formats.doc.lists.ListDef = test_list(7u32)
+    l.levels[2].marker = .Some(anydoc.model.MarkerKind.Decimal)
+    l.levels[2].restart = .Some(2u32)
+    assert c.next(1u16, l.clone(), 2u64).0 == 1u64
+    let _ = c.next(1u16, l.clone(), 1u64)
+    assert c.next(1u16, l.clone(), 2u64).0 == 1u64
+    assert c.next(1u16, l.clone(), 2u64).0 == 2u64
+}
+
+test "doc counters: composite label renders parent numbers" {
+    let c: anydoc.formats.doc.Counters = anydoc.formats.doc.Counters.new()
+    let l: anydoc.formats.doc.lists.ListDef = test_list(7u32)
+    let text: Vec<anydoc.shared.numbering.NumberText> = [
+        anydoc.shared.numbering.NumberText.Level(0u8),
+        anydoc.shared.numbering.NumberText.Literal("-"),
+        anydoc.shared.numbering.NumberText.Level(1u8),
+        anydoc.shared.numbering.NumberText.Literal(")"),
+    ]
+    l.levels[1].pattern.text = text
+    let _ = c.next(1u16, l.clone(), 0u64)
+    let pair: (u64, Option<str>) = c.next(1u16, l.clone(), 1u64)
+    assert pair.0 == 1u64
+    assert pair.1 == .Some("1-a)")
+}
+
+test "doc counters: default number text produces no label" {
+    let c: anydoc.formats.doc.Counters = anydoc.formats.doc.Counters.new()
+    let l: anydoc.formats.doc.lists.ListDef = test_list(7u32)
+    let text: Vec<anydoc.shared.numbering.NumberText> = [
+        anydoc.shared.numbering.NumberText.Level(0u8),
+        anydoc.shared.numbering.NumberText.Literal("."),
+    ]
+    l.levels[0].pattern.text = text
+    let pair: (u64, Option<str>) = c.next(1u16, l.clone(), 0u64)
+    assert pair.0 == 1u64
+    assert pair.1 == .None
+}
+
+test "doc prm0 decodes modeled sprms" {
+    let prm1: u16 = (0x55u16 << 1u8) | (0x01u16 << 8u8)
+    let want1: Vec<u8> = [0x35u8, 0x08u8, 0x01u8]
+    match anydoc.formats.doc.prm0_grpprl(prm1) {
+        .Some(v) => assert v == want1,
+        .None => assert false,
+    }
+    let prm2: u16 = (0x18u16 << 1u8) | (0x01u16 << 8u8)
+    let want2: Vec<u8> = [0x16u8, 0x24u8, 0x01u8]
+    match anydoc.formats.doc.prm0_grpprl(prm2) {
+        .Some(v) => assert v == want2,
+        .None => assert false,
+    }
+    assert anydoc.formats.doc.prm0_grpprl(0x05u16 << 1u8) == .None
+}
+
+test "doc tdef table parses boundaries and merge flags" {
+    let operand: Vec<u8> = []
+    operand.push(0u8)
+    operand.push(0u8)
+    operand.push(2u8)
+    let bounds: [u16; 3] = [0u16, 4000u16, 8000u16]
+    for b in bounds {
+        operand.push((b & 0xFFu16).to_u8())
+        operand.push((b >> 8u8).to_u8())
+    }
+    let tcgrfs: [u16; 2] = [0x3u16 << 5u8, 0x1u16 << 5u8]
+    for tcgrf in tcgrfs {
+        operand.push((tcgrf & 0xFFu16).to_u8())
+        operand.push((tcgrf >> 8u8).to_u8())
+        let z: u64 = 0u64
+        while z < 18u64 {
+            operand.push(0u8)
+            z = z + 1u64
+        }
+    }
+    let grpprl: Vec<u8> = []
+    grpprl.push(0x08u8)
+    grpprl.push(0xD6u8)
+    let cb_len: u16 = (operand.len() - 1u64).to_u16()
+    grpprl.push((cb_len & 0xFFu16).to_u8())
+    grpprl.push((cb_len >> 8u8).to_u8())
+    let k: u64 = 2u64
+    while k < operand.len() {
+        grpprl.push(operand[k])
+        k = k + 1u64
+    }
+    let delta: anydoc.formats.doc.sprm.PapDelta = anydoc.formats.doc.sprm.PapDelta.default()
+    let empty: Vec<u8> = []
+    anydoc.formats.doc.sprm.apply_pap_sprms(grpprl.view_of(), empty.view_of(), mut delta)
+    match delta.tap {
+        .Some(tap) => {
+            let want: Vec<i64> = [0i64, 4000i64, 8000i64]
+            assert tap.boundaries == want
+            assert tap.cells[0].vert_restart && !tap.cells[0].vert_cont
+            assert tap.cells[1].vert_cont && !tap.cells[1].vert_restart
+        },
+        .None => assert false,
+    }
+}
+
+priv fn test_style(sti: u16, istd_base: u16) -> anydoc.formats.doc.stsh.Std {
+    anydoc.formats.doc.stsh.Std {
+        sti,
+        istd_base,
+        block: .None,
+        upx_papx: [],
+        upx_chpx: [],
+        is_paragraph: true,
+    }
+}
+
+test "doc stsh: deep istdBase chains resolve fully" {
+    let stds: Map<u16, anydoc.formats.doc.stsh.Std> = Map.new<u16, anydoc.formats.doc.stsh.Std>()
+    stds.insert(0u16, test_style(3u16, 0x0FFFu16))
+    let i: u16 = 1u16
+    while i <= 40u16 {
+        stds.insert(i, test_style(0x0FFEu16, i - 1u16))
+        i = i + 1u16
+    }
+    let memo: Map<u16, anydoc.formats.doc.stsh.ResolvedStyle> = Map.new<u16, anydoc.formats.doc.stsh.ResolvedStyle>()
+    let r: anydoc.formats.doc.stsh.ResolvedStyle = anydoc.formats.doc.stsh.resolve(40u16, stds, mut memo)
+    assert r.heading == .Some(3u8)
+}
+
+test "doc stsh: istdBase cycles resolve from the acyclic prefix" {
+    let stds: Map<u16, anydoc.formats.doc.stsh.Std> = Map.new<u16, anydoc.formats.doc.stsh.Std>()
+    stds.insert(0u16, test_style(2u16, 1u16))
+    stds.insert(1u16, test_style(0x0FFEu16, 2u16))
+    stds.insert(2u16, test_style(0x0FFEu16, 1u16))
+    let memo: Map<u16, anydoc.formats.doc.stsh.ResolvedStyle> = Map.new<u16, anydoc.formats.doc.stsh.ResolvedStyle>()
+    let r: anydoc.formats.doc.stsh.ResolvedStyle = anydoc.formats.doc.stsh.resolve(0u16, stds, mut memo)
+    assert r.heading == .Some(2u8)
+}
+
+test "doc malformed: non-OLE2 input reports the CFB error" {
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.formats.doc.parse([1u8, 2u8, 3u8])
+    match res {
+        .Err(e) => {
+            assert e.message() == "malformed document: not an OLE2 compound file: Invalid CFB file (3 bytes is too small)"
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property tests
+
+test "property: doc partition_cp finds the first char at or after a CP" {
+    verify.property(seed: 801, trials: 200) { mut t =>
+        let n: u64 = t.uint_span(1u64, 20u64)
+        let cps: Vec<u32> = []
+        let cur: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            cps.push(cur.to_u32())
+            let w: u64 = t.uint_span(1u64, 2u64)
+            cur = cur + w
+            i = i + 1u64
+        }
+        let cp: u64 = t.uint_span(0u64, cur + 2u64)
+        let expected: u64 = 0u64
+        let j: u64 = 0u64
+        while j < cps.len() {
+            if cps[j].to_u64() >= cp {
+                break
+            }
+            expected = expected + 1u64
+            j = j + 1u64
+        }
+        let got: u64 = anydoc.formats.doc.partition_cp(cps.view_of(), cp)
+        got == expected
+    }
+}
+
+test "property: doc UTF-16 CP indexing round-trips" {
+    verify.property(seed: 802, trials: 200) { mut t =>
+        let n: u64 = t.uint_span(1u64, 20u64)
+        let cps: Vec<u32> = []
+        let cur: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            cps.push(cur.to_u32())
+            let supp: bool = t.uint_span(0u64, 1u64) == 1u64
+            let w: u64 = if supp { 2u64 } else { 1u64 }
+            cur = cur + w
+            i = i + 1u64
+        }
+        let idx: u64 = t.uint_span(0u64, n - 1u64)
+        let cp: u64 = cps[idx].to_u64()
+        let got: u64 = anydoc.formats.doc.partition_cp(cps.view_of(), cp)
+        got == idx
+    }
+}
+
+test "property: doc lid_encoding maps primary languages and Chinese regions" {
+    verify.property(seed: 803, trials: 300) { mut t =>
+        let lid: u16 = t.uint_span(0u64, 65535u64).to_u16()
+        let enc: anydoc.formats.doc.encoding.Encoding = anydoc.formats.doc.encoding.lid_encoding(lid)
+        let primary: u16 = lid & 0x03FFu16
+        let ok: bool = if primary == 0x11u16 {
+            enc == anydoc.formats.doc.encoding.Encoding.ShiftJis
+        } else if primary == 0x12u16 {
+            enc == anydoc.formats.doc.encoding.Encoding.EucKr
+        } else if primary == 0x04u16 {
+            if lid == 0x0404u16 || lid == 0x0C04u16 || lid == 0x1404u16 || lid == 0x7C04u16 {
+                enc == anydoc.formats.doc.encoding.Encoding.Big5
+            } else {
+                enc == anydoc.formats.doc.encoding.Encoding.Gbk
+            }
+        } else if primary == 0x02u16 || primary == 0x19u16 || primary == 0x22u16 || primary == 0x23u16 {
+            enc == anydoc.formats.doc.encoding.Encoding.Windows1251
+        } else if primary == 0x08u16 {
+            enc == anydoc.formats.doc.encoding.Encoding.Windows1253
+        } else if primary == 0x0Du16 {
+            enc == anydoc.formats.doc.encoding.Encoding.Windows1255
+        } else if primary == 0x1Eu16 {
+            enc == anydoc.formats.doc.encoding.Encoding.Windows874
+        } else if primary == 0x2Au16 {
+            enc == anydoc.formats.doc.encoding.Encoding.Windows1258
+        } else if primary == 0x2Bu16 {
+            enc == anydoc.formats.doc.encoding.Encoding.Windows1252
+        } else {
+            true
+        }
+        ok
+    }
+}
+
+test "property: doc encoding ASCII identity and valid scalars" {
+    verify.property(seed: 804, trials: 300) { mut t =>
+        let enc_idx: u64 = t.uint_span(0u64, 13u64)
+        let enc: anydoc.formats.doc.encoding.Encoding = match enc_idx {
+            0u64 => anydoc.formats.doc.encoding.Encoding.ShiftJis,
+            1u64 => anydoc.formats.doc.encoding.Encoding.EucKr,
+            2u64 => anydoc.formats.doc.encoding.Encoding.Gbk,
+            3u64 => anydoc.formats.doc.encoding.Encoding.Big5,
+            4u64 => anydoc.formats.doc.encoding.Encoding.Windows1250,
+            5u64 => anydoc.formats.doc.encoding.Encoding.Windows1251,
+            6u64 => anydoc.formats.doc.encoding.Encoding.Windows1252,
+            7u64 => anydoc.formats.doc.encoding.Encoding.Windows1253,
+            8u64 => anydoc.formats.doc.encoding.Encoding.Windows1254,
+            9u64 => anydoc.formats.doc.encoding.Encoding.Windows1255,
+            10u64 => anydoc.formats.doc.encoding.Encoding.Windows1256,
+            11u64 => anydoc.formats.doc.encoding.Encoding.Windows1257,
+            12u64 => anydoc.formats.doc.encoding.Encoding.Windows1258,
+            _ => anydoc.formats.doc.encoding.Encoding.Windows874,
+        }
+        let ascii: u8 = t.uint_span(0u64, 127u64).to_u8()
+        let b: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let ascii_ok: bool = anydoc.formats.doc.encoding.single_scalar(enc, ascii) == ascii.to_u32()
+        let scalar: u32 = anydoc.formats.doc.encoding.single_scalar(enc, b)
+        let scalar_ok: bool = scalar <= 0x10FFFFu32 && !(scalar >= 0xD800u32 && scalar <= 0xDFFFu32)
+        ascii_ok && scalar_ok
+    }
+}
+
+test "property: doc sprm walk decodes fixed and variable operand lengths" {
+    verify.property(seed: 805, trials: 200) { mut t =>
+        let count: u64 = t.uint_span(1u64, 8u64)
+        let grpprl: Vec<u8> = []
+        let expected: Vec<(u16, u64, u64)> = []
+        let k: u64 = 0u64
+        while k < count {
+            let kind: u64 = t.uint_span(0u64, 5u64)
+            let sprm: u16 = if kind == 0u64 {
+                0x0835u16
+            } else if kind == 1u64 {
+                0x2416u16
+            } else if kind == 2u64 {
+                0x460Bu16
+            } else if kind == 3u64 {
+                0x6649u16
+            } else if kind == 4u64 {
+                0xC000u16
+            } else {
+                0xD608u16
+            }
+            let len: u64 = if kind == 0u64 || kind == 1u64 {
+                1u64
+            } else if kind == 2u64 {
+                2u64
+            } else if kind == 3u64 {
+                4u64
+            } else if kind == 4u64 {
+                t.uint_span(1u64, 4u64)
+            } else {
+                t.uint_span(2u64, 4u64)
+            }
+            grpprl.push((sprm & 0xFFu16).to_u8())
+            grpprl.push((sprm >> 8u8).to_u8())
+            let start: u64 = grpprl.len()
+            let j: u64 = 0u64
+            while j < len {
+                let byte: u8 = if kind == 4u64 && j == 0u64 {
+                    (len - 1u64).to_u8()
+                } else if kind == 5u64 && j == 0u64 {
+                    ((len - 1u64) & 0xFFu64).to_u8()
+                } else if kind == 5u64 && j == 1u64 {
+                    (((len - 1u64) >> 8u64) & 0xFFu64).to_u8()
+                } else {
+                    t.uint_span(0u64, 255u64).to_u8()
+                }
+                grpprl.push(byte)
+                j = j + 1u64
+            }
+            expected.push((sprm, start, len))
+            k = k + 1u64
+        }
+        let got: Vec<anydoc.formats.doc.sprm.SprmEntry> = anydoc.formats.doc.sprm.walk_sprms(grpprl.view_of())
+        let ok: bool = got.len() == expected.len()
+        if ok {
+            let i: u64 = 0u64
+            while i < got.len() {
+                if got[i].sprm != expected[i].0 || got[i].start != expected[i].1 || got[i].len != expected[i].2 {
+                    ok = false
+                }
+                i = i + 1u64
+            }
+        }
+        ok
+    }
+}
+
+test "property: doc prm0 decodes modeled sprms and rejects others" {
+    verify.property(seed: 806, trials: 300) { mut t =>
+        let isprm: u16 = t.uint_span(0u64, 127u64).to_u16()
+        let val: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let prm: u16 = (isprm << 1u8) | (val.to_u16() << 8u8)
+        let got: Option<Vec<u8>> = anydoc.formats.doc.prm0_grpprl(prm)
+        let expected_sprm: Option<u16> = match isprm {
+            0x0Cu16 => .Some(0x260Au16),
+            0x18u16 => .Some(0x2416u16),
+            0x19u16 => .Some(0x2417u16),
+            0x55u16 => .Some(0x0835u16),
+            0x56u16 => .Some(0x0836u16),
+            0x57u16 => .Some(0x0837u16),
+            0x78u16 => .Some(0x2640u16),
+            _ => .None,
+        }
+        match expected_sprm {
+            .Some(s) => match got {
+                .Some(v) => v.len() == 3u64 && v[0] == (s & 0xFFu16).to_u8() && v[1] == (s >> 8u8).to_u8() && v[2] == val,
+                .None => false,
+            },
+            .None => match got {
+                .Some(_) => false,
+                .None => true,
+            },
+        }
+    }
+}
+
+test "property: doc parse_lvl round-trips start, nfc, restart and xst" {
+    verify.property(seed: 807, trials: 200) { mut t =>
+        let start: u32 = t.uint_span(0u64, 100000u64).to_u32()
+        let nfc_idx: u64 = t.uint_span(0u64, 5u64)
+        let nfc: u8 = if nfc_idx == 0u64 {
+            0u8
+        } else if nfc_idx == 1u64 {
+            1u8
+        } else if nfc_idx == 2u64 {
+            2u8
+        } else if nfc_idx == 3u64 {
+            3u8
+        } else if nfc_idx == 4u64 {
+            4u8
+        } else {
+            23u8
+        }
+        let legal: bool = t.uint_span(0u64, 1u64) == 1u64
+        let no_restart: bool = t.uint_span(0u64, 1u64) == 1u64
+        let restart_lim: u8 = t.uint_span(0u64, 9u64).to_u8()
+        let xch_count: u64 = t.uint_span(0u64, 3u64)
+        let lvl: Vec<u8> = []
+        let z: u64 = 0u64
+        while z < 28u64 {
+            lvl.push(0u8)
+            z = z + 1u64
+        }
+        lvl[0] = (start & 0xFFu32).to_u8()
+        lvl[1] = ((start >> 8u8) & 0xFFu32).to_u8()
+        lvl[2] = ((start >> 16u8) & 0xFFu32).to_u8()
+        lvl[3] = ((start >> 24u8) & 0xFFu32).to_u8()
+        lvl[4] = nfc
+        let flags: u8 = (if legal { 0x04u8 } else { 0u8 }) | (if no_restart { 0x08u8 } else { 0u8 })
+        lvl[5] = flags
+        lvl[26] = restart_lim
+        lvl.push((xch_count & 0xFFu64).to_u8())
+        lvl.push(((xch_count >> 8u64) & 0xFFu64).to_u8())
+        let expected_text: str = ""
+        let i: u64 = 0u64
+        while i < xch_count {
+            let ch: u16 = 65u16 + i.to_u16()
+            lvl.push((ch & 0xFFu16).to_u8())
+            lvl.push((ch >> 8u8).to_u8())
+            expected_text.push(std.text.from_scalar(ch.to_u32()))
+            i = i + 1u64
+        }
+        match anydoc.formats.doc.lists.parse_lvl(lvl.view_of(), 0u64) {
+            .Some(pair) => {
+                let def: anydoc.formats.doc.lists.LevelDef = pair.0
+                let marker_ok: bool = if nfc == 0u8 {
+                    def.marker == .Some(anydoc.model.MarkerKind.Decimal)
+                } else if nfc == 1u8 {
+                    def.marker == .Some(anydoc.model.MarkerKind.UpperRoman)
+                } else if nfc == 2u8 {
+                    def.marker == .Some(anydoc.model.MarkerKind.LowerRoman)
+                } else if nfc == 3u8 {
+                    def.marker == .Some(anydoc.model.MarkerKind.UpperAlpha)
+                } else if nfc == 4u8 {
+                    def.marker == .Some(anydoc.model.MarkerKind.LowerAlpha)
+                } else {
+                    def.marker == .Some(anydoc.model.MarkerKind.Bullet)
+                }
+                let restart_ok: bool = if no_restart {
+                    def.restart == .Some(restart_lim.to_u32())
+                } else {
+                    def.restart == .None
+                }
+                let ordered: bool = nfc != 23u8
+                let text_ok: bool = if ordered {
+                    if xch_count == 0u64 {
+                        def.pattern.text.is_empty()
+                    } else {
+                        def.pattern.text.len() == 1u64 && match def.pattern.text[0].clone() {
+                            anydoc.shared.numbering.NumberText.Literal(s) => s == expected_text,
+                            _ => false,
+                        }
+                    }
+                } else {
+                    def.pattern.text.is_empty()
+                }
+                pair.1 == lvl.len() && def.start == start.to_u64() && marker_ok && restart_ok && def.pattern.legal == legal && text_ok
+            },
+            .None => false,
+        }
+    }
+}
+
+test "property: doc Runs lookup finds the run containing an fc" {
+    verify.property(seed: 808, trials: 200) { mut t =>
+        let n: u64 = t.uint_span(1u64, 8u64)
+        let runs: Vec<anydoc.formats.doc.Run> = []
+        let starts: Vec<u32> = []
+        let ends: Vec<u32> = []
+        let cur: u32 = 0u32
+        let i: u64 = 0u64
+        while i < n {
+            let gap: u32 = t.uint_span(0u64, 5u64).to_u32()
+            let width: u32 = t.uint_span(1u64, 10u64).to_u32()
+            let s: u32 = cur + gap
+            let e: u32 = s + width
+            starts.push(s)
+            ends.push(e)
+            runs.push(anydoc.formats.doc.Run {
+                fc_start: s,
+                fc_end: e,
+                props: anydoc.formats.doc.RunProps {
+                    chpx: [],
+                    istd: i.to_u16(),
+                    pap: anydoc.formats.doc.sprm.PapDelta.default(),
+                },
+            })
+            cur = e
+            i = i + 1u64
+        }
+        let rs: anydoc.formats.doc.Runs = anydoc.formats.doc.Runs.new(move runs)
+        let fc: u32 = t.uint_span(0u64, cur.to_u64() + 5u64).to_u32()
+        let got: Option<anydoc.formats.doc.RunProps> = rs.lookup(fc)
+        let expected_idx: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < starts.len() {
+            if starts[j] <= fc {
+                expected_idx = .Some(j)
+            }
+            j = j + 1u64
+        }
+        let expected_istd: Option<u16> = match expected_idx {
+            .Some(idx) => if fc < ends[idx] { .Some(idx.to_u16()) } else { .None },
+            .None => .None,
+        }
+        match got {
+            .Some(p) => match expected_istd {
+                .Some(e) => p.istd == e,
+                .None => false,
+            },
+            .None => match expected_istd {
+                .Some(_) => false,
+                .None => true,
+            },
+        }
+    }
+}
+
+test "phase2 doc: fixtures are detected from content" {
+    provide { std.sys.SystemFs } {
+        let cases: [str; 4] = [
+            "handmade-blockstyle.doc",
+            "handmade-cyrillic.doc",
+            "handmade-shiftjis.doc",
+            "text.doc",
+        ]
+        for fixture in cases {
+            let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/doc/${fixture}")?
+            assert anydoc.Format.from_bytes(bytes) == .Some(anydoc.Format.Doc)
+        }
+    }
+}
