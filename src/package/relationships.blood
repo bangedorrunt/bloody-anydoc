@@ -31,6 +31,15 @@ pub fn Relationships.get(rels: Relationships, id: str) -> Option<Relationship> {
     }
 }
 
+/// All relationships as (id, relationship) pairs.
+pub fn Relationships.entries(rels: Relationships) -> Vec<(str, Relationship)> {
+    let out: Vec<(str, Relationship)> = []
+    for (k, r) in rels.map.clone().into_entries() {
+        out.push((k, r))
+    }
+    out
+}
+
 /// Internal-mode target for an id, the common case for parts.
 pub fn Relationships.internal_target(rels: Relationships, id: str) -> Option<str> {
     match rels.get(id) {
