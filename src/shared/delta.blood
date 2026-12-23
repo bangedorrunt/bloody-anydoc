@@ -1,0 +1,67 @@
+namespace anydoc.shared.delta
+
+// Tri-state style deltas used during cascade resolution.
+
+@derive(Copy, Eq)
+pub struct StyleDelta {
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub strike: Option<bool> = .None
+    pub code: Option<bool> = .None
+}
+
+pub fn StyleDelta.empty() -> StyleDelta {
+    StyleDelta { bold: .None, italic: .None, strike: .None, code: .None }
+}
+
+/// Overlay `child` on `self`: an explicit child value (on or off) wins.
+pub fn StyleDelta.merge(base: StyleDelta, child: StyleDelta) -> StyleDelta {
+    StyleDelta {
+        bold: match child.bold { .Some(v) => .Some(v), .None => base.bold },
+        italic: match child.italic { .Some(v) => .Some(v), .None => base.italic },
+        strike: match child.strike { .Some(v) => .Some(v), .None => base.strike },
+        code: match child.code { .Some(v) => .Some(v), .None => base.code },
+    }
+}
+
+pub fn StyleDelta.apply(d: StyleDelta, base: anydoc.model.Style) -> anydoc.model.Style {
+    anydoc.model.Style {
+        bold: match d.bold { .Some(v) => v, .None => base.bold },
+        italic: match d.italic { .Some(v) => v, .None => base.italic },
+        strike: match d.strike { .Some(v) => v, .None => base.strike },
+        code: match d.code { .Some(v) => v, .None => base.code },
+    }
+}
+
+pub fn StyleDelta.resolve(d: StyleDelta) -> anydoc.model.Style {
+    d.apply(anydoc.model.Style.plain())
+}
+
+/// Drop from every run the emphasis `base` already carries.
+pub fn rebase_emphasis(mut inlines: Vec<anydoc.model.Inline>, base: anydoc.model.Style) {
+    if base == anydoc.model.Style.plain() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < inlines.len() {
+        let cur: anydoc.model.Inline = inlines[i].clone()
+        match cur {
+            anydoc.model.Inline.Text { text, style } => {
+                let s: anydoc.model.Style = anydoc.model.Style {
+                    bold: style.bold && !base.bold,
+                    italic: style.italic && !base.italic,
+                    strike: style.strike && !base.strike,
+                    code: style.code,
+                }
+                inlines[i] = anydoc.model.Inline.Text { text, style: s }
+            },
+            anydoc.model.Inline.Link { content, target } => {
+                let c: Vec<anydoc.model.Inline> = content.clone()
+                rebase_emphasis(mut c, base)
+                inlines[i] = anydoc.model.Inline.Link { content: c, target }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+}

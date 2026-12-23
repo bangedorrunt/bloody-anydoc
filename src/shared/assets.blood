@@ -1,0 +1,96 @@
+namespace anydoc.shared.assets
+
+// Embedded-asset accumulation with the fixed retained-bytes cap.
+
+pub struct AssetSink {
+    pub assets: Vec<anydoc.model.Asset> = []
+    by_part: Map<str, anydoc.model.AssetId> = Map.new<str, anydoc.model.AssetId>()
+    pub total: u64 = 0u64
+}
+
+pub fn AssetSink.new() -> AssetSink {
+    AssetSink { assets: [], by_part: Map.new<str, anydoc.model.AssetId>(), total: 0u64 }
+}
+
+/// Retain an asset's bytes (copied only when the part is not already
+/// retained). Crossing the retained-bytes cap is a hard error.
+pub fn AssetSink.add(
+    mut sink: AssetSink,
+    media_type: str,
+    origin_part: str,
+    bytes: [u8],
+) -> Result<anydoc.model.AssetId, anydoc.error.ConvertError> {
+    match sink.by_part.lookup(origin_part) {
+        .Some(id) => return .Ok(id),
+        .None => {},
+    }
+    sink.total = sink.total + bytes.len()
+    if sink.total > anydoc.package.limits.MAX_ASSET_TOTAL_BYTES {
+        return .Err(anydoc.error.ConvertError.ResourceLimit {
+            limit: "max_asset_total_bytes",
+            detail: "embedded assets exceed the retained-bytes cap",
+        })
+    }
+    let id: anydoc.model.AssetId = anydoc.model.AssetId { index: sink.assets.len() }
+    sink.by_part.insert(origin_part.clone(), id)
+    sink.assets.push(anydoc.model.Asset {
+        id,
+        media_type: media_type.clone(),
+        origin_part: origin_part.clone(),
+        bytes: bytes.to_vec(),
+    })
+    .Ok(id)
+}
+
+/// Resolve an image relationship to its source.
+pub fn rel_image_source(
+    mut pkg: anydoc.package.archive.Package,
+    rels: anydoc.package.relationships.Relationships,
+    base_part: str,
+    mut assets: AssetSink,
+    rel_id: str,
+) -> Result<Option<anydoc.model.ImageSource>, anydoc.error.ConvertError> {
+    let rel: anydoc.package.relationships.Relationship = match rels.get(rel_id) {
+        .Some(r) => r,
+        .None => return .Ok(.None),
+    }
+    match rel.mode {
+        anydoc.package.relationships.TargetMode.External => {
+            if rel.target.is_empty() {
+                return .Ok(.None)
+            }
+            return .Ok(.Some(anydoc.model.ImageSource.External(rel.target.clone())))
+        },
+        anydoc.package.relationships.TargetMode.Internal => {},
+    }
+    match anydoc.package.relationships.rel_target_bytes(mut pkg, rels, base_part, rel_id)? {
+        .Some((part, bytes)) => {
+            let media: str = media_type_for(part)
+            let id: anydoc.model.AssetId = assets.add(media, part, bytes.view_of())?
+            .Ok(.Some(anydoc.model.ImageSource.Asset(id)))
+        },
+        .None => .Ok(.None),
+    }
+}
+
+/// MIME type from a part path's extension.
+pub fn media_type_for(part: str) -> str {
+    let slash: u64 = try { part.rfind("/")? } catch { NotFound => 0u64 }
+    let basev: view str = part[slash..]
+    let dot: u64 = try { basev.rfind(".")? } catch { NotFound => return "application/octet-stream" }
+    let extv: view str = basev[dot + 1u64..]
+    let ext_owned: str = extv.to_owned()
+    let ext: str = std.text.ascii_lower_str(ext_owned)
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "svg" => "image/svg+xml",
+        "emf" => "image/emf",
+        "wmf" => "image/wmf",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+}

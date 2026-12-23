@@ -1,0 +1,146 @@
+namespace anydoc.package.relationships
+
+// OPC relationship parts, typed.
+
+pub const REL_OFFICE_DOCUMENT: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+pub const REL_STYLES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
+pub const REL_NUMBERING: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
+pub const REL_FOOTNOTES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
+pub const REL_ENDNOTES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"
+
+@derive(Copy, Eq)
+pub enum TargetMode {
+    Internal
+    External
+}
+
+pub struct Relationship {
+    pub target: str
+    pub rel_type: str
+    pub mode: TargetMode
+}
+
+pub struct Relationships {
+    map: Map<str, Relationship> = Map.new<str, Relationship>()
+}
+
+pub fn Relationships.get(rels: Relationships, id: str) -> Option<Relationship> {
+    match rels.map.lookup(id) {
+        .Some(r) => .Some(r.clone()),
+        .None => .None,
+    }
+}
+
+/// Internal-mode target for an id, the common case for parts.
+pub fn Relationships.internal_target(rels: Relationships, id: str) -> Option<str> {
+    match rels.get(id) {
+        .Some(r) => match r.mode {
+            TargetMode.Internal => .Some(r.target.clone()),
+            TargetMode.External => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The internal-mode relationship of a given type, lowest id first.
+pub fn Relationships.first_of_type(rels: Relationships, rel_type: str) -> Option<Relationship> {
+    let best_id: Option<str> = .None
+    let best: Option<Relationship> = .None
+    for (k, r) in rels.map.clone().into_entries() {
+        if r.rel_type == rel_type && r.mode == TargetMode.Internal {
+            match best_id {
+                .None => {
+                    best_id = .Some(k.clone())
+                    best = .Some(r.clone())
+                },
+                .Some(bid) => {
+                    if k < bid {
+                        best_id = .Some(k.clone())
+                        best = .Some(r.clone())
+                    }
+                },
+            }
+        }
+    }
+    best
+}
+
+/// Read a relationships part. An absent, unreadable, or corrupt part yields
+/// an empty map.
+pub fn read_rels(mut pkg: anydoc.package.archive.Package, part: str) -> Result<Relationships, anydoc.error.ConvertError> {
+    let root_opt: Option<anydoc.package.xml.Dom> = pkg.optional_xml_part(part)?
+    let root: anydoc.package.xml.Dom = match root_opt {
+        .Some(r) => r,
+        .None => return .Ok(Relationships { map: Map.new<str, Relationship>() }),
+    }
+    let map: Map<str, Relationship> = Map.new<str, Relationship>()
+    for rid in root.descendants(0u64, anydoc.package.xml.NS_PKG_RELS, "Relationship") {
+        let id_opt: Option<str> = root.attr_any(rid, "Id")
+        let target_opt: Option<str> = root.attr_any(rid, "Target")
+        let id: str = match id_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let target: str = match target_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let mode: TargetMode = match root.attr_any(rid, "TargetMode") {
+            .Some(m) => {
+                if std.text.ascii_lower_str(m) == "external" {
+                    TargetMode.External
+                } else {
+                    TargetMode.Internal
+                }
+            },
+            .None => TargetMode.Internal,
+        }
+        let raw_type: str = match root.attr_any(rid, "Type") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let rel_type: str = match anydoc.package.xml.normalize_ooxml_uri(raw_type) {
+            .Some(n) => n,
+            .None => raw_type.clone(),
+        }
+        map.insert(id.clone(), Relationship { target, rel_type, mode })
+    }
+    .Ok(Relationships { map })
+}
+
+/// Load an internal relationship target's bytes, resolved against the part
+/// the relationship appears in.
+pub fn rel_target_bytes(
+    mut pkg: anydoc.package.archive.Package,
+    rels: Relationships,
+    base_part: str,
+    rel_id: str,
+) -> Result<Option<(str, Vec<u8>)>, anydoc.error.ConvertError> {
+    let rel: Relationship = match rels.get(rel_id) {
+        .Some(r) => r,
+        .None => return .Ok(.None),
+    }
+    match rel.mode {
+        TargetMode.External => return .Ok(.None),
+        TargetMode.Internal => {},
+    }
+    let target: anydoc.package.path.Target = match anydoc.package.path.resolve(base_part, rel.target) {
+        .Ok(t) => t,
+        .Err(_) => return .Ok(.None),
+    }
+    match pkg.optional_part(target.path) {
+        .Ok(.Some(bytes)) => .Ok(.Some((target.path, bytes))),
+        .Ok(.None) => .Ok(.None),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Conventional rels part name for a part.
+pub fn rels_part_for(part: str) -> str {
+    let slash: u64 = try { part.rfind("/")? } catch { NotFound => return "_rels/${part}.rels" }
+    let dirv: view str = part[0u64..slash]
+    let filev: view str = part[slash + 1u64..]
+    let dir: str = dirv.to_owned()
+    let file: str = filev.to_owned()
+    "${dir}/_rels/${file}.rels"
+}

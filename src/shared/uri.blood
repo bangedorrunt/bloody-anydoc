@@ -1,0 +1,39 @@
+namespace anydoc.shared.uri
+
+// URI classification shared across frontends.
+
+fn has_scheme(s: str) -> bool {
+    let colon: u64 = try { s.find(":")? } catch { NotFound => return false }
+    if colon == 0u64 {
+        return false
+    }
+    let first: u8 = s.byte(0u64)
+    if !std.text.is_ascii_alpha(first) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < colon {
+        let b: u8 = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// True for Windows drive-letter paths (`C:\...`, `C:/...`).
+fn is_drive_path(s: str) -> bool {
+    if s.len() < 3u64 {
+        return false
+    }
+    let b0: u8 = s.byte(0u64)
+    let b1: u8 = s.byte(1u64)
+    let b2: u8 = s.byte(2u64)
+    std.text.is_ascii_alpha(b0) && b1 == 58u8 && (b2 == 92u8 || b2 == 47u8)
+}
+
+/// True when `s` should be treated as an absolute URI with a scheme.
+pub fn is_absolute_uri(s: str) -> bool {
+    has_scheme(s) && !is_drive_path(s)
+}

@@ -1,0 +1,346 @@
+namespace anydoc.shared_tests
+
+test "text: join controls preserved" {
+    assert anydoc.shared.text.clean_text("می\u{200c}خواهم") == "می\u{200c}خواهم"
+    assert anydoc.shared.text.clean_text("👨\u{200d}👩\u{200d}👧") == "👨\u{200d}👩\u{200d}👧"
+}
+
+test "text: layout invisibles stripped" {
+    assert anydoc.shared.text.clean_text("a\u{ad}b\u{200b}c\u{feff}d\u{a0}e") == "abcd e"
+    assert anydoc.shared.text.clean_text("a\r\nb\nc\td") == "a b c\td"
+    assert anydoc.shared.text.collapse_ws("  a \n\t b  ") == " a b "
+}
+
+test "uri: schemes follow rfc 3986" {
+    assert anydoc.shared.uri.is_absolute_uri("https://e.com")
+    assert anydoc.shared.uri.is_absolute_uri("mailto:x@y")
+    assert anydoc.shared.uri.is_absolute_uri("a:relative-scheme-uri")
+    assert anydoc.shared.uri.is_absolute_uri("view-source:x")
+    assert !anydoc.shared.uri.is_absolute_uri("1http:x")
+    assert !anydoc.shared.uri.is_absolute_uri("no scheme here")
+    assert !anydoc.shared.uri.is_absolute_uri(":empty")
+    assert !anydoc.shared.uri.is_absolute_uri("path/with:colon")
+}
+
+test "uri: drive paths are not uris" {
+    assert !anydoc.shared.uri.is_absolute_uri("C:\\docs\\a.doc")
+    assert !anydoc.shared.uri.is_absolute_uri("c:/docs/a.doc")
+    assert anydoc.shared.uri.is_absolute_uri("https://e.com")
+}
+
+test "delta: explicit off beats inherited on" {
+    let base: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta { bold: .Some(true), italic: .None, strike: .None, code: .None }
+    let child: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta { bold: .Some(false), italic: .None, strike: .None, code: .None }
+    assert base.merge(child).resolve() == anydoc.model.Style.plain()
+}
+
+test "delta: unset inherits" {
+    let base: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta { bold: .Some(true), italic: .Some(true), strike: .None, code: .None }
+    let child: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta { bold: .None, italic: .Some(false), strike: .None, code: .None }
+    let resolved: anydoc.model.Style = base.merge(child).resolve()
+    assert resolved.bold
+    assert !resolved.italic
+}
+
+test "delta: rebase emphasis drops base styling" {
+    let inlines: Vec<anydoc.model.Inline> = [
+        anydoc.model.Inline.Text { text: "a", style: anydoc.model.Style { bold: true, italic: true, strike: false, code: false } },
+        anydoc.model.Inline.Link { content: [anydoc.model.Inline.Text { text: "b", style: anydoc.model.Style { bold: true, italic: false, strike: false, code: false } }], target: anydoc.model.LinkTarget.External("u") },
+    ]
+    anydoc.shared.delta.rebase_emphasis(mut inlines, anydoc.model.Style { bold: true, italic: false, strike: false, code: false })
+    match inlines[0].clone() {
+        anydoc.model.Inline.Text { style, .. } => {
+            assert !style.bold
+            assert style.italic
+        },
+        _ => assert false,
+    }
+    match inlines[1].clone() {
+        anydoc.model.Inline.Link { content, .. } => match content[0].clone() {
+            anydoc.model.Inline.Text { style, .. } => assert !style.bold,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "assets: repeated origin parts share one asset" {
+    let sink: anydoc.shared.assets.AssetSink = anydoc.shared.assets.AssetSink.new()
+    let a: anydoc.model.AssetId = sink.add("image/png", "media/one.png", [1u8, 2u8, 3u8])?
+    let b: anydoc.model.AssetId = sink.add("image/png", "media/one.png", [1u8, 2u8, 3u8])?
+    assert a == b
+    assert sink.assets.len() == 1u64
+    assert sink.total == 3u64
+}
+
+test "assets: crossing the cap is a hard error" {
+    let sink: anydoc.shared.assets.AssetSink = anydoc.shared.assets.AssetSink.new()
+    sink.total = anydoc.package.limits.MAX_ASSET_TOTAL_BYTES - 10u64
+    let res: Result<anydoc.model.AssetId, anydoc.error.ConvertError> = sink.add("image/png", "media/big.png", [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.ResourceLimit { limit, .. } => assert limit == "max_asset_total_bytes",
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "assets: media type from extension" {
+    assert anydoc.shared.assets.media_type_for("media/a.PNG") == "image/png"
+    assert anydoc.shared.assets.media_type_for("a.jpeg") == "image/jpeg"
+    assert anydoc.shared.assets.media_type_for("a.bin") == "application/octet-stream"
+    assert anydoc.shared.assets.media_type_for("noext") == "application/octet-stream"
+}
+
+priv fn detect_header(rows: Vec<Vec<str>>) -> u64 {
+    let cells: Vec<Vec<anydoc.model.Cell>> = []
+    for r in rows {
+        let row: Vec<anydoc.model.Cell> = []
+        for t in r {
+            row.push(anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(t)]))
+        }
+        cells.push(row)
+    }
+    let table: anydoc.model.Table = anydoc.model.Table.from_rows(cells, 0u64, anydoc.model.TableKind.Data)
+    anydoc.shared.header.resolve_header_rows(table, 0u64)
+}
+
+test "header: labels over typed columns are a header" {
+    assert detect_header([["name", "qty"], ["a", "1"], ["b", "2"]]) == 1u64
+    assert detect_header([["when", "ok"], ["2026-03-15", "TRUE"], ["2026-03-16", "FALSE"]]) == 1u64
+}
+
+test "header: a first data row is not a header" {
+    assert detect_header([["36", "12", "aka"], ["173", "57", "aka"], ["306", "220", "aka"]]) == 0u64
+}
+
+test "header: a label repeated below is data" {
+    assert detect_header([["x", "aka"], ["y", "aka"], ["z", "aka"]]) == 0u64
+}
+
+test "header: all text falls back to row shape" {
+    assert detect_header([["col1", "col2"], ["naïve", "café"], ["Αθήνα", "数据"]]) == 1u64
+    let long: str = std.text.repeat("l", 65u64)
+    assert detect_header([[long, "col2"], ["a", "b"], ["c", "d"]]) == 0u64
+}
+
+test "header: structural vetoes" {
+    assert detect_header([["Q1 report"], ["a", "1"], ["b", "2"]]) == 0u64
+    assert detect_header([["name", ""], ["a", "1"], ["b", "2"]]) == 0u64
+    assert detect_header([["name", "name"], ["a", "1"], ["b", "2"]]) == 0u64
+    assert detect_header([["name", "qty"]]) == 0u64
+}
+
+test "header: a leading index column may be unlabelled" {
+    assert detect_header([["", "qty"], ["a", "1"], ["b", "2"]]) == 1u64
+}
+
+test "header: a mixed column abstains rather than voting against" {
+    assert detect_header([["kind", "value"], ["percent", "15.5%"], ["date", "2026-03-15"]]) == 1u64
+}
+
+test "header: declared rows clamp to grid" {
+    let table: anydoc.model.Table = anydoc.model.Table.from_rows([[anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("a")])]], 5u64, anydoc.model.TableKind.Data)
+    assert anydoc.shared.header.resolve_header_rows(table, 5u64) == 1u64
+}
+
+priv fn mathml(body: str) -> str fails { anydoc.error.ConvertError } {
+    let xml: str = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\">${body}</math>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let math_id: u64 = dom.child_elems(0u64)[0]
+    anydoc.shared.math.mathml.mathml_to_tex(dom, math_id)
+}
+
+test "mathml: prefers a tex annotation and drops the rest" {
+    let tex: str = mathml("<semantics><mrow><mi>x</mi><mo>=</mo><mn>1</mn></mrow><annotation encoding=\"application/x-tex\">x = 1</annotation><annotation encoding=\"StarMath 5.0\">x = 1</annotation></semantics>")?
+    assert tex == "x = 1"
+}
+
+test "mathml: presentation tree converts" {
+    let tex: str = mathml("<mrow><mi>f</mi><mo>⁡</mo><mfenced><mi>x</mi></mfenced><mo>=</mo><munderover><mo>∑</mo><mrow><mi>k</mi><mo>=</mo><mn>0</mn></mrow><mi>∞</mi></munderover><mfrac><msup><mi>x</mi><mi>k</mi></msup><mrow><mi>k</mi><mo>!</mo></mrow></mfrac><mo>+</mo><msqrt><mi>π</mi></msqrt><mover><mi>v</mi><mo>→</mo></mover><mi>sin</mi><mtext>for</mtext></mrow>")?
+    assert tex == "f\\left(x\\right)=\\sum_{k=0}^{\\infty}\\frac{x^{k}}{k!}+\\sqrt{\\pi}\\vec{v}\\sin\\text{for}"
+}
+
+test "mathml: display attribute selects block layout" {
+    let xml: str = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"block\"><mi>x</mi></math>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let math_id: u64 = dom.child_elems(0u64)[0]
+    assert anydoc.shared.math.mathml.mathml_is_display(dom, math_id)
+}
+
+priv fn test_pkg() -> anydoc.package.archive.Package fails { anydoc.error.ConvertError, zip.Error } {
+    let za: zip.Archive = zip.Archive.new()
+    za.put("x", std.bytes.of_str("x").view_of(), zip.Method.Stored)?
+    anydoc.package.archive.Package.open(za.to_bytes())?
+}
+
+priv fn blocks_with_css(html: str, css: str) -> Vec<anydoc.model.Block> fails { anydoc.error.ConvertError, zip.Error } {
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(html))?
+    let body_id: u64 = dom.child_elems(0u64)[0]
+    let sheet: anydoc.shared.html.Stylesheet = anydoc.shared.html.Stylesheet.new()
+    sheet.add(css)
+    let env: anydoc.shared.html.HtmlEnv = anydoc.shared.html.HtmlEnv {
+        pkg: test_pkg()?,
+        assets: anydoc.shared.assets.AssetSink.new(),
+        chapter_path: "",
+        spine_parts: Set.new<str>(),
+    }
+    let (blocks, env2) = anydoc.shared.html.to_blocks(move dom, body_id, move sheet, move env)?
+    blocks
+}
+
+priv fn blocks(html: str) -> Vec<anydoc.model.Block> fails { anydoc.error.ConvertError, zip.Error } {
+    blocks_with_css(html, "")?
+}
+
+priv fn para_text(block: anydoc.model.Block) -> str {
+    match block {
+        anydoc.model.Block.Paragraph(inlines) => anydoc.model.inlines_to_plain_text(inlines),
+        _ => "",
+    }
+}
+
+priv fn first_text_style(inlines: Vec<anydoc.model.Inline>) -> anydoc.model.Style {
+    for inline in inlines {
+        match inline {
+            anydoc.model.Inline.Text { style, .. } => return style,
+            anydoc.model.Inline.Link { content, .. } => return first_text_style(content),
+            _ => {},
+        }
+    }
+    anydoc.model.Style.plain()
+}
+
+test "html: whitespace collapses across inline boundaries" {
+    let out: Vec<anydoc.model.Block> = blocks("<body><p>foo<span> </span>bar</p></body>")?
+    assert para_text(out[0].clone()) == "foo bar"
+    let out2: Vec<anydoc.model.Block> = blocks("<body><p>foo <span> bar</span></p></body>")?
+    assert para_text(out2[0].clone()) == "foo bar"
+    let out3: Vec<anydoc.model.Block> = blocks("<body><p>  foo\n  bar  </p></body>")?
+    assert para_text(out3[0].clone()) == "foo bar "
+}
+
+test "html: link label whitespace joins the surrounding run" {
+    let out: Vec<anydoc.model.Block> = blocks("<body><p>foo <a href=\"u\"> bar</a></p></body>")?
+    match out[0].clone() {
+        anydoc.model.Block.Paragraph(inlines) => {
+            let found: bool = false
+            for inline in inlines {
+                match inline {
+                    anydoc.model.Inline.Link { content, .. } => {
+                        assert anydoc.model.inlines_to_plain_text(content) == "bar"
+                        found = true
+                    },
+                    _ => {},
+                }
+            }
+            assert found
+        },
+        _ => assert false,
+    }
+    let out2: Vec<anydoc.model.Block> = blocks("<body><p>foo<a href=\"u\"> bar</a></p></body>")?
+    assert para_text(out2[0].clone()) == "foo bar"
+}
+
+test "html: inline style overrides the tag default" {
+    let out: Vec<anydoc.model.Block> = blocks("<body><p><b style=\"font-weight: normal\">x</b></p></body>")?
+    match out[0].clone() {
+        anydoc.model.Block.Paragraph(inlines) => assert !first_text_style(inlines).bold,
+        _ => assert false,
+    }
+}
+
+test "html: important declarations win the cascade" {
+    let css: str = "span.x { font-weight: bold !important } span.x { font-weight: normal }"
+    let out: Vec<anydoc.model.Block> = blocks_with_css("<body><p><span class=\"x\">x</span></p></body>", css)?
+    match out[0].clone() {
+        anydoc.model.Block.Paragraph(inlines) => assert first_text_style(inlines).bold,
+        _ => assert false,
+    }
+}
+
+test "html: heading styling stays out of its content" {
+    let css: str = "h2 { font-style: italic; font-weight: bold }"
+    let out: Vec<anydoc.model.Block> = blocks_with_css("<body><h2>title <b>b</b></h2></body>", css)?
+    match out[0].clone() {
+        anydoc.model.Block.Heading { content, .. } => assert first_text_style(content) == anydoc.model.Style.plain(),
+        _ => assert false,
+    }
+    let out2: Vec<anydoc.model.Block> = blocks_with_css("<body><h2>title <b>b</b></h2></body>", "")?
+    match out2[0].clone() {
+        anydoc.model.Block.Heading { content, .. } => {
+            assert first_text_style(content.clone()) == anydoc.model.Style.plain()
+            let last: anydoc.model.Inline = content[content.len() - 1u64].clone()
+            match last {
+                anydoc.model.Inline.Text { style, .. } => assert style.bold,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "html: extreme ordered list values do not overflow" {
+    let html: str = "<body><ol start=\"9223372036854775807\"><li>a</li><li>b</li><li value=\"-9223372036854775808\">c</li><li>d</li></ol></body>"
+    let out: Vec<anydoc.model.Block> = blocks(html)?
+    assert !out.is_empty()
+}
+
+test "html: rowspan zero spans to the end of the row group" {
+    let html: str = "<body><table><tbody><tr><td rowspan=\"0\">tall</td><td>a</td></tr><tr><td>b</td></tr></tbody><tbody><tr><td>c</td><td>d</td></tr></tbody></table></body>"
+    let out: Vec<anydoc.model.Block> = blocks(html)?
+    match out[0].clone() {
+        anydoc.model.Block.Table(t) => {
+            match t.grid[0][0].clone() {
+                anydoc.model.CellSlot.Origin(c) => assert c.row_span == 2u32,
+                _ => assert false,
+            }
+            match t.grid[1][0].clone() {
+                anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+                    assert origin_row == 0u64
+                    assert origin_col == 0u64
+                },
+                _ => assert false,
+            }
+            match t.grid[2][0].clone() {
+                anydoc.model.CellSlot.Origin(_) => {},
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "anchors: slugs keep word forming characters" {
+    assert anydoc.render.anchors.gfm_slug("Hello World!") == "hello-world"
+    assert anydoc.render.anchors.gfm_slug("  leading and trailing  ") == "leading-and-trailing"
+    assert anydoc.render.anchors.gfm_slug("under_score and hy-phen") == "under_score-and-hy-phen"
+    assert anydoc.render.anchors.gfm_slug("C++ & Rust") == "c--rust"
+    assert anydoc.render.anchors.gfm_slug("étude précomposée") == "étude-précomposée"
+    assert anydoc.render.anchors.gfm_slug("combining n\u{0303} tilde") == "combining-n\u{0303}-tilde"
+    assert anydoc.render.anchors.gfm_slug("日本語の見出し") == "日本語の見出し"
+}
+
+test "anchors: connector punctuation is kept" {
+    assert anydoc.render.anchors.gfm_slug("a‿b undertie") == "a‿b-undertie"
+    assert anydoc.render.anchors.gfm_slug("a⁀b tie") == "a⁀b-tie"
+    assert anydoc.render.anchors.gfm_slug("a＿b fullwidth") == "a＿b-fullwidth"
+}
+
+test "anchors: punctuation and symbols drop" {
+    assert anydoc.render.anchors.gfm_slug("quotes 'single' \"double\"") == "quotes-single-double"
+    assert anydoc.render.anchors.gfm_slug("copyright © and € and ∑") == "copyright--and--and-"
+    assert anydoc.render.anchors.gfm_slug("parens (and) [brackets]") == "parens-and-brackets"
+}
+
+test "anchors: empty slugs become section" {
+    assert anydoc.render.anchors.gfm_slug("!!!") == "section"
+    assert anydoc.render.anchors.gfm_slug("") == "section"
+}
+
+test "anchors: sanitize id" {
+    assert anydoc.render.anchors.sanitize_id("My Mark") == "my-mark"
+    assert anydoc.render.anchors.sanitize_id("--a__b--") == "a__b"
+    assert anydoc.render.anchors.sanitize_id("!!!") == "anchor"
+}

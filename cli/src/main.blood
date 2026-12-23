@@ -1,0 +1,100 @@
+namespace anydoc
+
+// Minimal CLI entry for building and differential tests. The core library is
+// the deliverable; this mirrors the reference `examples/convert.rs` flags.
+
+fn write_stdout(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let input: str = ""
+        let output: Option<str> = .None
+        let format: Option<anydoc.Format> = .None
+        let bad_format: str = ""
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "-o" || a == "--output" {
+                i = i + 1u64
+                if i < args.len() {
+                    output = .Some(args[i].clone())
+                }
+            } else if a == "-f" || a == "--format" {
+                i = i + 1u64
+                if i < args.len() {
+                    match anydoc.Format.from_extension(args[i]) {
+                        .Some(f) => format = .Some(f),
+                        .None => bad_format = args[i].clone(),
+                    }
+                }
+            } else if a == "--assets" {
+                i = i + 1u64
+            } else {
+                input = a
+            }
+            i = i + 1u64
+        }
+        if !bad_format.is_empty() {
+            std.sys.Stdio.eprintln("error: unknown format: ${bad_format}")
+            return 1u8
+        }
+        if input.is_empty() {
+            std.sys.Stdio.eprintln("usage: anydoc <file> [-f csv] [-o out.md]")
+            return 1u8
+        }
+        let bytes: Vec<u8> = try { std.sys.Fs.read(input)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: io error: failed to read ${input}")
+                return 1u8
+            },
+        }
+        let chosen: Option<anydoc.Format> = match format {
+            .Some(f) => .Some(f),
+            .None => match anydoc.Format.from_bytes(bytes.clone()) {
+                .Some(f) => .Some(f),
+                .None => anydoc.Format.from_path(input),
+            },
+        }
+        let fmt: anydoc.Format = match chosen {
+            .Some(f) => f,
+            .None => {
+                std.sys.Stdio.eprintln("error: unsupported input: unrecognized file content and extension: ${input}")
+                return 1u8
+            },
+        }
+        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(fmt))
+        match res {
+            .Ok(md) => {
+                match output {
+                    .Some(out) => {
+                        let w: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(out, std.bytes.of_str(md))?) } catch { e => .Err(e) }
+                        match w {
+                            .Ok(_) => 0u8,
+                            .Err(_) => {
+                                std.sys.Stdio.eprintln("error: io error: failed to write ${out}")
+                                1u8
+                            },
+                        }
+                    },
+                    .None => {
+                        let w: Result<(), std.sys.IoError> = try { .Ok(write_stdout(md)?) } catch { e => .Err(e) }
+                        match w {
+                            .Ok(_) => 0u8,
+                            .Err(_) => {
+                                std.sys.Stdio.eprintln("error: io error: failed to write stdout")
+                                1u8
+                            },
+                        }
+                    },
+                }
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: ${anydoc.error.ConvertError.message(e)}")
+                1u8
+            },
+        }
+    }
+}

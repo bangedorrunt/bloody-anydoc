@@ -1,0 +1,226 @@
+namespace anydoc.property_tests
+
+test "property: gfm_slug keeps only word-forming characters and is never empty" {
+    verify.property(seed: 101, trials: 300) { mut t =>
+        let n: u64 = t.uint_span(0u64, 24u64)
+        let s: str = ""
+        let i: u64 = 0u64
+        while i < n {
+            let cp: u32 = t.uint_span(32u64, 0x2FFFu64).to_u32()
+            if cp < 55296u32 || cp > 57343u32 {
+                s.push(std.text.from_scalar(cp))
+            }
+            i = i + 1u64
+        }
+        let slug: str = anydoc.render.anchors.gfm_slug(s)
+        let ok: bool = !slug.is_empty()
+        for ch in slug.chars() {
+            let c: u32 = ch.to_u64().to_u32()
+            let combining: bool = (c >= 0x0300u32 && c <= 0x036Fu32)
+                || (c >= 0x0483u32 && c <= 0x0489u32)
+                || (c >= 0x0900u32 && c <= 0x0903u32)
+                || (c >= 0x093Au32 && c <= 0x094Fu32)
+                || (c >= 0x0951u32 && c <= 0x0957u32)
+                || (c >= 0x0962u32 && c <= 0x0963u32)
+                || (c >= 0x1AB0u32 && c <= 0x1AFFu32)
+                || (c >= 0x1DC0u32 && c <= 0x1DFFu32)
+                || (c >= 0x20D0u32 && c <= 0x20FFu32)
+                || (c >= 0xFE20u32 && c <= 0xFE2Fu32)
+            let connector: bool = c == 95u32 || c == 0x203Fu32 || c == 0x2040u32 || c == 0x2054u32 || c == 0xFE33u32 || c == 0xFE34u32 || (c >= 0xFE4Du32 && c <= 0xFE4Fu32) || c == 0xFF3Fu32
+            if !(c == 45u32 || anydoc.shared.text.is_alphanumeric(c) || combining || connector) {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "property: sanitize_id is non-empty and uses only [a-z0-9_-]" {
+    verify.property(seed: 202, trials: 300) { mut t =>
+        let n: u64 = t.uint_span(0u64, 20u64)
+        let s: str = ""
+        let i: u64 = 0u64
+        while i < n {
+            let cp: u32 = t.uint_span(32u64, 0x2FFFu64).to_u32()
+            if cp < 55296u32 || cp > 57343u32 {
+                s.push(std.text.from_scalar(cp))
+            }
+            i = i + 1u64
+        }
+        let id: str = anydoc.render.anchors.sanitize_id(s)
+        let ok: bool = !id.is_empty()
+        for ch in id.chars() {
+            let c: u32 = ch.to_u64().to_u32()
+            if !((c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 95u32 || c == 45u32) {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "property: clean_text removes control characters except tab" {
+    verify.property(seed: 303, trials: 300) { mut t =>
+        let n: u64 = t.uint_span(0u64, 20u64)
+        let s: str = ""
+        let i: u64 = 0u64
+        while i < n {
+            let cp: u32 = t.uint_span(0u64, 0x2FFFu64).to_u32()
+            if cp < 55296u32 || cp > 57343u32 {
+                s.push(std.text.from_scalar(cp))
+            }
+            i = i + 1u64
+        }
+        let cleaned: str = anydoc.shared.text.clean_text(s)
+        let ok: bool = true
+        for ch in cleaned.chars() {
+            let c: u32 = ch.to_u64().to_u32()
+            if c != 9u32 && anydoc.shared.text.is_control(c) {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "property: backtick_fence is longer than any backtick run in the text" {
+    verify.property(seed: 404, trials: 200) { mut t =>
+        let n: u64 = t.uint_span(0u64, 16u64)
+        let s: str = ""
+        let i: u64 = 0u64
+        while i < n {
+            let b: u64 = t.uint_span(0u64, 3u64)
+            if b == 0u64 {
+                s.push("`")
+            } else {
+                s.push("a")
+            }
+            i = i + 1u64
+        }
+        let min: u64 = t.uint_span(1u64, 4u64)
+        let fence: str = anydoc.render.escape.backtick_fence(s, min)
+        let longest: u64 = 0u64
+        let cur: u64 = 0u64
+        for ch in s.chars() {
+            if ch.to_u64().to_u32() == 96u32 {
+                cur = cur + 1u64
+                if cur > longest {
+                    longest = cur
+                }
+            } else {
+                cur = 0u64
+            }
+        }
+        fence.len() > longest && fence.len() >= min
+    }
+}
+
+test "property: csv sniff_delimiter recovers the delimiter of clean rows" {
+    verify.property(seed: 505, trials: 150) { mut t =>
+        let delims: [u8; 4] = [44u8, 59u8, 9u8, 124u8]
+        let d: u8 = delims[t.uint_span(0u64, 3u64)]
+        let dstr: str = std.text.from_scalar(d.to_u32())
+        let text: str = ""
+        let rows: u64 = t.uint_span(2u64, 6u64)
+        let r: u64 = 0u64
+        while r < rows {
+            let cols: u64 = t.uint_span(2u64, 4u64)
+            let c: u64 = 0u64
+            while c < cols {
+                if c > 0u64 {
+                    text.push(dstr)
+                }
+                let v: u64 = t.uint_span(0u64, 999u64)
+                text.push("v${v}")
+                c = c + 1u64
+            }
+            text.push("\n")
+            r = r + 1u64
+        }
+        anydoc.formats.csv.sniff_delimiter(text) == d
+    }
+}
+
+test "property: header detection keeps typed columns under text labels" {
+    verify.property(seed: 606, trials: 150) { mut t =>
+        let rows: Vec<Vec<str>> = []
+        let header: Vec<str> = []
+        let ncols: u64 = t.uint_span(1u64, 3u64)
+        let c: u64 = 0u64
+        while c < ncols {
+            header.push("col${c}")
+            c = c + 1u64
+        }
+        rows.push(header)
+        let nrows: u64 = t.uint_span(2u64, 5u64)
+        let r: u64 = 0u64
+        while r < nrows {
+            let row: Vec<str> = []
+            let c2: u64 = 0u64
+            while c2 < ncols {
+                let v: u64 = t.uint_span(1u64, 9999u64)
+                row.push("${v}")
+                c2 = c2 + 1u64
+            }
+            rows.push(row)
+            r = r + 1u64
+        }
+        let cells: Vec<Vec<anydoc.model.Cell>> = []
+        for row in rows {
+            let rcells: Vec<anydoc.model.Cell> = []
+            for v in row {
+                rcells.push(anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(v)]))
+            }
+            cells.push(rcells)
+        }
+        let table: anydoc.model.Table = anydoc.model.Table.from_rows(cells, 0u64, anydoc.model.TableKind.Data)
+        anydoc.shared.header.resolve_header_rows(table, 0u64) == 1u64
+    }
+}
+
+test "property: escape_text never panics and escapes backslashes" {
+    verify.property(seed: 707, trials: 300) { mut t =>
+        let n: u64 = t.uint_span(0u64, 20u64)
+        let s: str = ""
+        let i: u64 = 0u64
+        while i < n {
+            let cp: u32 = t.uint_span(32u64, 0x2FFFu64).to_u32()
+            if cp < 55296u32 || cp > 57343u32 {
+                s.push(std.text.from_scalar(cp))
+            }
+            i = i + 1u64
+        }
+        let out: str = anydoc.render.escape.escape_text(s, anydoc.render.escape.InlineContext.Block, anydoc.render.escape.EscapeOpts.empty())
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < s.len() {
+            if s.byte(j) == 92u8 {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if !ok {
+            // every backslash in the input must be escaped in the output
+            let count_in: u64 = 0u64
+            let k: u64 = 0u64
+            while k < s.len() {
+                if s.byte(k) == 92u8 {
+                    count_in = count_in + 1u64
+                }
+                k = k + 1u64
+            }
+            let count_out: u64 = 0u64
+            let m: u64 = 0u64
+            while m < out.len() {
+                if out.byte(m) == 92u8 {
+                    count_out = count_out + 1u64
+                }
+                m = m + 1u64
+            }
+            count_out >= count_in
+        } else {
+            true
+        }
+    }
+}

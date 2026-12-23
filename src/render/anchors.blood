@@ -1,0 +1,329 @@
+namespace anydoc.render.anchors
+
+// Anchor resolution: maps every internal anchor id to the fragment it will
+// have in the rendered Markdown.
+
+struct Resolved {
+    fragment: str
+    emit_html: bool
+}
+
+pub struct AnchorMap {
+    resolved: Map<str, Resolved> = Map.new<str, Resolved>()
+}
+
+/// The `#fragment` a link to `id` should use, if the target exists.
+pub fn AnchorMap.fragment(m: AnchorMap, id: str) -> Option<str> {
+    match m.resolved.lookup(id) {
+        .Some(r) => .Some(r.fragment.clone()),
+        .None => .None,
+    }
+}
+
+/// The HTML id to emit for an `Inline::Anchor` node, when one is needed.
+pub fn AnchorMap.html_id(m: AnchorMap, id: str) -> Option<str> {
+    match m.resolved.lookup(id) {
+        .Some(r) => {
+            if r.emit_html {
+                .Some(r.fragment.clone())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+struct UniqueIds {
+    used: Set<str> = Set.new<str>()
+    next_suffix: Map<str, u64> = Map.new<str, u64>()
+}
+
+fn UniqueIds.new() -> UniqueIds {
+    UniqueIds { used: Set.new<str>(), next_suffix: Map.new<str, u64>() }
+}
+
+fn UniqueIds.claim(mut ids: UniqueIds, base: str) -> Option<str> {
+    if ids.used.insert(base.clone()) {
+        if !ids.next_suffix.contains(base) {
+            ids.next_suffix.insert(base.clone(), 1u64)
+        }
+        return .Some(base.clone())
+    }
+    let n0: u64 = match ids.next_suffix.lookup(base) {
+        .Some(v) => v,
+        .None => 1u64,
+    }
+    let n: u64 = n0
+    while true {
+        let candidate: str = "${base}-${n}"
+        if n == std.u64.MAX {
+            return .None
+        }
+        let next_n: u64 = n + 1u64
+        if ids.used.insert(candidate.clone()) {
+            ids.next_suffix.insert(base.clone(), next_n)
+            if !ids.next_suffix.contains(candidate) {
+                ids.next_suffix.insert(candidate.clone(), 1u64)
+            }
+            return .Some(candidate)
+        }
+        n = next_n
+    }
+    .None
+}
+
+pub fn resolve_anchors(doc: anydoc.model.Document) -> AnchorMap {
+    let ids: UniqueIds = UniqueIds.new()
+    let resolved: Map<str, Resolved> = Map.new<str, Resolved>()
+    let linked: Set<str> = Set.new<str>()
+    collect_link_targets_blocks(doc.blocks.clone(), mut linked)
+    for note in doc.notes.clone() {
+        collect_link_targets_blocks(note.blocks.clone(), mut linked)
+    }
+    pass1_blocks(doc.blocks.clone(), mut ids, mut resolved)
+    pass2_blocks(doc.blocks.clone(), linked.clone(), mut ids, mut resolved)
+    for note in doc.notes.clone() {
+        pass2_blocks(note.blocks.clone(), linked.clone(), mut ids, mut resolved)
+    }
+    AnchorMap { resolved }
+}
+
+fn collect_link_targets_blocks(blocks: Vec<anydoc.model.Block>, mut linked: Set<str>) {
+    let items: Vec<anydoc.model.Block> = blocks.clone()
+    for block in move items {
+        match block {
+            anydoc.model.Block.Heading { content, .. } => collect_link_targets_inlines(content, mut linked),
+            anydoc.model.Block.Paragraph(content) => collect_link_targets_inlines(content, mut linked),
+            anydoc.model.Block.List(list) => {
+                let its: Vec<anydoc.model.ListItem> = list.items.clone()
+                for item in move its {
+                    collect_link_targets_blocks(item.blocks, mut linked)
+                }
+            },
+            anydoc.model.Block.Table(table) => {
+                let grid: Vec<Vec<anydoc.model.CellSlot>> = table.grid.clone()
+                for row in move grid {
+                    for slot in move row {
+                        match slot {
+                            anydoc.model.CellSlot.Origin(cell) => collect_link_targets_blocks(cell.blocks, mut linked),
+                            anydoc.model.CellSlot.Covered { .. } => {},
+                        }
+                    }
+                }
+            },
+            anydoc.model.Block.BlockQuote(inner) => collect_link_targets_blocks(inner, mut linked),
+            _ => {},
+        }
+    }
+}
+
+fn collect_link_targets_inlines(inlines: Vec<anydoc.model.Inline>, mut linked: Set<str>) {
+    let items: Vec<anydoc.model.Inline> = inlines.clone()
+    for inline in move items {
+        match inline {
+            anydoc.model.Inline.Link { content, target } => {
+                match target {
+                    anydoc.model.LinkTarget.Anchor(id) => {
+                        linked.insert(id)
+                    },
+                    _ => {},
+                }
+                collect_link_targets_inlines(content, mut linked)
+            },
+            _ => {},
+        }
+    }
+}
+
+fn bind_anchor(mut resolved: Map<str, Resolved>, id: str, slug: str) {
+    if !resolved.contains(id) {
+        resolved.insert(id.clone(), Resolved { fragment: slug.clone(), emit_html: false })
+    }
+}
+
+fn for_each_anchor_bind(inlines: Vec<anydoc.model.Inline>, mut resolved: Map<str, Resolved>, slug: str) {
+    let items: Vec<anydoc.model.Inline> = inlines.clone()
+    for inline in move items {
+        match inline {
+            anydoc.model.Inline.Anchor(id) => bind_anchor(mut resolved, id, slug),
+            anydoc.model.Inline.Link { content, .. } => for_each_anchor_bind(content, mut resolved, slug),
+            _ => {},
+        }
+    }
+}
+
+fn pass1_blocks(blocks: Vec<anydoc.model.Block>, mut ids: UniqueIds, mut resolved: Map<str, Resolved>) {
+    let items: Vec<anydoc.model.Block> = blocks.clone()
+    for block in move items {
+        match block {
+            anydoc.model.Block.Heading { anchor, content, .. } => {
+                let slug_opt: Option<str> = ids.claim(gfm_slug(anydoc.model.inlines_to_plain_text(content.clone())))
+                match slug_opt {
+                    .Some(slug) => {
+                        match anchor {
+                            .Some(id) => bind_anchor(mut resolved, id, slug),
+                            .None => {},
+                        }
+                        for_each_anchor_bind(content, mut resolved, slug)
+                    },
+                    .None => {},
+                }
+            },
+            anydoc.model.Block.List(list) => {
+                let its: Vec<anydoc.model.ListItem> = list.items.clone()
+                for item in move its {
+                    pass1_blocks(item.blocks, mut ids, mut resolved)
+                }
+            },
+            anydoc.model.Block.Table(table) => {
+                let grid: Vec<Vec<anydoc.model.CellSlot>> = table.grid.clone()
+                for row in move grid {
+                    for slot in move row {
+                        match slot {
+                            anydoc.model.CellSlot.Origin(cell) => pass1_blocks(cell.blocks, mut ids, mut resolved),
+                            anydoc.model.CellSlot.Covered { .. } => {},
+                        }
+                    }
+                }
+            },
+            anydoc.model.Block.BlockQuote(inner) => pass1_blocks(inner, mut ids, mut resolved),
+            _ => {},
+        }
+    }
+}
+
+fn assign_anchor(mut resolved: Map<str, Resolved>, linked: Set<str>, mut ids: UniqueIds, id: str) {
+    if linked.contains(id) && !resolved.contains(id) {
+        match ids.claim(sanitize_id(id)) {
+            .Some(html) => resolved.insert(id.clone(), Resolved { fragment: html, emit_html: true }),
+            .None => {},
+        }
+    }
+}
+
+fn for_each_anchor_assign(inlines: Vec<anydoc.model.Inline>, mut resolved: Map<str, Resolved>, linked: Set<str>, mut ids: UniqueIds) {
+    let items: Vec<anydoc.model.Inline> = inlines.clone()
+    for inline in move items {
+        match inline {
+            anydoc.model.Inline.Anchor(id) => assign_anchor(mut resolved, linked, mut ids, id),
+            anydoc.model.Inline.Link { content, .. } => for_each_anchor_assign(content, mut resolved, linked, mut ids),
+            _ => {},
+        }
+    }
+}
+
+fn pass2_blocks(blocks: Vec<anydoc.model.Block>, linked: Set<str>, mut ids: UniqueIds, mut resolved: Map<str, Resolved>) {
+    let items: Vec<anydoc.model.Block> = blocks.clone()
+    for block in move items {
+        match block {
+            anydoc.model.Block.Heading { content, .. } => for_each_anchor_assign(content, mut resolved, linked, mut ids),
+            anydoc.model.Block.Paragraph(content) => for_each_anchor_assign(content, mut resolved, linked, mut ids),
+            anydoc.model.Block.List(list) => {
+                let its: Vec<anydoc.model.ListItem> = list.items.clone()
+                for item in move its {
+                    pass2_blocks(item.blocks, linked, mut ids, mut resolved)
+                }
+            },
+            anydoc.model.Block.Table(table) => {
+                let grid: Vec<Vec<anydoc.model.CellSlot>> = table.grid.clone()
+                for row in move grid {
+                    for slot in move row {
+                        match slot {
+                            anydoc.model.CellSlot.Origin(cell) => pass2_blocks(cell.blocks, linked, mut ids, mut resolved),
+                            anydoc.model.CellSlot.Covered { .. } => {},
+                        }
+                    }
+                }
+            },
+            anydoc.model.Block.BlockQuote(inner) => pass2_blocks(inner, linked, mut ids, mut resolved),
+            _ => {},
+        }
+    }
+}
+
+/// GFM-style heading slugs.
+pub fn gfm_slug(text: str) -> str {
+    let slug: str = ""
+    for ch in text.trim().chars() {
+        let c: u32 = ch.to_u64().to_u32()
+        let lowered: Vec<u32> = anydoc.shared.text.lowercase_chars(c)
+        for lc in lowered {
+            if lc == 32u32 {
+                slug.push("-")
+            } else if lc == 45u32 {
+                slug.push("-")
+            } else if anydoc.shared.text.is_alphanumeric(lc) || is_combining_mark(lc) || is_connector_punctuation(lc) {
+                slug.push(std.text.from_scalar(lc))
+            }
+        }
+    }
+    if slug.is_empty() {
+        "section"
+    } else {
+        slug
+    }
+}
+
+/// Combining-mark blocks `is_alphanumeric` misses.
+fn is_combining_mark(c: u32) -> bool {
+    (c >= 0x0300u32 && c <= 0x036Fu32)
+        || (c >= 0x0483u32 && c <= 0x0489u32)
+        || (c >= 0x0900u32 && c <= 0x0903u32)
+        || (c >= 0x093Au32 && c <= 0x094Fu32)
+        || (c >= 0x0951u32 && c <= 0x0957u32)
+        || (c >= 0x0962u32 && c <= 0x0963u32)
+        || (c >= 0x1AB0u32 && c <= 0x1AFFu32)
+        || (c >= 0x1DC0u32 && c <= 0x1DFFu32)
+        || (c >= 0x20D0u32 && c <= 0x20FFu32)
+        || (c >= 0xFE20u32 && c <= 0xFE2Fu32)
+}
+
+/// Connector punctuation (category Pc).
+fn is_connector_punctuation(c: u32) -> bool {
+    c == 0x005Fu32
+        || c == 0x203Fu32
+        || c == 0x2040u32
+        || c == 0x2054u32
+        || c == 0xFE33u32
+        || c == 0xFE34u32
+        || (c >= 0xFE4Du32 && c <= 0xFE4Fu32)
+        || c == 0xFF3Fu32
+}
+
+/// Sanitize a source anchor id into a stable `[a-z0-9-_]` HTML id.
+pub fn sanitize_id(id: str) -> str {
+    let out: str = ""
+    let prev_dash: bool = false
+    for ch in id.chars() {
+        let c: u32 = ch.to_u64().to_u32()
+        let mapped: u32 = if c >= 65u32 && c <= 90u32 {
+            c + 32u32
+        } else if (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 95u32 || c == 45u32 {
+            c
+        } else {
+            45u32
+        }
+        if mapped == 45u32 && prev_dash {
+            continue
+        }
+        prev_dash = mapped == 45u32
+        out.push(std.text.from_scalar(mapped))
+    }
+    let trimmed: str = out.trim()
+    let start: u64 = 0u64
+    while start < trimmed.len() && trimmed.byte(start) == 45u8 {
+        start = start + 1u64
+    }
+    let end: u64 = trimmed.len()
+    while end > start && trimmed.byte(end - 1u64) == 45u8 {
+        end = end - 1u64
+    }
+    let tv: view str = trimmed[start..end]
+    let t: str = tv.to_owned()
+    if t.is_empty() {
+        "anchor"
+    } else {
+        t
+    }
+}

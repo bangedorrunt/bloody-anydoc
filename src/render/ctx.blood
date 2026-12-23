@@ -1,0 +1,7 @@
+namespace anydoc.render.ctx
+
+/// Immutable render context threaded through every render function.
+pub struct Ctx {
+    pub nums: Map<str, u64>
+    pub anchors: anydoc.render.anchors.AnchorMap
+}

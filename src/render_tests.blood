@@ -1,0 +1,487 @@
+namespace anydoc.render_tests
+
+priv fn doc(blocks: Vec<anydoc.model.Block>) -> str {
+    anydoc.render.markdown.document_to_markdown(anydoc.model.Document { blocks: blocks.clone(), notes: [], assets: [] })
+}
+
+priv fn styled(text: str, style: anydoc.model.Style) -> anydoc.model.Inline {
+    anydoc.model.Inline.Text { text: text.clone(), style }
+}
+
+priv fn heading(level: u8, text: str) -> anydoc.model.Block {
+    anydoc.model.Block.heading(level, [anydoc.model.Inline.plain(text)])
+}
+
+priv fn table_from(rows: Vec<Vec<anydoc.model.Cell>>, header_rows: u64) -> anydoc.model.Block {
+    anydoc.model.Block.Table(anydoc.model.Table.from_rows(rows.clone(), header_rows, anydoc.model.TableKind.Data))
+}
+
+priv fn cell_text(s: str) -> anydoc.model.Cell {
+    anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(s)])
+}
+
+priv fn list_item(text: str) -> anydoc.model.ListItem {
+    anydoc.model.ListItem { blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain(text)])], marker_label: .None }
+}
+
+priv fn code_cell(t: str) -> anydoc.model.Cell {
+    anydoc.model.Cell.from_inlines([anydoc.model.Inline.Text { text: t.clone(), style: code_style() }])
+}
+
+priv fn bold() -> anydoc.model.Style {
+    anydoc.model.Style { bold: true, italic: false, strike: false, code: false }
+}
+
+priv fn italic() -> anydoc.model.Style {
+    anydoc.model.Style { bold: false, italic: true, strike: false, code: false }
+}
+
+priv fn code_style() -> anydoc.model.Style {
+    anydoc.model.Style { bold: false, italic: false, strike: false, code: true }
+}
+
+test "render: heading and paragraph" {
+    let md: str = doc([heading(2u8, "Title"), anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Hello world.")])])
+    assert md == "## Title\n\nHello world.\n"
+}
+
+test "render: math renders in dollar delimiters and text dollars are escaped" {
+    let md: str = doc([
+        anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Costs $$5 or $$6, and "), anydoc.model.Inline.Math("x_1 < y"), anydoc.model.Inline.plain(" holds.")]),
+        anydoc.model.Block.Math("\\sum_{i=1}^{n} i $$"),
+        anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Plans at $$20 or $$17.50.")]),
+        anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Pair $$x with y$$ here.")]),
+    ])
+    assert md == "Costs \\$$5 or \\$$6, and $$x_1 < y$$ holds.\n\n$$$$\n\\sum_{i=1}^{n} i \\$$\n$$$$\n\nPlans at $$20 or $$17.50.\n\nPair \\$$x with y$$ here.\n"
+}
+
+test "render: math in a table cell escapes pipes" {
+    let c1: anydoc.model.Cell = anydoc.model.Cell { blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("abs")])], col_span: 1u32, row_span: 1u32 }
+    let c2: anydoc.model.Cell = anydoc.model.Cell { blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.Math("|x|")])], col_span: 1u32, row_span: 1u32 }
+    let md: str = doc([table_from([[c1, c2]], 0u64)])
+    assert md.contains("| $$\\|x\\|$$ |")
+}
+
+test "render: escapes paired syntax chars" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a *bold* _it_ ~st~ `code`")])])
+    assert md == "a \\*bold* \\_it_ \\~st~ \\`code`\n"
+    let md2: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("see [really] and <b>hi</b>")])])
+    assert md2 == "see \\[really] and \\<b>hi\\</b>\n"
+}
+
+test "render: lone syntax chars left alone" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("2 * 3 = 6 and 5*6 #tag")])])
+    assert md == "2 * 3 = 6 and 5*6 #tag\n"
+    let md2: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("x < 5, ~10%, file_name, a[1")])])
+    assert md2 == "x < 5, ~10%, file_name, a[1\n"
+}
+
+test "render: partners that cannot close leave delimiters raw" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a *b 2 * 3")])])
+    assert md == "a *b 2 * 3\n"
+    let md2: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a *"), anydoc.model.Inline.LineBreak, anydoc.model.Inline.plain("2 * 3")])])
+    assert md2 == "a *\\\n2 * 3\n"
+    let md3: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a _"), anydoc.model.Inline.LineBreak, anydoc.model.Inline.plain("snake_case")])])
+    assert md3 == "a _\\\nsnake_case\n"
+    let md4: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a *b .*c")])])
+    assert md4 == "a *b .*c\n"
+    let md5: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a _x foo__bar")])])
+    assert md5 == "a _x foo__bar\n"
+}
+
+test "render: intraword underscores unescaped" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("snake_case_name vs _lead_")])])
+    assert md == "snake_case_name vs \\_lead_\n"
+}
+
+test "render: escapes line start only chars" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("- not a list")])])
+    assert md == "\\- not a list\n"
+    let md2: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("1. not a list")])])
+    assert md2 == "1\\. not a list\n"
+    let md3: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("take 2. then rest")])])
+    assert md3 == "take 2. then rest\n"
+}
+
+test "render: line start lookalikes unescaped" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("-5°C at dawn")])])
+    assert md == "-5°C at dawn\n"
+    let md2: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("1.5 million users")])])
+    assert md2 == "1.5 million users\n"
+    let md3: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("#hashtag first")])])
+    assert md3 == "#hashtag first\n"
+    let md4: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("--- ruled")])])
+    assert md4 == "--- ruled\n"
+    let md5: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("---")])])
+    assert md5 == "\\---\n"
+}
+
+test "render: negative number in cell unescaped" {
+    let md: str = doc([table_from([[anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("-42")]), anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("x")])]], 0u64)])
+    assert md == "|  |  |\n| --- | --- |\n| -42 | x |\n"
+}
+
+test "render: trailing delimiter before styled run escaped" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("star*"), styled("x", bold())])])
+    assert md == "star\\***x**\n"
+}
+
+test "render: delimiters do not pair across run seams" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a `"), anydoc.model.Inline.LineBreak, anydoc.model.Inline.plain("b `")])])
+    assert md == "a \\`\\\nb `\n"
+    let md2: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a *"), anydoc.model.Inline.LineBreak, anydoc.model.Inline.plain("b*")])])
+    assert md2 == "a \\*\\\nb*\n"
+    let md3: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a `"), anydoc.model.Inline.LineBreak, styled("x", code_style())])])
+    assert md3 == "a \\`\\\n`x`\n"
+}
+
+test "render: unresolved link fallback counts toward seam pairing" {
+    let md: str = doc([anydoc.model.Block.Paragraph([
+        anydoc.model.Inline.plain("[click"),
+        anydoc.model.Inline.LineBreak,
+        anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("here]")], target: anydoc.model.LinkTarget.Anchor("nowhere") },
+        anydoc.model.Inline.plain("(https://e.test)"),
+    ])])
+    assert md == "\\[click\\\nhere](https://e.test)\n"
+    let md2: str = doc([anydoc.model.Block.Paragraph([
+        anydoc.model.Inline.plain("a *"),
+        anydoc.model.Inline.LineBreak,
+        anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("b*")], target: anydoc.model.LinkTarget.Anchor("nowhere") },
+    ])])
+    assert md2 == "a \\*\\\nb*\n"
+}
+
+test "render: escaped backtick in later run still pairs" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a `"), anydoc.model.Inline.LineBreak, styled("x`y", bold())])])
+    assert md == "a \\`\\\n**x\\`y**\n"
+    let md2: str = doc([anydoc.model.Block.Paragraph([
+        anydoc.model.Inline.plain("a `"),
+        anydoc.model.Inline.LineBreak,
+        anydoc.model.Inline.Link { content: [styled("  ", code_style()), anydoc.model.Inline.plain("x")], target: anydoc.model.LinkTarget.External("https://e.test") },
+    ])])
+    assert md2 == "a `\\\n[  x](https://e.test)\n"
+}
+
+test "render: bold trailing space moved out" {
+    let md: str = doc([anydoc.model.Block.Paragraph([styled("bold ", bold()), anydoc.model.Inline.plain("plain")])])
+    assert md == "**bold** plain\n"
+}
+
+test "render: adjacent same style runs merged" {
+    let md: str = doc([anydoc.model.Block.Paragraph([styled("bo", bold()), styled("ld", bold())])])
+    assert md == "**bold**\n"
+}
+
+test "render: bold italic combo" {
+    let md: str = doc([anydoc.model.Block.Paragraph([styled("both", anydoc.model.Style { bold: true, italic: true, strike: false, code: false })])])
+    assert md == "***both***\n"
+}
+
+test "render: whitespace only run loses styling" {
+    let md: str = doc([anydoc.model.Block.Paragraph([styled("a", bold()), styled(" ", italic()), styled("b", bold())])])
+    assert md == "**a b**\n"
+}
+
+test "render: link render" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("site")], target: anydoc.model.LinkTarget.External("https://example.com/a(b)") }])])
+    assert md == "[site](<https://example.com/a(b)>)\n"
+}
+
+test "render: relative links preserved" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("next")], target: anydoc.model.LinkTarget.Relative("chapter2.xhtml") }])])
+    assert md == "[next](chapter2.xhtml)\n"
+    let md2: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("mail")], target: anydoc.model.LinkTarget.External("mailto:a@b.c") }])])
+    assert md2 == "[mail](mailto:a@b.c)\n"
+}
+
+test "render: unresolved anchor degrades to text" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("note")], target: anydoc.model.LinkTarget.Anchor("nowhere") }])])
+    assert md == "note\n"
+}
+
+test "render: sourceless image renders alt text" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.Image { alt: "chart", source: anydoc.model.ImageSource.Unavailable }])])
+    assert md == "chart\n"
+}
+
+test "render: composite marker labels are escaped" {
+    let list: anydoc.model.List = anydoc.model.List {
+        marker: anydoc.model.MarkerKind.Decimal,
+        start: 1u64,
+        items: [anydoc.model.ListItem { blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("x")])], marker_label: .Some("#1\n*a*") }],
+    }
+    let md: str = doc([anydoc.model.Block.List(list)])
+    assert md.lines().len() == 1u64
+    assert !md.contains("*a*")
+    assert md.starts_with("- ")
+}
+
+test "render: layout table unwrapped" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(anydoc.model.Cell.new([heading(1u8, "Boxed"), anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("body")])])).ok() ?? ()
+    let md: str = doc([anydoc.model.Block.Table(anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Layout))])
+    assert md == "# Boxed\n\nbody\n"
+}
+
+test "render: data table 1x1 not unwrapped" {
+    let md: str = doc([table_from([[anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("x")])]], 0u64)])
+    assert md == "|  |\n| --- |\n| x |\n"
+}
+
+test "render: trailing empty rows and columns trimmed" {
+    let empty: anydoc.model.Cell = anydoc.model.Cell { blocks: [], col_span: 1u32, row_span: 1u32 }
+    let md: str = doc([table_from([
+        [cell_text("a"), cell_text("b"), empty.clone()],
+        [cell_text("c"), empty.clone(), empty.clone()],
+        [empty.clone(), empty.clone(), empty.clone()],
+    ], 1u64)])
+    assert md == "| a | b |\n| --- | --- |\n| c |  |\n"
+}
+
+test "render: table basic" {
+    let md: str = doc([table_from([
+        [anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("Name")]), anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("Age")])],
+        [anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("Ann | Bob")]), anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("30")])],
+    ], 1u64)])
+    assert md == "| Name | Age |\n| --- | --- |\n| Ann \\| Bob | 30 |\n"
+}
+
+test "render: table headerless and ragged" {
+    let md: str = doc([table_from([
+        [anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("a")])],
+        [anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("b")]), anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("c")])],
+    ], 0u64)])
+    assert md == "|  |  |\n| --- | --- |\n| a |  |\n| b | c |\n"
+}
+
+test "render: table multiparagraph cell" {
+    let cell: anydoc.model.Cell = anydoc.model.Cell.new([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("one")]), anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("two")])])
+    let md: str = doc([table_from([[cell, anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("x")])]], 0u64)])
+    assert md == "|  |  |\n| --- | --- |\n| one<br>two | x |\n"
+}
+
+test "render: merged cells render blank covered positions" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(anydoc.model.Cell.spanning([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("wide")])], 2u32, 1u32)).ok() ?? ()
+    let _ = b.place(anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("end")])).ok() ?? ()
+    b.next_row()
+    for t in ["a", "b", "c"] {
+        let _ = b.place(anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(t)])).ok() ?? ()
+    }
+    let table: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    table.header_rows = 1u64
+    let md: str = doc([anydoc.model.Block.Table(table)])
+    assert md == "| wide |  | end |\n| --- | --- | --- |\n| a | b | c |\n"
+}
+
+test "render: trailing covered columns are preserved" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(anydoc.model.Cell.spanning([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("wide")])], 3u32, 1u32)).ok() ?? ()
+    let table: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    table.header_rows = 1u64
+    let md: str = doc([anydoc.model.Block.Table(table)])
+    assert md == "| wide |  |  |\n| --- | --- | --- |\n"
+}
+
+test "render: url pipes cannot split table cells" {
+    let cell: anydoc.model.Cell = anydoc.model.Cell.from_inlines([anydoc.model.Inline.Link { content: [], target: anydoc.model.LinkTarget.External("https://e.test/a|b") }])
+    let md: str = doc([table_from([[cell]], 0u64)])
+    assert md == "|  |\n| --- |\n| [https://e.test/a\\|b](https://e.test/a%7Cb) |\n"
+}
+
+test "render: code span pipes cannot split table cells" {
+    let md: str = doc([table_from([[code_cell("a | b"), code_cell("a \\| b")]], 0u64)])
+    assert md == "|  |  |\n| --- | --- |\n| `a \\| b` | `a \\\\\\| b` |\n"
+}
+
+test "render: url angle brackets are encoded without bracketing" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("link")], target: anydoc.model.LinkTarget.External("https://e.test/a<b>c") }])])
+    assert md == "[link](https://e.test/a%3Cb%3Ec)\n"
+}
+
+test "render: url controls cannot split the document" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("link")], target: anydoc.model.LinkTarget.External("https://e.test/a\nb") }])])
+    assert md == "[link](https://e.test/a%0Ab)\n"
+}
+
+test "render: nested list" {
+    let inner: anydoc.model.List = anydoc.model.List { marker: anydoc.model.MarkerKind.Decimal, start: 3u64, items: [anydoc.model.ListItem { blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("inner")])], marker_label: .None }] }
+    let outer: anydoc.model.List = anydoc.model.List { marker: anydoc.model.MarkerKind.Bullet, start: 1u64, items: [anydoc.model.ListItem { blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("outer")]), anydoc.model.Block.List(inner)], marker_label: .None }] }
+    let md: str = doc([anydoc.model.Block.List(outer)])
+    assert md == "- outer\n\n  3. inner\n"
+}
+
+test "render: roman and alpha markers render literally" {
+    let l1: anydoc.model.List = anydoc.model.List { marker: anydoc.model.MarkerKind.LowerRoman, start: 3u64, items: [list_item("third"), list_item("fourth")] }
+    let l2: anydoc.model.List = anydoc.model.List { marker: anydoc.model.MarkerKind.UpperAlpha, start: 27u64, items: [list_item("double letters")] }
+    let md: str = doc([anydoc.model.Block.List(l1), anydoc.model.Block.List(l2)])
+    assert md == "- iii. third\n- iv. fourth\n\n- AA. double letters\n"
+}
+
+test "render: code span with backticks" {
+    let md: str = doc([anydoc.model.Block.Paragraph([styled("a`b", code_style())])])
+    assert md == "``a`b``\n"
+}
+
+test "render: hard break" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("line one"), anydoc.model.Inline.LineBreak, anydoc.model.Inline.plain("line two")])])
+    assert md == "line one\\\nline two\n"
+}
+
+test "render: line start escape after hard break" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("intro"), anydoc.model.Inline.LineBreak, anydoc.model.Inline.plain("- dash")])])
+    assert md == "intro\\\n\\- dash\n"
+}
+
+test "render: blockquote" {
+    let md: str = doc([anydoc.model.Block.BlockQuote([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("quoted")])])])
+    assert md == "> quoted\n"
+}
+
+test "render: empty paragraphs dropped" {
+    let md: str = doc([
+        anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("  ")]),
+        anydoc.model.Block.Paragraph([]),
+        anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("real")]),
+    ])
+    assert md == "real\n"
+}
+
+test "render: entity escaped but plain ampersand kept" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("A & B &amp; C")])])
+    assert md == "A & B &amp;amp; C\n"
+}
+
+priv fn note(id: str, blocks: Vec<anydoc.model.Block>) -> anydoc.model.Note {
+    anydoc.model.Note { id: id.clone(), kind: anydoc.model.NoteKind.Footnote, blocks: blocks.clone() }
+}
+
+test "render: footnotes" {
+    let md: str = anydoc.render.markdown.document_to_markdown(anydoc.model.Document {
+        blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Claim."), anydoc.model.Inline.NoteRef("b"), anydoc.model.Inline.plain(" More."), anydoc.model.Inline.NoteRef("a")])],
+        notes: [
+            note("a", [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Second note.")])]),
+            note("b", [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("First note.")]), anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("With a second paragraph.")])]),
+        ],
+        assets: [],
+    })
+    assert md == "Claim.[^1] More.[^2]\n\n[^1]: First note.\n\n    With a second paragraph.\n\n[^2]: Second note.\n"
+}
+
+test "render: empty and unreferenced notes" {
+    let md: str = anydoc.render.markdown.document_to_markdown(anydoc.model.Document {
+        blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Text"), anydoc.model.Inline.NoteRef("empty")])],
+        notes: [
+            note("empty", [anydoc.model.Block.Paragraph([])]),
+            note("orphan", [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Kept.")])]),
+        ],
+        assets: [],
+    })
+    assert md == "Text\n\n[^1]: Kept.\n"
+}
+
+test "render: duplicate note ids render one definition" {
+    let md: str = anydoc.render.markdown.document_to_markdown(anydoc.model.Document {
+        blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Text"), anydoc.model.Inline.NoteRef("a")])],
+        notes: [
+            note("a", [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("First wins.")])]),
+            note("a", [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Duplicate dropped.")])]),
+        ],
+        assets: [],
+    })
+    assert md == "Text[^1]\n\n[^1]: First wins.\n"
+}
+
+test "render: blank duplicate note does not suppress a later definition" {
+    let md: str = anydoc.render.markdown.document_to_markdown(anydoc.model.Document {
+        blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Text"), anydoc.model.Inline.NoteRef("a")])],
+        notes: [
+            note("a", [anydoc.model.Block.Paragraph([])]),
+            note("a", [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Usable.")])]),
+        ],
+        assets: [],
+    })
+    assert md == "Text[^1]\n\n[^1]: Usable.\n"
+}
+
+test "render: an empty item keeps its marker and the numbering" {
+    let empty_item: anydoc.model.ListItem = anydoc.model.ListItem { blocks: [], marker_label: .None }
+    let md: str = doc([anydoc.model.Block.List(anydoc.model.List { marker: anydoc.model.MarkerKind.Decimal, start: 1u64, items: [list_item("one"), empty_item, list_item("three")] })])
+    assert md == "1. one\n2. \n3. three\n"
+}
+
+test "render: task list" {
+    let md: str = doc([anydoc.model.Block.List(anydoc.model.List {
+        marker: anydoc.model.MarkerKind.Bullet,
+        start: 1u64,
+        items: [
+            anydoc.model.ListItem { blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.Checkbox(true), anydoc.model.Inline.plain("done")])], marker_label: .None },
+            anydoc.model.ListItem { blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.Checkbox(false), anydoc.model.Inline.plain(" todo")])], marker_label: .None },
+        ],
+    })])
+    assert md == "- [x] done\n- [ ] todo\n"
+}
+
+test "render: checkbox in a table cell" {
+    let md: str = doc([table_from([[anydoc.model.Cell.from_inlines([anydoc.model.Inline.Checkbox(true)]), anydoc.model.Cell.from_inlines([anydoc.model.Inline.Checkbox(false), anydoc.model.Inline.plain("Wall")])]], 0u64)])
+    assert md == "|  |  |\n| --- | --- |\n| [x] | [ ] Wall |\n"
+}
+
+test "render: link label bracket escaped" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("x]")], target: anydoc.model.LinkTarget.External("https://e.com") }])])
+    assert md == "[x\\]](https://e.com)\n"
+}
+
+test "render: image alt brackets and backslash escaped" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.Image { alt: "a[b]c\\", source: anydoc.model.ImageSource.External("https://e.com/i.png") }])])
+    assert md == "![a\\[b\\]c\\\\](https://e.com/i.png)\n"
+}
+
+test "render: anchor on plain paragraph round trips" {
+    let md: str = doc([
+        anydoc.model.Block.Paragraph([anydoc.model.Inline.Anchor("My Mark"), anydoc.model.Inline.plain("Target here.")]),
+        anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("jump")], target: anydoc.model.LinkTarget.Anchor("My Mark") }]),
+    ])
+    assert md == "<a id=\"my-mark\"></a>Target here.\n\n[jump](#my-mark)\n"
+}
+
+test "render: unreferenced anchor renders nothing" {
+    let md: str = doc([anydoc.model.Block.Paragraph([anydoc.model.Inline.Anchor("standalone-mark"), anydoc.model.Inline.plain("No link points here.")])])
+    assert md == "No link points here.\n"
+}
+
+test "render: heading coincident anchor uses slug" {
+    let md: str = doc([
+        anydoc.model.Block.Heading { level: 2u8, anchor: .Some("bm1"), content: [anydoc.model.Inline.plain("Section Two")] },
+        anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("go")], target: anydoc.model.LinkTarget.Anchor("bm1") }]),
+    ])
+    assert md == "## Section Two\n\n[go](#section-two)\n"
+}
+
+test "render: duplicate heading slugs deduped" {
+    let md: str = doc([
+        heading(1u8, "Same"),
+        anydoc.model.Block.Heading { level: 1u8, anchor: .Some("x"), content: [anydoc.model.Inline.plain("Same")] },
+        anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("second")], target: anydoc.model.LinkTarget.Anchor("x") }]),
+    ])
+    assert md == "# Same\n\n# Same\n\n[second](#same-1)\n"
+}
+
+test "render: code block in cell uses code span" {
+    let cell: anydoc.model.Cell = anydoc.model.Cell.new([anydoc.model.Block.CodeBlock { lang: .None, text: "let `x` = 1;" }])
+    let md: str = doc([table_from([[cell]], 0u64)])
+    assert md == "|  |\n| --- |\n| ``let `x` = 1;`` |\n"
+}
+
+test "render: code block keeps its language hint" {
+    let md: str = doc([anydoc.model.Block.CodeBlock { lang: .Some("rust"), text: "fn main() {}" }])
+    assert md == "```rust\nfn main() {}\n```\n"
+}
+
+test "render: cell edge whitespace is trimmed" {
+    let md: str = doc([table_from([[anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("  padded\t")]), anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("plain")])]], 0u64)])
+    assert md == "|  |  |\n| --- | --- |\n| padded | plain |\n"
+}

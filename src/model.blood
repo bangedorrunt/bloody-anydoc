@@ -1,0 +1,541 @@
+namespace anydoc.model
+
+// Information-preserving document model, ported from `src/model/*.rs`.
+// Only fully resolved content lives here: format frontends resolve style
+// cascades, numbering, and references before constructing these types.
+
+/// Index into `Document::assets`.
+@derive(Copy, Eq, Hash)
+pub struct AssetId { pub index: u64 }
+
+/// An embedded binary asset (image, object payload).
+pub struct Asset {
+    pub id: AssetId
+    pub media_type: str
+    pub origin_part: str
+    pub bytes: Vec<u8>
+}
+
+/// Fully resolved character style.
+@derive(Copy, Eq)
+pub struct Style {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+    pub code: bool = false
+}
+
+pub fn Style.plain() -> Style {
+    Style { bold: false, italic: false, strike: false, code: false }
+}
+
+/// Where a link points.
+@derive(Eq)
+pub enum LinkTarget {
+    External(str)
+    Relative(str)
+    Anchor(str)
+}
+
+pub fn LinkTarget.is_empty(t: LinkTarget) -> bool {
+    match t {
+        LinkTarget.External(s) => s.is_empty(),
+        LinkTarget.Relative(s) => s.is_empty(),
+        LinkTarget.Anchor(s) => s.is_empty(),
+    }
+}
+
+/// Where an image's bytes live.
+@derive(Eq)
+pub enum ImageSource {
+    External(str)
+    Asset(AssetId)
+    Unavailable
+}
+
+/// One span of inline content.
+pub enum Inline {
+    Text { text: str, style: Style }
+    Link { content: Vec<Inline>, target: LinkTarget }
+    Image { alt: str, source: ImageSource }
+    Anchor(str)
+    NoteRef(str)
+    LineBreak
+    Math(str)
+    Checkbox(bool)
+}
+
+pub fn Inline.plain(text: str) -> Inline {
+    Inline.Text { text: text.clone(), style: Style.plain() }
+}
+
+/// The Markdown task-list token for a checkbox state.
+pub fn checkbox_text(checked: bool) -> str {
+    if checked { "[x]" } else { "[ ]" }
+}
+
+/// Flatten inlines to their text, dropping styling and links but keeping link
+/// text, image alt text, and formula source.
+pub fn inlines_to_plain_text(inlines: Vec<Inline>) -> str {
+    let out: str = ""
+    collect_plain_text(inlines, mut out)
+    out
+}
+
+fn collect_plain_text(inlines: Vec<Inline>, mut out: str) {
+    for inline in inlines {
+        match inline {
+            Inline.Text { text, .. } => out.push(text),
+            Inline.Link { content, .. } => collect_plain_text(content, mut out),
+            Inline.Image { alt, .. } => out.push(alt),
+            Inline.Math(tex) => out.push(tex),
+            Inline.Checkbox(checked) => out.push(checkbox_text(checked)),
+            Inline.Anchor(_) | Inline.NoteRef(_) => {}
+            Inline.LineBreak => out.push("\n"),
+        }
+    }
+}
+
+/// True when nothing here would render as visible content.
+pub fn inlines_are_empty(inlines: Vec<Inline>) -> bool {
+    for inline in inlines {
+        match inline {
+            Inline.Text { text, .. } => {
+                if !text.trim().is_empty() {
+                    return false
+                }
+            },
+            Inline.Link { content, target } => {
+                if !(target.is_empty() && inlines_are_empty(content)) {
+                    return false
+                }
+            },
+            Inline.Image { .. } | Inline.NoteRef(_) | Inline.Checkbox(_) => return false,
+            Inline.Math(tex) => {
+                if !tex.trim().is_empty() {
+                    return false
+                }
+            },
+            Inline.Anchor(_) | Inline.LineBreak => {}
+        }
+    }
+    true
+}
+
+/// The marker family a list level uses in the source document.
+@derive(Copy, Eq)
+pub enum MarkerKind {
+    Bullet
+    Decimal
+    LowerAlpha
+    UpperAlpha
+    LowerRoman
+    UpperRoman
+}
+
+pub fn MarkerKind.ordered(k: MarkerKind) -> bool {
+    match k {
+        MarkerKind.Bullet => false,
+        _ => true,
+    }
+}
+
+/// The marker text for ordinal `n` (1-based), without trailing space.
+pub fn MarkerKind.label(k: MarkerKind, n: u64) -> str {
+    match k {
+        MarkerKind.Bullet => "-",
+        _ => "${k.ordinal(n)}.",
+    }
+}
+
+/// The bare ordinal text for `n` without punctuation.
+pub fn MarkerKind.ordinal(k: MarkerKind, n: u64) -> str {
+    match k {
+        MarkerKind.Bullet => "-",
+        MarkerKind.Decimal => "${n}",
+        MarkerKind.LowerAlpha => alpha(n),
+        MarkerKind.UpperAlpha => std.text.upper(alpha(n)),
+        MarkerKind.LowerRoman => roman(n),
+        MarkerKind.UpperRoman => std.text.upper(roman(n)),
+    }
+}
+
+/// 1 -> `a`, 26 -> `z`, 27 -> `aa` (bijective base 26).
+fn alpha(n: u64) -> str {
+    if n == 0u64 {
+        return "0"
+    }
+    let out: Vec<u8> = []
+    let x: u64 = n
+    while x > 0u64 {
+        let y: u64 = x - 1u64
+        out.push(97u8 + (y % 26u64).to_u8())
+        x = y / 26u64
+    }
+    out.reverse()
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+fn roman(n: u64) -> str {
+    if n == 0u64 || n > 3999u64 {
+        return "${n}"
+    }
+    let values: [u64; 13] = [1000u64, 900u64, 500u64, 400u64, 100u64, 90u64, 50u64, 40u64, 10u64, 9u64, 5u64, 4u64, 1u64]
+    let numerals: [str; 13] = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+    let out: str = ""
+    let x: u64 = n
+    for i in 0..13u64 {
+        while x >= values[i] {
+            out.push(numerals[i])
+            x = x - values[i]
+        }
+    }
+    out
+}
+
+/// A fully resolved list.
+pub struct List {
+    pub marker: MarkerKind
+    pub start: u64
+    pub items: Vec<ListItem>
+}
+
+pub fn List.ordered(l: List) -> bool {
+    l.marker.ordered()
+}
+
+/// One item of a `List`, which may hold nested blocks including further lists.
+pub struct ListItem {
+    pub blocks: Vec<Block>
+    pub marker_label: Option<str> = .None
+}
+
+/// One block-level piece of a document body.
+pub enum Block {
+    Heading { level: u8, anchor: Option<str>, content: Vec<Inline> }
+    Paragraph(Vec<Inline>)
+    List(List)
+    Table(Table)
+    BlockQuote(Vec<Block>)
+    CodeBlock { lang: Option<str>, text: str }
+    Rule
+    Math(str)
+}
+
+pub fn Block.heading(level: u8, move content: Vec<Inline>) -> Block {
+    Block.Heading { level, anchor: .None, content }
+}
+
+/// What a table is for.
+@derive(Copy, Eq)
+pub enum TableKind {
+    Data
+    Layout
+}
+
+/// One position in a `Table::grid`: either a cell or the shadow of one.
+pub enum CellSlot {
+    Origin(Cell)
+    Covered { origin_row: u64, origin_col: u64 }
+}
+
+/// A table cell and the extent it spans.
+pub struct Cell {
+    pub blocks: Vec<Block> = []
+    pub col_span: u32 = 1u32
+    pub row_span: u32 = 1u32
+}
+
+pub fn Cell.new(move blocks: Vec<Block>) -> Cell {
+    Cell { blocks, col_span: 1u32, row_span: 1u32 }
+}
+
+pub fn Cell.from_inlines(move inlines: Vec<Inline>) -> Cell {
+    Cell.new([Block.Paragraph(inlines)])
+}
+
+pub fn Cell.spanning(move blocks: Vec<Block>, col_span: u32, row_span: u32) -> Cell {
+    let cs: u32 = if col_span < 1u32 { 1u32 } else { col_span }
+    let rs: u32 = if row_span < 1u32 { 1u32 } else { row_span }
+    Cell { blocks, col_span: cs, row_span: rs }
+}
+
+/// True when the cell holds nothing that would render.
+pub fn Cell.is_empty(c: Cell) -> bool {
+    for b in c.blocks {
+        match b {
+            Block.Paragraph(inlines) => {
+                if !inlines_are_empty(inlines) {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Canonical table grid.
+pub struct Table {
+    pub grid: Vec<Vec<CellSlot>> = []
+    pub header_rows: u64 = 0u64
+    pub kind: TableKind = .Data
+}
+
+pub fn Table.from_rows(move rows: Vec<Vec<Cell>>, header_rows: u64, kind: TableKind) -> Table {
+    let b: GridBuilder = GridBuilder.new()
+    for row in move rows {
+        b.next_row()
+        for cell in move row {
+            let _ = b.place(move cell).ok() ?? ()
+        }
+    }
+    let t: Table = GridBuilder.finish(move b, kind)
+    t.header_rows = header_rows
+    t
+}
+
+/// True when the table is a single origin cell (any covered padding aside).
+pub fn Table.is_single_cell(t: Table) -> bool {
+    if t.grid.len() != 1u64 || t.grid[0].len() != 1u64 {
+        return false
+    }
+    match t.grid[0][0] {
+        CellSlot.Origin(_) => true,
+        _ => false,
+    }
+}
+
+/// Sole constructor for `Table` grids.
+pub struct GridBuilder {
+    grid: Vec<Vec<CellSlot>> = []
+    pending: Map<u64, (u64, u64)> = Map.new<u64, (u64, u64)>()
+    expansion: u64 = 0u64
+    keep_covered_tail: bool = false
+}
+
+fn pending_key(row: u64, col: u64) -> u64 {
+    row * 4294967296u64 + col
+}
+
+pub fn GridBuilder.new() -> GridBuilder {
+    GridBuilder { grid: [], pending: Map.new<u64, (u64, u64)>(), expansion: 0u64, keep_covered_tail: false }
+}
+
+pub fn GridBuilder.next_row(mut b: GridBuilder) {
+    b.grid.push([])
+}
+
+pub fn GridBuilder.keep_covered_tail(mut b: GridBuilder) {
+    b.keep_covered_tail = true
+}
+
+fn GridBuilder.row_index(mut b: GridBuilder) -> u64 {
+    if b.grid.is_empty() {
+        b.grid.push([])
+    }
+    b.grid.len() - 1u64
+}
+
+fn GridBuilder.skip_pending(mut b: GridBuilder, row: u64) {
+    while true {
+        let col: u64 = b.grid[row].len()
+        if !b.pending.contains(pending_key(row, col)) {
+            break
+        }
+        let entry: Option<(u64, u64)> = b.pending.remove(pending_key(row, col))
+        match entry {
+            .Some(pair) => {
+                b.grid[row].push(CellSlot.Covered { origin_row: pair.0, origin_col: pair.1 })
+            },
+            .None => break,
+        }
+    }
+}
+
+/// Place a cell at the next free position of the current row.
+pub fn GridBuilder.place(mut b: GridBuilder, move cell: Cell) -> Result<(), anydoc.error.ConvertError> {
+    let cs: u64 = if cell.col_span < 1u32 { 1u64 } else { cell.col_span.to_u64() }
+    let rs: u64 = if cell.row_span < 1u32 { 1u64 } else { cell.row_span.to_u64() }
+    let area: u64 = cs * rs
+    b.expansion = std.u64.saturating_add(b.expansion, area - 1u64)
+    if b.expansion > anydoc.package.limits.MAX_EXPANSION {
+        return .Err(anydoc.error.ConvertError.ResourceLimit {
+            limit: "max_expansion",
+            detail: "table span expansion exceeds the content budget",
+        })
+    }
+    let row: u64 = b.row_index()
+    b.skip_pending(row)
+    let col: u64 = b.grid[row].len()
+    let col_span: u64 = cs
+    let row_span: u64 = rs
+    let dc: u64 = 1u64
+    while dc < col_span {
+        if b.pending.contains(pending_key(row, col + dc)) {
+            col_span = dc
+            break
+        }
+        dc = dc + 1u64
+    }
+    let dr: u64 = 1u64
+    let stop_rows: bool = false
+    while dr < row_span && !stop_rows {
+        let dc2: u64 = 0u64
+        while dc2 < col_span {
+            if b.pending.contains(pending_key(row + dr, col + dc2)) {
+                row_span = dr
+                stop_rows = true
+                break
+            }
+            dc2 = dc2 + 1u64
+        }
+        dr = dr + 1u64
+    }
+    b.grid[row].push(CellSlot.Origin(Cell {
+        blocks: cell.blocks,
+        col_span: col_span.to_u32(),
+        row_span: row_span.to_u32(),
+    }))
+    let r: u64 = 0u64
+    while r < row_span {
+        let c: u64 = 0u64
+        while c < col_span {
+            if !(r == 0u64 && c == 0u64) {
+                b.pending.insert(pending_key(row + r, col + c), (row, col))
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    .Ok(())
+}
+
+/// Consume one explicitly-written covered position (ODF `covered-table-cell`).
+pub fn GridBuilder.covered(mut b: GridBuilder) -> bool {
+    let row: u64 = b.row_index()
+    let col: u64 = b.grid[row].len()
+    let entry: Option<(u64, u64)> = b.pending.remove(pending_key(row, col))
+    match entry {
+        .Some(pair) => {
+            b.grid[row].push(CellSlot.Covered { origin_row: pair.0, origin_col: pair.1 })
+            true
+        },
+        .None => {
+            b.grid[row].push(CellSlot.Origin(Cell { blocks: [], col_span: 1u32, row_span: 1u32 }))
+            false
+        },
+    }
+}
+
+pub fn GridBuilder.finish(move b: GridBuilder, kind: TableKind) -> Table {
+    let keys: Vec<u64> = []
+    for k in b.pending.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    for key in keys {
+        let row: u64 = key / 4294967296u64
+        let col: u64 = key % 4294967296u64
+        if row < b.grid.len() {
+            while b.grid[row].len() < col {
+                b.grid[row].push(CellSlot.Origin(Cell { blocks: [], col_span: 1u32, row_span: 1u32 }))
+            }
+            let entry: Option<(u64, u64)> = b.pending.remove(key)
+            match entry {
+                .Some(pair) => {
+                    b.grid[row].push(CellSlot.Covered { origin_row: pair.0, origin_col: pair.1 })
+                },
+                .None => {}
+            }
+        }
+    }
+    while !b.grid.is_empty() {
+        let last: Vec<CellSlot> = b.grid[b.grid.len() - 1u64].clone()
+        let all_empty: bool = true
+        for slot in last {
+            match slot {
+                CellSlot.Origin(c) => {
+                    if !c.is_empty() {
+                        all_empty = false
+                        break
+                    }
+                },
+                CellSlot.Covered { .. } => {
+                    if b.keep_covered_tail {
+                        all_empty = false
+                        break
+                    }
+                },
+            }
+        }
+        if all_empty {
+            b.grid.truncate(b.grid.len() - 1u64)
+        } else {
+            break
+        }
+    }
+    let rows: u64 = b.grid.len()
+    let r: u64 = 0u64
+    while r < rows {
+        let width: u64 = b.grid[r].len()
+        let c: u64 = 0u64
+        while c < width {
+            match b.grid[r][c] {
+                CellSlot.Origin(cell) => {
+                    let max_rs: u32 = (rows - r).to_u32()
+                    let max_cs: u32 = (width - c).to_u32()
+                    let rs: u32 = if cell.row_span > max_rs { max_rs } else { cell.row_span }
+                    let cs: u32 = if cell.col_span > max_cs { max_cs } else { cell.col_span }
+                    b.grid[r][c] = CellSlot.Origin(Cell { blocks: cell.blocks.clone(), col_span: cs, row_span: rs })
+                },
+                _ => {}
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    Table { grid: b.grid, header_rows: 0u64, kind }
+}
+
+/// A parsed document: its body, its notes, and the bytes of everything it
+/// embedded.
+pub struct Document {
+    pub blocks: Vec<Block> = []
+    pub notes: Vec<Note> = []
+    pub assets: Vec<Asset> = []
+}
+
+/// Footnote or endnote body, referenced from text by `Inline::NoteRef`.
+pub struct Note {
+    pub id: str
+    pub kind: NoteKind
+    pub blocks: Vec<Block>
+}
+
+/// Where the source document places a note.
+@derive(Copy, Eq)
+pub enum NoteKind {
+    Footnote
+    Endnote
+}
+
+/// Read-only snapshot of the builder's grid (for verification models).
+pub fn GridBuilder.grid_rows(b: GridBuilder) -> Vec<Vec<CellSlot>> {
+    b.grid.clone()
+}
+
+/// Pending covered positions as (row, col, origin_row, origin_col).
+pub fn GridBuilder.pending_entries(b: GridBuilder) -> Vec<(u64, u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64, u64)> = []
+    for (k, v) in b.pending.clone().into_entries() {
+        let row: u64 = k / 4294967296u64
+        let col: u64 = k % 4294967296u64
+        out.push((row, col, v.0, v.1))
+    }
+    out
+}
+
+pub fn GridBuilder.expansion_used(b: GridBuilder) -> u64 {
+    b.expansion
+}

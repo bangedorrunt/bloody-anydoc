@@ -1,0 +1,290 @@
+namespace anydoc.model_tests
+
+priv fn text_cell(t: str) -> anydoc.model.Cell {
+    anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(t)])
+}
+
+priv fn widths(table: anydoc.model.Table) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in table.grid {
+        out.push(row.len())
+    }
+    out
+}
+
+priv fn spanning_text(t: str, cols: u32, rows: u32) -> anydoc.model.Cell {
+    anydoc.model.Cell.spanning([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain(t)])], cols, rows)
+}
+
+priv fn assert_spans_backed(t: anydoc.model.Table) {
+    let r: u64 = 0u64
+    while r < t.grid.len() {
+        let row: Vec<anydoc.model.CellSlot> = t.grid[r].clone()
+        let c: u64 = 0u64
+        while c < row.len() {
+            match row[c].clone() {
+                anydoc.model.CellSlot.Origin(cell) => {
+                    let dr: u64 = 0u64
+                    while dr < cell.row_span.to_u64() {
+                        let dc: u64 = 0u64
+                        while dc < cell.col_span.to_u64() {
+                            if !(dr == 0u64 && dc == 0u64) {
+                                let rr: u64 = r + dr
+                                let cc: u64 = c + dc
+                                assert rr < t.grid.len()
+                                assert cc < t.grid[rr].len()
+                                match t.grid[rr][cc].clone() {
+                                    anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+                                        assert origin_row == r
+                                        assert origin_col == c
+                                    },
+                                    _ => assert false,
+                                }
+                            }
+                            dc = dc + 1u64
+                        }
+                        dr = dr + 1u64
+                    }
+                },
+                _ => {},
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+}
+
+test "model: labels cover the marker kinds" {
+    assert anydoc.model.MarkerKind.Decimal.label(7u64) == "7."
+    assert anydoc.model.MarkerKind.LowerAlpha.label(3u64) == "c."
+    assert anydoc.model.MarkerKind.LowerAlpha.label(27u64) == "aa."
+    assert anydoc.model.MarkerKind.UpperAlpha.label(2u64) == "B."
+    assert anydoc.model.MarkerKind.LowerRoman.label(4u64) == "iv."
+    assert anydoc.model.MarkerKind.LowerRoman.label(1994u64) == "mcmxciv."
+    assert anydoc.model.MarkerKind.UpperRoman.label(9u64) == "IX."
+    assert anydoc.model.MarkerKind.Bullet.label(1u64) == "-"
+    assert anydoc.model.MarkerKind.Decimal.ordered()
+    assert !anydoc.model.MarkerKind.Bullet.ordered()
+}
+
+test "model: inlines plain text and emptiness" {
+    let inlines: Vec<anydoc.model.Inline> = [
+        anydoc.model.Inline.plain("a"),
+        anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("b")], target: anydoc.model.LinkTarget.External("u") },
+        anydoc.model.Inline.Image { alt: "c", source: anydoc.model.ImageSource.Unavailable },
+        anydoc.model.Inline.Math("d"),
+        anydoc.model.Inline.Checkbox(true),
+        anydoc.model.Inline.Anchor("x"),
+        anydoc.model.Inline.NoteRef("n"),
+        anydoc.model.Inline.LineBreak,
+        anydoc.model.Inline.plain("e"),
+    ]
+    assert anydoc.model.inlines_to_plain_text(inlines) == "abcd[x]\ne"
+    assert anydoc.model.inlines_are_empty([anydoc.model.Inline.plain("  "), anydoc.model.Inline.Anchor("a"), anydoc.model.Inline.LineBreak])
+    assert !anydoc.model.inlines_are_empty([anydoc.model.Inline.Image { alt: "", source: anydoc.model.ImageSource.Unavailable }])
+    assert !anydoc.model.inlines_are_empty([anydoc.model.Inline.NoteRef("n")])
+    assert !anydoc.model.inlines_are_empty([anydoc.model.Inline.Checkbox(false)])
+    assert anydoc.model.checkbox_text(true) == "[x]"
+    assert anydoc.model.checkbox_text(false) == "[ ]"
+    assert anydoc.model.LinkTarget.Anchor("").is_empty()
+    assert !anydoc.model.LinkTarget.External("u").is_empty()
+}
+
+test "model: col_span covers positions" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(anydoc.model.Cell.spanning([], 2u32, 1u32)).ok() ?? ()
+    let _ = b.place(text_cell("end")).ok() ?? ()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    assert widths(t.clone()) == [3u64]
+    match t.grid[0][1].clone() {
+        anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+            assert origin_row == 0u64
+            assert origin_col == 0u64
+        },
+        _ => assert false,
+    }
+}
+
+test "model: row_span skips next row position" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(anydoc.model.Cell.spanning([], 1u32, 2u32)).ok() ?? ()
+    let _ = b.place(text_cell("b1")).ok() ?? ()
+    b.next_row()
+    let _ = b.place(text_cell("b2")).ok() ?? ()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    assert widths(t.clone()) == [2u64, 2u64]
+    match t.grid[1][0].clone() {
+        anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+            assert origin_row == 0u64
+            assert origin_col == 0u64
+        },
+        _ => assert false,
+    }
+    match t.grid[1][1].clone() {
+        anydoc.model.CellSlot.Origin(c) => assert !c.is_empty(),
+        _ => assert false,
+    }
+}
+
+test "model: explicit covered consumes exactly one" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(anydoc.model.Cell.spanning([], 2u32, 1u32)).ok() ?? ()
+    assert b.covered()
+    let _ = b.place(text_cell("end")).ok() ?? ()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    assert widths(t) == [3u64]
+}
+
+test "model: omitted covered positions materialize" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(anydoc.model.Cell.spanning([], 2u32, 1u32)).ok() ?? ()
+    let _ = b.place(text_cell("end")).ok() ?? ()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    assert widths(t.clone()) == [3u64]
+    match t.grid[0][1].clone() {
+        anydoc.model.CellSlot.Covered { .. } => {},
+        _ => assert false,
+    }
+    match t.grid[0][2].clone() {
+        anydoc.model.CellSlot.Origin(c) => assert !c.is_empty(),
+        _ => assert false,
+    }
+}
+
+test "model: covered row consumption" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(anydoc.model.Cell.spanning([], 1u32, 2u32)).ok() ?? ()
+    let _ = b.place(text_cell("b1")).ok() ?? ()
+    b.next_row()
+    assert b.covered()
+    let _ = b.place(text_cell("b2")).ok() ?? ()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    assert widths(t) == [2u64, 2u64]
+}
+
+test "model: stray covered becomes empty cell" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    assert !b.covered()
+    let _ = b.place(text_cell("x")).ok() ?? ()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    assert widths(t) == [2u64]
+}
+
+test "model: overlapping spans clamp the late origin" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(spanning_text("tall", 1u32, 3u32)).ok() ?? ()
+    let _ = b.place(text_cell("a")).ok() ?? ()
+    b.next_row()
+    assert b.covered()
+    let _ = b.place(spanning_text("wide", 2u32, 2u32)).ok() ?? ()
+    b.next_row()
+    assert b.covered()
+    let _ = b.place(text_cell("tail")).ok() ?? ()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    assert_spans_backed(t)
+}
+
+test "model: conflicting span rectangles stay consistent" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(spanning_text("block", 2u32, 2u32)).ok() ?? ()
+    b.next_row()
+    let _ = b.place(spanning_text("late", 2u32, 1u32)).ok() ?? ()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    match t.grid[1][0].clone() {
+        anydoc.model.CellSlot.Covered { .. } => {},
+        _ => assert false,
+    }
+    match t.grid[1][1].clone() {
+        anydoc.model.CellSlot.Covered { .. } => {},
+        _ => assert false,
+    }
+    match t.grid[1][2].clone() {
+        anydoc.model.CellSlot.Origin(c) => assert c.col_span == 2u32,
+        _ => assert false,
+    }
+    assert_spans_backed(t)
+}
+
+test "model: trimmed rows clamp surviving spans" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(anydoc.model.Cell.spanning([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("x")])], 1u32, 3u32)).ok() ?? ()
+    b.next_row()
+    b.next_row()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    assert t.grid.len() == 1u64
+    match t.grid[0][0].clone() {
+        anydoc.model.CellSlot.Origin(c) => assert c.row_span == 1u32,
+        _ => assert false,
+    }
+    assert_spans_backed(t)
+}
+
+test "model: huge span hits the expansion budget before expanding" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let res: Result<(), anydoc.error.ConvertError> = b.place(anydoc.model.Cell.spanning([], 4294967295u32, 4294967295u32))
+    match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.ResourceLimit { limit, .. } => assert limit == "max_expansion",
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "model: covered tail behind short row gap materializes" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let k: u64 = 0u64
+    while k < 5u64 {
+        let _ = b.place(text_cell("h")).ok() ?? ()
+        k = k + 1u64
+    }
+    let _ = b.place(spanning_text("tall", 1u32, 2u32)).ok() ?? ()
+    b.next_row()
+    let _ = b.place(text_cell("only")).ok() ?? ()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    assert t.grid[1].len() == 6u64
+    match t.grid[1][5].clone() {
+        anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+            assert origin_row == 0u64
+            assert origin_col == 5u64
+        },
+        _ => assert false,
+    }
+    match t.grid[0][5].clone() {
+        anydoc.model.CellSlot.Origin(c) => assert c.row_span == 2u32,
+        _ => assert false,
+    }
+    assert_spans_backed(t)
+}
+
+test "model: trailing empty rows trimmed" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.next_row()
+    let _ = b.place(text_cell("x")).ok() ?? ()
+    b.next_row()
+    let _ = b.place(anydoc.model.Cell { blocks: [], col_span: 1u32, row_span: 1u32 }).ok() ?? ()
+    let t: anydoc.model.Table = anydoc.model.GridBuilder.finish(move b, anydoc.model.TableKind.Data)
+    assert widths(t) == [1u64]
+}
+
+test "model: table from_rows and single cell" {
+    let t: anydoc.model.Table = anydoc.model.Table.from_rows([[text_cell("a"), text_cell("b")], [text_cell("c"), text_cell("d")]], 1u64, anydoc.model.TableKind.Data)
+    assert t.header_rows == 1u64
+    assert widths(t.clone()) == [2u64, 2u64]
+    assert !t.is_single_cell()
+    let one: anydoc.model.Table = anydoc.model.Table.from_rows([[text_cell("only")]], 0u64, anydoc.model.TableKind.Data)
+    assert one.is_single_cell()
+    assert !anydoc.model.Cell { blocks: [], col_span: 1u32, row_span: 1u32 }.is_empty() == false
+    assert anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("  ")]).is_empty()
+}

@@ -1,0 +1,88 @@
+namespace anydoc.error
+
+/// Why a conversion could not produce a useful result.
+@derive(Eq, Show)
+pub enum ConvertError {
+    Unsupported(str)
+    NeedsOcr { pages: Vec<u32>, page_count: u32 }
+    Malformed { part: Option<str>, detail: str }
+    Encrypted
+    ResourceLimit { limit: str, detail: str }
+    MissingPart { part: str }
+    Io(str)
+}
+
+/// Render an error the way the Rust `Display` impl does.
+pub fn ConvertError.message(e: ConvertError) -> str {
+    match e {
+        ConvertError.Unsupported(what) => "unsupported input: $what",
+        ConvertError.NeedsOcr { pages, page_count } => {
+            if pages.len() == 1u64 {
+                "page ${pages[0]} of $page_count needs OCR"
+            } else if pages.len() >= page_count.to_u64() {
+                "all $page_count pages need OCR"
+            } else {
+                "pages ${page_ranges(pages)} of $page_count need OCR"
+            }
+        },
+        ConvertError.Malformed { part, detail } => match part {
+            .Some(p) => "malformed document ($p): $detail",
+            .None => "malformed document: $detail",
+        },
+        ConvertError.Encrypted => "document is encrypted",
+        ConvertError.ResourceLimit { limit, detail } => "resource limit exceeded ($limit): $detail",
+        ConvertError.MissingPart { part } => "missing required part: $part",
+        ConvertError.Io(m) => "io error: $m",
+    }
+}
+
+/// Stable, machine-readable name for the variant.
+pub fn ConvertError.code(e: ConvertError) -> str {
+    match e {
+        ConvertError.Unsupported(_) => "unsupported",
+        ConvertError.NeedsOcr { .. } => "needsOcr",
+        ConvertError.Malformed { .. } => "malformed",
+        ConvertError.Encrypted => "encrypted",
+        ConvertError.ResourceLimit { .. } => "resourceLimit",
+        ConvertError.MissingPart { .. } => "missingPart",
+        ConvertError.Io(_) => "io",
+    }
+}
+
+/// True when recovery must not swallow this error: fixed safety limits
+/// hard-fail in every context, including optional parts.
+pub fn ConvertError.is_fatal(e: ConvertError) -> bool {
+    match e {
+        ConvertError.ResourceLimit { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn malformed(detail: str) -> ConvertError {
+    ConvertError.Malformed { part: .None, detail: detail.clone() }
+}
+
+pub fn malformed_part(part: str, detail: str) -> ConvertError {
+    ConvertError.Malformed { part: .Some(part.clone()), detail: detail.clone() }
+}
+
+/// `2, 5-7, 12` from ascending page numbers.
+pub fn page_ranges(pages: Vec<u32>) -> str {
+    let ranges: Vec<str> = []
+    let i: u64 = 0u64
+    while i < pages.len() {
+        let start: u32 = pages[i]
+        let end: u32 = start
+        while i + 1u64 < pages.len() && pages[i + 1u64] == end + 1u32 {
+            end = end + 1u32
+            i = i + 1u64
+        }
+        if end > start {
+            ranges.push("${start}-${end}")
+        } else {
+            ranges.push("${start}")
+        }
+        i = i + 1u64
+    }
+    std.text.join(ranges, ", ")
+}

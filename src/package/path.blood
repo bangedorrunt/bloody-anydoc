@@ -1,0 +1,107 @@
+namespace anydoc.package.path
+
+// Package target resolution per OPC/EPUB URI semantics, applied before any
+// archive lookup.
+
+pub struct Target {
+    pub path: str
+    pub fragment: Option<str>
+}
+
+fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let idx: u64 = try { s.find(sep)? } catch { NotFound => return .None }
+    let av: view str = s[0u64..idx]
+    let bv: view str = s[idx + sep.len()..]
+    let a: str = av.to_owned()
+    let b: str = bv.to_owned()
+    .Some((a, b))
+}
+
+fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 97u8 + 10u8
+    } else {
+        b - 65u8 + 10u8
+    }
+}
+
+/// Percent-decode one URI component. Infallible by design.
+pub fn decode_component(component: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < component.len() {
+        let b: u8 = component.byte(i)
+        if b == 37u8 && i + 2u64 < component.len() {
+            let h1: u8 = component.byte(i + 1u64)
+            let h2: u8 = component.byte(i + 2u64)
+            if std.text.is_ascii_hexdigit(h1) && std.text.is_ascii_hexdigit(h2) {
+                bytes.push(hex_val(h1) * 16u8 + hex_val(h2))
+                i = i + 3u64
+                continue
+            }
+        }
+        bytes.push(b)
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+pub fn decode_fragment(fragment: str) -> str {
+    decode_component(fragment)
+}
+
+/// Resolve a relative or package-absolute reference against the part it
+/// appears in.
+pub fn resolve(base_part: str, reference: str) -> Result<Target, anydoc.error.ConvertError> {
+    let ref_part: str = reference.clone()
+    let fragment: Option<str> = .None
+    match split_once(reference, "#") {
+        .Some((r, f)) => {
+            ref_part = r
+            fragment = .Some(decode_component(f))
+        },
+        .None => {}
+    }
+    match split_once(ref_part, "?") {
+        .Some((r, _)) => ref_part = r,
+        .None => {}
+    }
+    if ref_part.is_empty() {
+        return .Ok(Target { path: base_part.clone(), fragment })
+    }
+    let segments: Vec<str> = []
+    if !ref_part.starts_with("/") {
+        let last_slash: u64 = try { base_part.rfind("/")? } catch { NotFound => base_part.len() }
+        if last_slash < base_part.len() {
+            let dirv: view str = base_part[0u64..last_slash]
+            let dir: str = dirv.to_owned()
+            for seg in dir.split("/") {
+                if !seg.is_empty() {
+                    segments.push(seg.clone())
+                }
+            }
+        }
+    }
+    for raw in ref_part.split("/") {
+        if raw.is_empty() || raw == "." {
+            continue
+        }
+        if raw == ".." {
+            if !segments.is_empty() {
+                segments.truncate(segments.len() - 1u64)
+            }
+            continue
+        }
+        let decoded: str = decode_component(raw)
+        if decoded.contains("/") || decoded.contains("\\") {
+            return .Err(anydoc.error.malformed("percent-encoded separator in package reference segment ${raw}"))
+        }
+        if decoded == "." || decoded == ".." {
+            return .Err(anydoc.error.malformed("percent-encoded traversal in package reference segment ${raw}"))
+        }
+        segments.push(decoded)
+    }
+    .Ok(Target { path: std.text.join(segments, "/"), fragment })
+}
