@@ -1,0 +1,387 @@
+namespace anydoc.formats.doc.sprm
+
+// Sprm (single property modifier) walking and application, per MS-DOC:
+// character toggles resolve against the style-chain base (0 = off, 1 = on,
+// 0x80 = style's value, 0x81 = style's value inverted).
+
+/// One sprm and the range of its operand inside the grpprl.
+@derive(Copy, Eq)
+pub struct SprmEntry {
+    pub sprm: u16
+    pub start: u64
+    pub len: u64
+}
+
+fn sprm_operand_len(sprm: u16, grpprl: [u8], pos: u64) -> u64 {
+    match sprm >> 13u8 {
+        0u16 | 1u16 => 1u64,
+        2u16 | 4u16 | 5u16 => 2u64,
+        3u16 => 4u64,
+        7u16 => 3u64,
+        _ => {
+            if sprm == 0xD608u16 {
+                match anydoc.shared.binary.get_u16(grpprl, pos) {
+                    .Some(v) => v.to_u64() + 1u64,
+                    .None => 0u64,
+                }
+            } else if pos < grpprl.len() {
+                grpprl[pos].to_u64() + 1u64
+            } else {
+                0u64
+            }
+        },
+    }
+}
+
+/// Walk a grpprl, yielding each sprm and its operand range. A trailing
+/// partial sprm or operand ends the walk.
+pub fn walk_sprms(grpprl: [u8]) -> Vec<SprmEntry> {
+    let out: Vec<SprmEntry> = []
+    let pos: u64 = 0u64
+    while pos + 2u64 <= grpprl.len() {
+        let sprm: u16 = anydoc.shared.binary.get_u16(grpprl, pos) ?? 0u16
+        pos = pos + 2u64
+        let len: u64 = sprm_operand_len(sprm, grpprl, pos)
+        if pos + len > grpprl.len() {
+            break
+        }
+        out.push(SprmEntry { sprm, start: pos, len })
+        pos = pos + len
+    }
+    out
+}
+
+/// Resolve a toggle operand against the style-chain base value.
+fn toggle(operand: [u8], base: bool) -> Option<bool> {
+    if operand.len() == 0u64 {
+        return .None
+    }
+    match operand[0] {
+        0u8 => .Some(false),
+        1u8 => .Some(true),
+        0x80u8 => .Some(base),
+        0x81u8 => .Some(!base),
+        _ => .None,
+    }
+}
+
+/// The `sprmCIstd` character-style reference in a CHPX, if any.
+pub fn chpx_istd(grpprl: [u8]) -> Option<u16> {
+    let istd: Option<u16> = .None
+    for e in walk_sprms(grpprl) {
+        if e.sprm == 0x4A30u16 {
+            istd = anydoc.shared.binary.get_u16(grpprl, e.start)
+        }
+    }
+    istd
+}
+
+/// The `sprmCPicLocation` Data-stream offset in a CHPX, if any: where an
+/// inline picture's PICF + OfficeArt data begins.
+pub fn chpx_pic_location(grpprl: [u8]) -> Option<u32> {
+    let location: Option<u32> = .None
+    for e in walk_sprms(grpprl) {
+        if e.sprm == 0x6A03u16 {
+            location = anydoc.shared.binary.get_u32(grpprl, e.start)
+        }
+    }
+    location
+}
+
+/// Apply a CHPX grpprl over `current`, resolving toggle operands against the
+/// style chain's value (`style_base`), per the published algorithm.
+pub fn apply_chpx(grpprl: [u8], current: anydoc.model.Style, style_base: anydoc.model.Style) -> anydoc.model.Style {
+    let style: anydoc.model.Style = current
+    for e in walk_sprms(grpprl) {
+        let operand: [u8] = grpprl[e.start..e.start + e.len]
+        match e.sprm {
+            0x0835u16 => {
+                match toggle(operand, style_base.bold) {
+                    .Some(v) => style.bold = v,
+                    .None => {},
+                }
+            },
+            0x0836u16 => {
+                match toggle(operand, style_base.italic) {
+                    .Some(v) => style.italic = v,
+                    .None => {},
+                }
+            },
+            0x0837u16 => {
+                match toggle(operand, style_base.strike) {
+                    .Some(v) => style.strike = v,
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    style
+}
+
+/// A row's table properties from `sprmTDefTable` and its companion table
+/// sprms in the row-end PAPX (TAPX).
+pub struct Tap {
+    /// Cell boundary positions in twips (`rgdxaCenter`), one more entry
+    /// than the cell count.
+    pub boundaries: Vec<i64> = []
+    pub cells: Vec<TapCell> = []
+    /// `sprmTTableHeader`: the row repeats as a header row.
+    pub header: bool = false
+}
+
+pub fn Tap.default() -> Tap {
+    Tap { boundaries: [], cells: [], header: false }
+}
+
+/// Merge flags of one cell (TC80 `tcgrf` / `sprmTVertMerge`).
+@derive(Copy, Eq)
+pub struct TapCell {
+    pub horz_first: bool = false
+    pub horz_cont: bool = false
+    pub vert_restart: bool = false
+    pub vert_cont: bool = false
+}
+
+pub fn TapCell.default() -> TapCell {
+    TapCell { horz_first: false, horz_cont: false, vert_restart: false, vert_cont: false }
+}
+
+/// Paragraph properties a PAPX (or style PAPX) contributes.
+pub struct PapDelta {
+    pub in_table: Option<bool> = .None
+    pub ttp: Option<bool> = .None
+    pub outline: Option<Option<u8>> = .None
+    pub ilfo: Option<u16> = .None
+    pub ilvl: Option<u8> = .None
+    /// `sprmPItap` table depth (1 = a regular table).
+    pub itap: Option<i32> = .None
+    /// `sprmPFInnerTableCell` / `sprmPFInnerTtp`: nested-table cell/row
+    /// terminators.
+    pub inner_cell: Option<bool> = .None
+    pub inner_ttp: Option<bool> = .None
+    /// Row properties, present on TTP marks.
+    pub tap: Option<Tap> = .None
+}
+
+pub fn PapDelta.default() -> PapDelta {
+    PapDelta {
+        in_table: .None,
+        ttp: .None,
+        outline: .None,
+        ilfo: .None,
+        ilvl: .None,
+        itap: .None,
+        inner_cell: .None,
+        inner_ttp: .None,
+        tap: .None,
+    }
+}
+
+pub fn PapDelta.merge(base: PapDelta, over: PapDelta) -> PapDelta {
+    PapDelta {
+        in_table: match over.in_table { .Some(v) => .Some(v), .None => base.in_table },
+        ttp: match over.ttp { .Some(v) => .Some(v), .None => base.ttp },
+        outline: match over.outline { .Some(v) => .Some(v), .None => base.outline },
+        ilfo: match over.ilfo { .Some(v) => .Some(v), .None => base.ilfo },
+        ilvl: match over.ilvl { .Some(v) => .Some(v), .None => base.ilvl },
+        itap: match over.itap { .Some(v) => .Some(v), .None => base.itap },
+        inner_cell: match over.inner_cell { .Some(v) => .Some(v), .None => base.inner_cell },
+        inner_ttp: match over.inner_ttp { .Some(v) => .Some(v), .None => base.inner_ttp },
+        tap: match over.tap.clone() { .Some(v) => .Some(v), .None => base.tap.clone() },
+    }
+}
+
+pub fn apply_pap_sprms(grpprl: [u8], data: [u8], mut delta: PapDelta) {
+    for e in walk_sprms(grpprl) {
+        let operand: [u8] = grpprl[e.start..e.start + e.len]
+        match e.sprm {
+            // sprmPFInTable / sprmPFTtp
+            0x2416u16 => {
+                let on: bool = operand.len() > 0u64 && operand[0] != 0u8
+                delta.in_table = .Some(on)
+            },
+            0x2417u16 => {
+                let on: bool = operand.len() > 0u64 && operand[0] != 0u8
+                delta.ttp = .Some(on)
+            },
+            // sprmPHugePapx: the real grpprl lives length-prefixed in Data.
+            0x6646u16 => {
+                match anydoc.shared.binary.get_u32(operand, 0u64) {
+                    .Some(off_u32) => {
+                        let off: u64 = off_u32.to_u64()
+                        match anydoc.shared.binary.get_u16(data, off) {
+                            .Some(cb_u16) => {
+                                let cb: u64 = cb_u16.to_u64()
+                                if off + 2u64 <= data.len() && cb <= data.len() - (off + 2u64) {
+                                    let huge: [u8] = data[off + 2u64..off + 2u64 + cb]
+                                    let empty: Vec<u8> = []
+                                    apply_pap_sprms(huge, empty.view_of(), mut delta)
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            // sprmPOutLvl
+            0x2640u16 => {
+                if operand.len() > 0u64 {
+                    let v: u8 = operand[0]
+                    if v < 9u8 {
+                        delta.outline = .Some(.Some(v + 1u8))
+                    } else {
+                        delta.outline = .Some(.None)
+                    }
+                }
+            },
+            // sprmPIlvl / sprmPIlfo
+            0x260Au16 => {
+                if operand.len() > 0u64 {
+                    delta.ilvl = .Some(operand[0])
+                } else {
+                    delta.ilvl = .None
+                }
+            },
+            0x460Bu16 => {
+                delta.ilfo = anydoc.shared.binary.get_u16(operand, 0u64)
+            },
+            // sprmPItap / sprmPDtap: table nesting depth.
+            0x6649u16 => {
+                match anydoc.shared.binary.get_u32(operand, 0u64) {
+                    .Some(v) => delta.itap = .Some(std.u32.cast_signed(v)),
+                    .None => delta.itap = .None,
+                }
+            },
+            0x664Au16 => {
+                match anydoc.shared.binary.get_u32(operand, 0u64) {
+                    .Some(v) => {
+                        let d: i32 = std.u32.cast_signed(v)
+                        let base: i32 = match delta.itap { .Some(x) => x, .None => 0i32 }
+                        delta.itap = .Some(std.i32.saturating_add(base, d))
+                    },
+                    .None => {},
+                }
+            },
+            // sprmPFInnerTableCell / sprmPFInnerTtp
+            0x244Bu16 => {
+                let on: bool = operand.len() > 0u64 && operand[0] != 0u8
+                delta.inner_cell = .Some(on)
+            },
+            0x244Cu16 => {
+                let on: bool = operand.len() > 0u64 && operand[0] != 0u8
+                delta.inner_ttp = .Some(on)
+            },
+            // sprmTDefTable: the row's cell boundaries and TC80 merge flags.
+            0xD608u16 => {
+                match parse_tdef_table(operand) {
+                    .Some(tap) => {
+                        let header: bool = match delta.tap.clone() {
+                            .Some(t) => t.header,
+                            .None => false,
+                        }
+                        delta.tap = .Some(Tap { boundaries: tap.boundaries, cells: tap.cells, header })
+                    },
+                    .None => {},
+                }
+            },
+            // sprmTTableHeader
+            0x3404u16 => {
+                let on: bool = operand.len() > 0u64 && operand[0] != 0u8
+                match delta.tap.clone() {
+                    .Some(t) => {
+                        let t2: Tap = t
+                        t2.header = on
+                        delta.tap = .Some(t2)
+                    },
+                    .None => {
+                        if on {
+                            delta.tap = .Some(Tap { boundaries: [], cells: [], header: true })
+                        }
+                    },
+                }
+            },
+            // sprmTVertMerge: per-cell vertical merge state.
+            0xD62Bu16 => {
+                if operand.len() >= 3u64 {
+                    let itc: u8 = operand[1]
+                    let flag: u8 = operand[2]
+                    match delta.tap.clone() {
+                        .Some(t) => {
+                            let t2: Tap = t
+                            let idx: u64 = itc.to_u64()
+                            if idx < t2.cells.len() {
+                                let cell: TapCell = t2.cells[idx]
+                                // VerticalMergeFlag: 1 = continuation, 3 = restart.
+                                cell.vert_cont = flag == 0x01u8
+                                cell.vert_restart = flag == 0x03u8
+                                t2.cells[idx] = cell
+                                delta.tap = .Some(t2)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Parse a `TDefTableOperand`: cb, NumberOfColumns, `rgdxaCenter`
+/// boundaries, then TC80 records (which may be fewer than the columns).
+fn parse_tdef_table(operand: [u8]) -> Option<Tap> {
+    if operand.len() < 3u64 {
+        return .None
+    }
+    let columns: u64 = operand[2].to_u64()
+    if columns > 63u64 {
+        return .None
+    }
+    let boundaries: Vec<i64> = []
+    let i: u64 = 0u64
+    while i <= columns {
+        match anydoc.shared.binary.get_u16(operand, 3u64 + i * 2u64) {
+            .Some(raw) => {
+                let unsigned: i32 = std.u32.cast_signed(raw.to_u32())
+                let signed: i32 = if raw >= 0x8000u16 { unsigned - 65536i32 } else { unsigned }
+                boundaries.push(signed.to_i64())
+            },
+            .None => return .None,
+        }
+        i = i + 1u64
+    }
+    let cells: Vec<TapCell> = []
+    let c: u64 = 0u64
+    while c < columns {
+        cells.push(TapCell.default())
+        c = c + 1u64
+    }
+    let tc_base: u64 = 3u64 + (columns + 1u64) * 2u64
+    let k: u64 = 0u64
+    while k < columns {
+        match anydoc.shared.binary.get_u16(operand, tc_base + k * 20u64) {
+            .Some(tcgrf) => {
+                let cell: TapCell = cells[k]
+                // TCGRF: horzMerge (bits 0-1), textFlow (2-4), vertMerge (5-6).
+                let horz: u16 = tcgrf & 0x3u16
+                cell.horz_cont = horz == 1u16
+                cell.horz_first = horz >= 2u16
+                let vert: u16 = (tcgrf >> 5u8) & 0x3u16
+                cell.vert_cont = vert == 1u16
+                cell.vert_restart = vert == 3u16
+                cells[k] = cell
+            },
+            .None => break,
+        }
+        k = k + 1u64
+    }
+    .Some(Tap { boundaries, cells, header: false })
+}
+
+/// A CHPX grpprl interpreted as a character-style *definition* layer: the
+/// parent's value is the base for its toggles.
+pub fn apply_style_chpx(grpprl: [u8], parent: anydoc.model.Style) -> anydoc.model.Style {
+    apply_chpx(grpprl, parent, parent)
+}

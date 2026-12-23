@@ -1,0 +1,1336 @@
+namespace anydoc.formats.doc
+
+// Legacy Word 97-2003 binary (.doc), implementing the published resolution
+// algorithms: OLE2 container, FIB, piece table with `Prm`s, CHPX/PAPX runs
+// applied over the STSH style chains in specification order, and the
+// PlfLst/PlfLfo list tables. Character positions are counted in UTF-16
+// units, matching the CP-indexed PLC structures.
+
+pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let ole_res: Result<anydoc.shared.binary.CompoundFile, str> = anydoc.shared.binary.CompoundFile.open(bytes.clone())
+    let ole: anydoc.shared.binary.CompoundFile = match ole_res {
+        .Ok(o) => o,
+        .Err(e) => return .Err(anydoc.error.malformed("not an OLE2 compound file: ${e}")),
+    }
+
+    let word_doc: Vec<u8> = anydoc.shared.binary.read_ole_stream(ole, "WordDocument")?
+    if anydoc.shared.binary.get_u16(word_doc.view_of(), 0u64) != .Some(0xA5ECu16) {
+        return .Err(anydoc.error.malformed_part("WordDocument", "invalid FIB magic"))
+    }
+    let flags: u16 = anydoc.shared.binary.get_u16(word_doc.view_of(), 0x0Au64) ?? 0u16
+    if (flags & 0x0100u16) != 0u16 {
+        return .Err(anydoc.error.ConvertError.Encrypted)
+    }
+    let table_name: str = if (flags & 0x0200u16) != 0u16 { "1Table" } else { "0Table" }
+    let other_table: str = if (flags & 0x0200u16) != 0u16 { "0Table" } else { "1Table" }
+    let table: Vec<u8> = match anydoc.shared.binary.read_ole_stream(ole, table_name) {
+        .Ok(t) => t,
+        .Err(_) => match anydoc.shared.binary.read_ole_stream(ole, other_table) {
+            .Ok(t) => t,
+            .Err(_) => [],
+        },
+    }
+
+    let ccp_text: u64 = (anydoc.shared.binary.get_u32(word_doc.view_of(), 0x4Cu64) ?? 0u32).to_u64()
+    let ccp_ftn: u64 = (anydoc.shared.binary.get_u32(word_doc.view_of(), 0x50u64) ?? 0u32).to_u64()
+    let ccp_hdd: u64 = (anydoc.shared.binary.get_u32(word_doc.view_of(), 0x54u64) ?? 0u32).to_u64()
+    let ccp_mcr: u64 = (anydoc.shared.binary.get_u32(word_doc.view_of(), 0x58u64) ?? 0u32).to_u64()
+    let ccp_atn: u64 = (anydoc.shared.binary.get_u32(word_doc.view_of(), 0x5Cu64) ?? 0u32).to_u64()
+    let ccp_edn: u64 = (anydoc.shared.binary.get_u32(word_doc.view_of(), 0x60u64) ?? 0u32).to_u64()
+    let fc_clx: u64 = (anydoc.shared.binary.get_u32(word_doc.view_of(), 0x1A2u64) ?? 0u32).to_u64()
+    let lcb_clx: u64 = (anydoc.shared.binary.get_u32(word_doc.view_of(), 0x1A6u64) ?? 0u32).to_u64()
+
+    let pieces: Vec<Piece> = []
+    let prcs: Vec<Vec<u8>> = []
+    if lcb_clx > 0u64 {
+        match parse_clx(table.view_of(), fc_clx, lcb_clx) {
+            .Ok(pair) => {
+                pieces = pair.0
+                prcs = pair.1
+            },
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        pieces = legacy_single_piece(word_doc.view_of())
+    }
+    let total_cp: u64 = ccp_text + ccp_ftn + ccp_hdd + ccp_mcr + ccp_atn + ccp_edn
+    // Compressed (8-bit) piece text decodes in the document's ANSI code
+    // page: FibBase.lid, or FibRgW97.lidFE when fFarEast is set.
+    let lid: Option<u16> = if (flags & 0x4000u16) != 0u16 {
+        match anydoc.shared.binary.get_u16(word_doc.view_of(), 0x3Cu64) {
+            .Some(l) => if l != 0u16 { .Some(l) } else { anydoc.shared.binary.get_u16(word_doc.view_of(), 0x06u64) },
+            .None => anydoc.shared.binary.get_u16(word_doc.view_of(), 0x06u64),
+        }
+    } else {
+        anydoc.shared.binary.get_u16(word_doc.view_of(), 0x06u64)
+    }
+    let encoding: anydoc.formats.doc.encoding.Encoding = anydoc.formats.doc.encoding.lid_encoding(lid ?? 0u16)
+    let text: TextStream = extract_text(word_doc.view_of(), pieces, total_cp, encoding)
+
+    let data: Vec<u8> = match anydoc.shared.binary.read_ole_stream(ole, "Data") {
+        .Ok(d) => d,
+        .Err(_) => [],
+    }
+    let chpx_runs: Vec<Run> = parse_fkps(word_doc.view_of(), table.view_of(), 0xFAu64, FkpKind.Chpx, data.view_of())
+    let papx_runs: Vec<Run> = parse_fkps(word_doc.view_of(), table.view_of(), 0x102u64, FkpKind.Papx, data.view_of())
+    let stylesheet: anydoc.formats.doc.stsh.Stylesheet = anydoc.formats.doc.stsh.parse(word_doc.view_of(), table.view_of())
+    let list_tables: anydoc.formats.doc.lists.Lists = anydoc.formats.doc.lists.parse(word_doc.view_of(), table.view_of())
+
+    // Note references (CP-indexed) and note body ranges.
+    let note_refs: Map<u64, str> = Map.new<u64, str>()
+    let note_ranges: Vec<(u64, u64, str, anydoc.model.NoteKind)> = []
+    let ftn_base: u64 = ccp_text
+    let edn_base: u64 = ccp_text + ccp_ftn + ccp_hdd + ccp_mcr + ccp_atn
+    let cases: [(u64, u64, u64, str, anydoc.model.NoteKind); 2] = [
+        (0xAAu64, 0xB2u64, ftn_base, "fn", anydoc.model.NoteKind.Footnote),
+        (0x20Au64, 0x212u64, edn_base, "en", anydoc.model.NoteKind.Endnote),
+    ]
+    for c in cases {
+        let ref_off: u64 = c.0
+        let txt_off: u64 = c.1
+        let base: u64 = c.2
+        let prefix: str = c.3
+        let kind: anydoc.model.NoteKind = c.4
+        let ref_plc: (Vec<u32>, u64) = parse_plc(word_doc.view_of(), table.view_of(), ref_off, 2u64)
+        let ref_cps: Vec<u32> = ref_plc.0
+        let n_refs: u64 = ref_plc.1
+        let txt_plc: (Vec<u32>, u64) = parse_plc(word_doc.view_of(), table.view_of(), txt_off, 0u64)
+        let txt_cps: Vec<u32> = txt_plc.0
+        let i: u64 = 0u64
+        while i < n_refs {
+            let cp_ref: u64 = ref_cps[i].to_u64()
+            note_refs.insert(text.index_of_cp(cp_ref), "${prefix}${i}")
+            if i + 1u64 < txt_cps.len() {
+                let lo: u64 = text.index_of_cp(base + txt_cps[i].to_u64())
+                let hi: u64 = text.index_of_cp(base + txt_cps[i + 1u64].to_u64())
+                note_ranges.push((lo, hi, "${prefix}${i}", kind))
+            }
+            i = i + 1u64
+        }
+    }
+    let main_end: u64 = text.index_of_cp(ccp_text)
+
+    let piece_prcs: Vec<Option<u64>> = []
+    for p in pieces {
+        piece_prcs.push(p.prm_prc)
+    }
+    let assembler: Assembler = Assembler {
+        text,
+        chpx: Runs.new(move chpx_runs),
+        papx: Runs.new(move papx_runs),
+        stylesheet,
+        lists: list_tables,
+        prcs,
+        piece_prcs,
+        note_refs,
+        counters: Counters.new(),
+        data,
+        assets: anydoc.shared.assets.AssetSink.new(),
+    }
+    let blocks: Vec<anydoc.model.Block> = assembler.build_blocks(0u64, main_end)?
+    let notes: Vec<anydoc.model.Note> = []
+    for nr in move note_ranges {
+        let lo0: u64 = nr.0
+        let hi0: u64 = nr.1
+        let id: str = nr.2.clone()
+        let kind: anydoc.model.NoteKind = nr.3
+        let text_len: u64 = assembler.text.chars.len()
+        let lo: u64 = if lo0 < text_len { lo0 } else { text_len }
+        let hi: u64 = if hi0 < text_len { hi0 } else { text_len }
+        if lo >= hi {
+            continue
+        }
+        let note_blocks: Vec<anydoc.model.Block> = assembler.build_blocks(lo, hi)?
+        notes.push(anydoc.model.Note { id, kind, blocks: note_blocks })
+    }
+    let assets: Vec<anydoc.model.Asset> = std.mem.take(mut assembler.assets.assets)
+    .Ok(anydoc.model.Document { blocks, notes, assets })
+}
+
+/// Read a PLC's CP array; n is the number of data elements.
+fn parse_plc(word_doc: [u8], table: [u8], fib_off: u64, data_size: u64) -> (Vec<u32>, u64) {
+    let fc: u64 = (anydoc.shared.binary.get_u32(word_doc, fib_off) ?? 0u32).to_u64()
+    let lcb: u64 = (anydoc.shared.binary.get_u32(word_doc, fib_off + 4u64) ?? 0u32).to_u64()
+    if fc > table.len() || lcb > table.len() - fc {
+        return ([], 0u64)
+    }
+    let plc: [u8] = table[fc..fc + lcb]
+    if lcb < 8u64 {
+        return ([], 0u64)
+    }
+    let n: u64 = if data_size == 0u64 { lcb / 4u64 - 1u64 } else { (lcb - 4u64) / (4u64 + data_size) }
+    let cps: Vec<u32> = []
+    let i: u64 = 0u64
+    while i <= n {
+        cps.push(anydoc.shared.binary.get_u32(plc, i * 4u64) ?? 0u32)
+        i = i + 1u64
+    }
+    (cps, n)
+}
+
+// ---------------------------------------------------------------------------
+// Piece table
+
+struct Piece {
+    cp_start: u64
+    cp_end: u64
+    fc: u64
+    compressed: bool
+    /// Property modifier: an index into the Clx `Prc` array, when complex.
+    prm_prc: Option<u64>
+}
+
+fn parse_clx(
+    table: [u8],
+    fc: u64,
+    lcb: u64,
+) -> Result<(Vec<Piece>, Vec<Vec<u8>>), anydoc.error.ConvertError> {
+    if fc > table.len() || lcb > table.len() - fc {
+        return .Err(anydoc.error.malformed("Clx out of bounds"))
+    }
+    let clx: [u8] = table[fc..fc + lcb]
+    let prcs: Vec<Vec<u8>> = []
+    let pos: u64 = 0u64
+    while true {
+        if pos > clx.len() {
+            return .Err(anydoc.error.malformed("malformed Clx"))
+        }
+        let rest: [u8] = clx[pos..]
+        if rest.len() == 0u64 {
+            return .Err(anydoc.error.malformed("malformed Clx"))
+        }
+        let tag: u8 = rest[0]
+        if tag == 1u8 {
+            let cb: u64 = match anydoc.shared.binary.get_u16(rest, 1u64) {
+                .Some(v) => v.to_u64(),
+                .None => return .Err(anydoc.error.malformed("bad Prc")),
+            }
+            if rest.len() >= 3u64 && cb <= rest.len() - 3u64 {
+                prcs.push(rest[3u64..3u64 + cb].to_vec())
+            }
+            pos = pos + 3u64 + cb
+        } else if tag == 2u8 {
+            let lcb_plc: u64 = match anydoc.shared.binary.get_u32(rest, 1u64) {
+                .Some(v) => v.to_u64(),
+                .None => return .Err(anydoc.error.malformed("bad Pcdt")),
+            }
+            if rest.len() < 5u64 || lcb_plc > rest.len() - 5u64 {
+                return .Err(anydoc.error.malformed("PlcPcd out of bounds"))
+            }
+            let plc: [u8] = rest[5u64..5u64 + lcb_plc]
+            let pieces: Vec<Piece> = parse_plc_pcd(plc, mut prcs)?
+            return .Ok((pieces, prcs))
+        } else {
+            return .Err(anydoc.error.malformed("malformed Clx"))
+        }
+    }
+    .Err(anydoc.error.malformed("malformed Clx"))
+}
+
+fn parse_plc_pcd(plc: [u8], mut prcs: Vec<Vec<u8>>) -> Result<Vec<Piece>, anydoc.error.ConvertError> {
+    if plc.len() < 16u64 {
+        return .Err(anydoc.error.malformed("empty piece table"))
+    }
+    let n: u64 = (plc.len() - 4u64) / 12u64
+    let pieces: Vec<Piece> = []
+    let i: u64 = 0u64
+    while i < n {
+        let cp_start: u64 = match anydoc.shared.binary.get_u32(plc, i * 4u64) {
+            .Some(v) => v.to_u64(),
+            .None => return .Err(anydoc.error.malformed("bad cp")),
+        }
+        let cp_end: u64 = match anydoc.shared.binary.get_u32(plc, (i + 1u64) * 4u64) {
+            .Some(v) => v.to_u64(),
+            .None => return .Err(anydoc.error.malformed("bad cp")),
+        }
+        let pcd_off: u64 = (n + 1u64) * 4u64 + i * 8u64
+        let fc_raw: u32 = match anydoc.shared.binary.get_u32(plc, pcd_off + 2u64) {
+            .Some(v) => v,
+            .None => return .Err(anydoc.error.malformed("bad pcd")),
+        }
+        let prm: u16 = anydoc.shared.binary.get_u16(plc, pcd_off + 6u64) ?? 0u16
+        let compressed: bool = (fc_raw & 0x40000000u32) != 0u32
+        let fc0: u64 = (fc_raw & 0x3FFFFFFFu32).to_u64()
+        let fc: u64 = if compressed { fc0 / 2u64 } else { fc0 }
+        // Prm: the complex form points into the Prc array; the compressed
+        // form (Prm0) carries one (isprm, val) pair that decodes to a
+        // one-sprm grpprl.
+        let prm_prc: Option<u64> = if (prm & 1u16) != 0u16 {
+            let idx: u64 = (prm >> 1u8).to_u64()
+            if idx < prcs.len() { .Some(idx) } else { .None }
+        } else if prm != 0u16 {
+            match prm0_grpprl(prm) {
+                .Some(grpprl) => {
+                    prcs.push(grpprl)
+                    .Some(prcs.len() - 1u64)
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        pieces.push(Piece { cp_start, cp_end, fc, compressed, prm_prc })
+        i = i + 1u64
+    }
+    .Ok(pieces)
+}
+
+/// Decode a `Prm0` (compressed piece Prm): the 7-bit `isprm` selects a Sprm
+/// per the [MS-DOC] Prm0 table, `val` is its one-byte operand. Only sprms
+/// whose properties the converter models materialize; the rest have no
+/// representable effect.
+pub fn prm0_grpprl(prm: u16) -> Option<Vec<u8>> {
+    let isprm: u16 = (prm >> 1u8) & 0x7Fu16
+    let val: u8 = (prm >> 8u8).to_u8()
+    let sprm: u16 = match isprm {
+        0x0Cu16 => 0x260Au16,
+        0x18u16 => 0x2416u16,
+        0x19u16 => 0x2417u16,
+        0x55u16 => 0x0835u16,
+        0x56u16 => 0x0836u16,
+        0x57u16 => 0x0837u16,
+        0x78u16 => 0x2640u16,
+        _ => return .None,
+    }
+    let out: Vec<u8> = []
+    out.push((sprm & 0xFFu16).to_u8())
+    out.push((sprm >> 8u8).to_u8())
+    out.push(val)
+    .Some(out)
+}
+
+fn legacy_single_piece(word_doc: [u8]) -> Vec<Piece> {
+    let fc_min: u64 = (anydoc.shared.binary.get_u32(word_doc, 0x18u64) ?? 0u32).to_u64()
+    let fc_mac: u64 = (anydoc.shared.binary.get_u32(word_doc, 0x1Cu64) ?? 0u32).to_u64()
+    if fc_mac <= fc_min {
+        return []
+    }
+    [Piece {
+        cp_start: 0u64,
+        cp_end: fc_mac - fc_min,
+        fc: fc_min,
+        compressed: true,
+        prm_prc: .None,
+    }]
+}
+
+// ---------------------------------------------------------------------------
+// Text extraction: CPs count UTF-16 units, chars are decoded scalars.
+
+struct TextStream {
+    chars: Vec<u32>
+    fcs: Vec<u32>
+    /// CP of each char (running UTF-16 unit count).
+    cps: Vec<u32>
+    /// Piece index of each char, for Prm application.
+    piece_of: Vec<u32>
+}
+
+/// First char index at or after the given CP (`chars.len()` when the CP
+/// is past the end).
+pub fn partition_cp(cps: [u32], cp: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = cps.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if cps[mid].to_u64() < cp {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn TextStream.index_of_cp(ts: TextStream, cp: u64) -> u64 {
+    partition_cp(ts.cps.view_of(), cp)
+}
+
+fn extract_text(
+    word_doc: [u8],
+    pieces: Vec<Piece>,
+    total_cp: u64,
+    encoding: anydoc.formats.doc.encoding.Encoding,
+) -> TextStream {
+    let chars: Vec<u32> = []
+    let fcs: Vec<u32> = []
+    let cps: Vec<u32> = []
+    let piece_of: Vec<u32> = []
+    let cp: u64 = 0u64
+    let piece_idx: u64 = 0u64
+    while piece_idx < pieces.len() {
+        if cp >= total_cp {
+            break
+        }
+        let piece: Piece = pieces[piece_idx].clone()
+        let span: u64 = if piece.cp_end > piece.cp_start { piece.cp_end - piece.cp_start } else { 0u64 }
+        let remaining: u64 = total_cp - cp
+        let len: u64 = if span < remaining { span } else { remaining }
+        if piece.compressed {
+            if piece.fc > word_doc.len() || len > word_doc.len() - piece.fc {
+                piece_idx = piece_idx + 1u64
+                continue
+            }
+            let bytes: [u8] = word_doc[piece.fc..piece.fc + len]
+            // Byte-accurate accounting: in a compressed piece each CP is one
+            // byte, so a double-byte character occupies two CPs and its FC is
+            // the lead byte's.
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                let seq: u64 = if anydoc.formats.doc.encoding.is_lead_byte(encoding, bytes[i]) && i + 1u64 < bytes.len() { 2u64 } else { 1u64 }
+                let scalars: Vec<u32> = anydoc.formats.doc.encoding.decode_sequence(encoding, bytes, i, seq)
+                for c in scalars {
+                    chars.push(c)
+                    fcs.push(((piece.fc + i) & 0xFFFFFFFFu64).to_u32())
+                    cps.push((cp & 0xFFFFFFFFu64).to_u32())
+                    piece_of.push((piece_idx & 0xFFFFFFFFu64).to_u32())
+                }
+                cp = cp + seq
+                i = i + seq
+            }
+        } else {
+            let byte_len: u64 = len * 2u64
+            if piece.fc > word_doc.len() || byte_len > word_doc.len() - piece.fc {
+                piece_idx = piece_idx + 1u64
+                continue
+            }
+            let bytes: [u8] = word_doc[piece.fc..piece.fc + byte_len]
+            let units: Vec<u16> = anydoc.shared.binary.utf16le_units(bytes)
+            let unit_idx: u64 = 0u64
+            let j: u64 = 0u64
+            while j < units.len() {
+                let u: u16 = units[j]
+                let scalar: u32 = 0u32
+                let width: u64 = 1u64
+                if u >= 0xD800u16 && u <= 0xDBFFu16 {
+                    if j + 1u64 < units.len() {
+                        let lo: u16 = units[j + 1u64]
+                        if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                            scalar = 0x10000u32 + ((u - 0xD800u16).to_u32() << 10u8) + (lo - 0xDC00u16).to_u32()
+                            width = 2u64
+                        } else {
+                            scalar = 0xFFFDu32
+                        }
+                    } else {
+                        scalar = 0xFFFDu32
+                    }
+                } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+                    scalar = 0xFFFDu32
+                } else {
+                    scalar = u.to_u32()
+                }
+                chars.push(scalar)
+                fcs.push(((piece.fc + unit_idx * 2u64) & 0xFFFFFFFFu64).to_u32())
+                cps.push((cp & 0xFFFFFFFFu64).to_u32())
+                piece_of.push((piece_idx & 0xFFFFFFFFu64).to_u32())
+                unit_idx = unit_idx + width
+                cp = cp + width
+                j = j + width
+            }
+        }
+        piece_idx = piece_idx + 1u64
+    }
+    TextStream { chars, fcs, cps, piece_of }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting runs (CHPX / PAPX out of FKP pages)
+
+@derive(Copy, Eq)
+enum FkpKind {
+    Chpx
+    Papx
+}
+
+pub struct RunProps {
+    /// Raw CHPX grpprl (application depends on the style base).
+    pub chpx: Vec<u8>
+    pub istd: u16
+    pub pap: anydoc.formats.doc.sprm.PapDelta
+}
+
+pub fn RunProps.default() -> RunProps {
+    RunProps {
+        chpx: [],
+        istd: 0u16,
+        pap: anydoc.formats.doc.sprm.PapDelta.default(),
+    }
+}
+
+pub struct Run {
+    pub fc_start: u32
+    pub fc_end: u32
+    pub props: RunProps
+}
+
+pub struct Runs {
+    pub runs: Vec<Run>
+}
+
+pub fn Runs.new(move runs: Vec<Run>) -> Runs {
+    let i: u64 = 1u64
+    while i < runs.len() {
+        let key: Run = runs[i].clone()
+        let j: u64 = i
+        while j > 0u64 && runs[j - 1u64].fc_start > key.fc_start {
+            runs[j] = runs[j - 1u64].clone()
+            j = j - 1u64
+        }
+        runs[j] = key
+        i = i + 1u64
+    }
+    Runs { runs }
+}
+
+pub fn Runs.lookup(runs: Runs, fc: u32) -> Option<RunProps> {
+    let lo: u64 = 0u64
+    let hi: u64 = runs.runs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if runs.runs[mid].fc_start <= fc {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let idx: u64 = lo
+    if idx == 0u64 {
+        return .None
+    }
+    let run: Run = runs.runs[idx - 1u64].clone()
+    if fc < run.fc_end {
+        .Some(run.props)
+    } else {
+        .None
+    }
+}
+
+fn parse_fkps(
+    word_doc: [u8],
+    table: [u8],
+    fib_off: u64,
+    kind: FkpKind,
+    data: [u8],
+) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let fc: u64 = (anydoc.shared.binary.get_u32(word_doc, fib_off) ?? 0u32).to_u64()
+    let lcb: u64 = (anydoc.shared.binary.get_u32(word_doc, fib_off + 4u64) ?? 0u32).to_u64()
+    if fc > table.len() || lcb > table.len() - fc {
+        return runs
+    }
+    let plc: [u8] = table[fc..fc + lcb]
+    if plc.len() < 8u64 {
+        return runs
+    }
+    let n: u64 = (plc.len() - 4u64) / 8u64
+    let i: u64 = 0u64
+    while i < n {
+        let pn_raw: u32 = match anydoc.shared.binary.get_u32(plc, (n + 1u64) * 4u64 + i * 4u64) {
+            .Some(v) => v,
+            .None => {
+                i = i + 1u64
+                continue
+            },
+        }
+        let pn: u64 = (pn_raw & 0x3FFFFFu32).to_u64()
+        let page_off: u64 = pn * 512u64
+        if page_off <= word_doc.len() && word_doc.len() - page_off >= 512u64 {
+            let page: [u8] = word_doc[page_off..page_off + 512u64]
+            parse_fkp_page(page, kind, data, mut runs)
+        }
+        i = i + 1u64
+    }
+    runs
+}
+
+fn parse_fkp_page(page: [u8], kind: FkpKind, data: [u8], mut runs: Vec<Run>) {
+    let count: u64 = page[511u64].to_u64()
+    if count == 0u64 {
+        return
+    }
+    let entry_size: u64 = if kind == FkpKind.Papx { 13u64 } else { 1u64 }
+    let k: u64 = 0u64
+    while k < count {
+        let fc_start: u32 = match anydoc.shared.binary.get_u32(page, k * 4u64) {
+            .Some(v) => v,
+            .None => {
+                k = k + 1u64
+                continue
+            },
+        }
+        let fc_end: u32 = match anydoc.shared.binary.get_u32(page, (k + 1u64) * 4u64) {
+            .Some(v) => v,
+            .None => {
+                k = k + 1u64
+                continue
+            },
+        }
+        let b_offset_pos: u64 = (count + 1u64) * 4u64 + k * entry_size
+        if b_offset_pos >= page.len() {
+            k = k + 1u64
+            continue
+        }
+        let b_offset: u8 = page[b_offset_pos]
+        let props: RunProps = RunProps.default()
+        if b_offset != 0u8 {
+            let off: u64 = b_offset.to_u64() * 2u64
+            if kind == FkpKind.Chpx {
+                if off < page.len() {
+                    let cb: u8 = page[off]
+                    if off + 1u64 <= page.len() && cb.to_u64() <= page.len() - (off + 1u64) {
+                        props.chpx = page[off + 1u64..off + 1u64 + cb.to_u64()].to_vec()
+                    }
+                }
+            } else {
+                if off < page.len() {
+                    let cb: u8 = page[off]
+                    let start: u64 = 0u64
+                    let len: u64 = 0u64
+                    if cb == 0u8 {
+                        let cb2: u64 = if off + 1u64 < page.len() { page[off + 1u64].to_u64() } else { 0u64 }
+                        start = off + 2u64
+                        len = cb2 * 2u64
+                    } else {
+                        start = off + 1u64
+                        len = cb.to_u64() * 2u64 - 1u64
+                    }
+                    if start <= page.len() && len <= page.len() - start && len >= 2u64 {
+                        let grpprl: [u8] = page[start..start + len]
+                        props.istd = anydoc.shared.binary.get_u16(grpprl, 0u64) ?? 0u16
+                        anydoc.formats.doc.sprm.apply_pap_sprms(grpprl[2u64..], data, mut props.pap)
+                    }
+                }
+            }
+        }
+        runs.push(Run { fc_start, fc_end, props })
+        k = k + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numbering counters ([MS-DOC] number sequence semantics)
+
+struct CounterState {
+    values: Vec<u64>
+    started: Vec<bool>
+}
+
+fn CounterState.new() -> CounterState {
+    let values: Vec<u64> = []
+    let started: Vec<bool> = []
+    let i: u64 = 0u64
+    while i < anydoc.formats.doc.lists.LEVELS {
+        values.push(0u64)
+        started.push(false)
+        i = i + 1u64
+    }
+    CounterState { values, started }
+}
+
+pub struct Counters {
+    /// Numbering state keyed by list identity (`lsid`): every LFO
+    /// referencing the same list continues its sequence.
+    state: Map<u32, CounterState>
+    /// (ilfo, level) pairs whose first-use start-at override has fired.
+    overridden: Set<u64>
+}
+
+pub fn Counters.new() -> Counters {
+    Counters { state: Map.new<u32, CounterState>(), overridden: Set.new<u64>() }
+}
+
+fn override_key(ilfo: u16, level: u64) -> u64 {
+    (ilfo.to_u64() << 8u64) | (level & 0xFFu64)
+}
+
+/// Advance the sequence for a paragraph numbered by (`ilfo`, `level`)
+/// and return its effective number plus, when the level's number text is
+/// not reproducible from the marker kind alone, the composite label.
+pub fn Counters.next(
+    mut counters: Counters,
+    ilfo: u16,
+    list: anydoc.formats.doc.lists.ListDef,
+    level: u64,
+) -> (u64, Option<str>) {
+    let levels: u64 = anydoc.formats.doc.lists.LEVELS
+    let lvl: u64 = if level < levels { level } else { levels - 1u64 }
+    let def: anydoc.formats.doc.lists.LevelDef = list.levels[lvl].clone()
+    let first_use: bool = counters.overridden.insert(override_key(ilfo, lvl))
+    let st: CounterState = match counters.state.lookup(list.lsid) {
+        .Some(s) => s,
+        .None => CounterState.new(),
+    }
+    let value: u64 = match list.start_override[lvl] {
+        // An LFO start-at override restarts the shared sequence at its
+        // value the first time that LFO numbers this level.
+        .Some(s) => {
+            if first_use {
+                s
+            } else if st.started[lvl] {
+                std.u64.saturating_add(st.values[lvl], 1u64)
+            } else {
+                def.start
+            }
+        },
+        .None => {
+            if st.started[lvl] {
+                std.u64.saturating_add(st.values[lvl], 1u64)
+            } else {
+                def.start
+            }
+        },
+    }
+    st.values[lvl] = value
+    st.started[lvl] = true
+    // Using this level restarts deeper levels according to their own
+    // restart rules (fNoRestart/ilvlRestartLim).
+    let deeper: u64 = lvl + 1u64
+    while deeper < list.levels.len() {
+        let deeper_def: anydoc.formats.doc.lists.LevelDef = list.levels[deeper].clone()
+        let triggered: bool = match deeper_def.restart {
+            .None => true,
+            .Some(lim) => lvl.to_u32() < lim,
+        }
+        if triggered {
+            st.started[deeper] = false
+        }
+        deeper = deeper + 1u64
+    }
+    let label: Option<str> = composite_label(list, st.values, st.started, lvl)
+    counters.state.insert(list.lsid, st)
+    (value, label)
+}
+
+/// Render a level's number text against the current sequence values;
+/// `None` when it matches the default label the renderer produces anyway.
+fn composite_label(
+    list: anydoc.formats.doc.lists.ListDef,
+    values: Vec<u64>,
+    started: Vec<bool>,
+    level: u64,
+) -> Option<str> {
+    let levels: u64 = anydoc.formats.doc.lists.LEVELS
+    let def: anydoc.formats.doc.lists.LevelDef = list.levels[level].clone()
+    let marker: anydoc.model.MarkerKind = match def.marker {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    anydoc.shared.numbering.composite_label(
+        def.pattern.clone(),
+        marker,
+        values[level],
+        { l => {
+            let lv: u64 = if l < levels { l } else { levels - 1u64 }
+            match list.levels[lv].marker {
+                .Some(m) => m,
+                .None => anydoc.model.MarkerKind.Decimal,
+            }
+        } },
+        { l => {
+            let lv: u64 = if l < levels { l } else { levels - 1u64 }
+            if started[lv] { values[lv] } else { list.levels[lv].start }
+        } },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Assembly: text stream + formatting runs -> model
+
+struct Assembler {
+    text: TextStream
+    chpx: Runs
+    papx: Runs
+    stylesheet: anydoc.formats.doc.stsh.Stylesheet
+    lists: anydoc.formats.doc.lists.Lists
+    prcs: Vec<Vec<u8>>
+    piece_prcs: Vec<Option<u64>>
+    note_refs: Map<u64, str>
+    counters: Counters
+    /// The Data stream, for `sprmCPicLocation` picture payloads.
+    data: Vec<u8>
+    assets: anydoc.shared.assets.AssetSink
+}
+
+/// A paragraph's resolved properties: the style chain's contribution merged
+/// with the PAPX and any piece `Prm`.
+struct EffectivePap {
+    istd: u16
+    effective: anydoc.formats.doc.sprm.PapDelta
+}
+
+struct ParaBuilder {
+    inlines: Vec<anydoc.model.Inline>
+    fields: Vec<anydoc.shared.fields.FieldFrame>
+    text: str
+    style: anydoc.model.Style
+}
+
+fn ParaBuilder.new() -> ParaBuilder {
+    ParaBuilder {
+        inlines: [],
+        fields: [],
+        text: "",
+        style: anydoc.model.Style.plain(),
+    }
+}
+
+fn ParaBuilder.flush_text(mut para: ParaBuilder) {
+    if para.text.is_empty() {
+        return
+    }
+    let text: str = para.text.clone()
+    para.text = ""
+    let inline: anydoc.model.Inline = anydoc.model.Inline.Text { text, style: para.style }
+    if para.fields.is_empty() {
+        para.inlines.push(inline.clone())
+    } else {
+        let last_idx: u64 = para.fields.len() - 1u64
+        let f: anydoc.shared.fields.FieldFrame = para.fields[last_idx].clone()
+        if !f.in_result {
+            let plain: str = anydoc.model.inlines_to_plain_text([inline])
+            f.instr.push(plain)
+            para.fields[last_idx] = f
+        } else {
+            f.inlines.push(inline.clone())
+            para.fields[last_idx] = f
+        }
+    }
+}
+
+fn ParaBuilder.push_char(mut para: ParaBuilder, c: u32, style: anydoc.model.Style) {
+    if style != para.style {
+        para.flush_text()
+        para.style = style
+    }
+    para.text.push(std.text.from_scalar(c))
+}
+
+fn ParaBuilder.push_inline(mut para: ParaBuilder, inline: anydoc.model.Inline) {
+    para.flush_text()
+    if para.fields.is_empty() {
+        para.inlines.push(inline.clone())
+    } else {
+        let last_idx: u64 = para.fields.len() - 1u64
+        let f: anydoc.shared.fields.FieldFrame = para.fields[last_idx].clone()
+        if f.in_result {
+            f.inlines.push(inline.clone())
+            para.fields[last_idx] = f
+        }
+    }
+}
+
+fn ParaBuilder.field_begin(mut para: ParaBuilder) {
+    para.flush_text()
+    para.fields.push(anydoc.shared.fields.FieldFrame.new())
+}
+
+fn ParaBuilder.field_separate(mut para: ParaBuilder) {
+    para.flush_text()
+    if !para.fields.is_empty() {
+        let last_idx: u64 = para.fields.len() - 1u64
+        let f: anydoc.shared.fields.FieldFrame = para.fields[last_idx].clone()
+        f.in_result = true
+        para.fields[last_idx] = f
+    }
+}
+
+fn ParaBuilder.field_end(mut para: ParaBuilder) {
+    para.flush_text()
+    if para.fields.is_empty() {
+        return
+    }
+    let frame: anydoc.shared.fields.FieldFrame = para.fields.pop() ?? anydoc.shared.fields.FieldFrame.new()
+    let result: Vec<anydoc.model.Inline> = anydoc.shared.fields.field_result(frame.instr, frame.inlines)
+    for inline in result {
+        if para.fields.is_empty() {
+            para.inlines.push(inline.clone())
+        } else {
+            let last_idx: u64 = para.fields.len() - 1u64
+            let f: anydoc.shared.fields.FieldFrame = para.fields[last_idx].clone()
+            if f.in_result {
+                f.inlines.push(inline.clone())
+                para.fields[last_idx] = f
+            }
+        }
+    }
+}
+
+fn ParaBuilder.finish(mut para: ParaBuilder) -> Vec<anydoc.model.Inline> {
+    para.flush_text()
+    while !para.fields.is_empty() {
+        para.field_end()
+    }
+    para.inlines.clone()
+}
+
+fn Assembler.build_blocks(
+    mut asm: Assembler,
+    lo: u64,
+    hi: u64,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let blocks: Vec<anydoc.model.Block> = []
+    let list_run: Vec<anydoc.shared.list.ListEntry> = []
+    let styled: anydoc.shared.blockstyle.StyledRun = anydoc.shared.blockstyle.StyledRun.new()
+    let cell_blocks: Vec<anydoc.model.Block> = []
+    let cell_styled: anydoc.shared.blockstyle.StyledRun = anydoc.shared.blockstyle.StyledRun.new()
+    let row: Vec<Vec<anydoc.model.Block>> = []
+    let table_rows: Vec<DocRow> = []
+    let para: ParaBuilder = ParaBuilder.new()
+
+    let i: u64 = lo
+    let limit: u64 = if hi < asm.text.chars.len() { hi } else { asm.text.chars.len() }
+    while i < limit {
+        let c: u32 = asm.text.chars[i]
+        let fc: u32 = asm.text.fcs[i]
+        match asm.note_refs.lookup(i) {
+            .Some(id) => {
+                para.push_inline(anydoc.model.Inline.NoteRef(id.clone()))
+                i = i + 1u64
+                continue
+            },
+            .None => {},
+        }
+        if c == 13u32 || c == 7u32 || c == 12u32 || c == 14u32 {
+            let pap: EffectivePap = asm.effective_pap(fc, i)
+            let inlines: Vec<anydoc.model.Inline> = para.finish()
+            para = ParaBuilder.new()
+            let is_cell_mark: bool = c == 7u32
+            let in_table: bool = match pap.effective.in_table {
+                .Some(v) => v,
+                .None => false,
+            }
+            if in_table || is_cell_mark {
+                // A table is a hard boundary for top-level list and
+                // styled runs, even while its rows are accumulated.
+                styled.flush(mut blocks)
+                anydoc.shared.list.flush_list(mut blocks, mut list_run)
+                // Nested-table content (table depth > 1, inner
+                // cell/row terminators) flattens into the outer
+                // cell as paragraphs.
+                let itap: i32 = match pap.effective.itap {
+                    .Some(v) => v,
+                    .None => 1i32,
+                }
+                let inner_cell: bool = match pap.effective.inner_cell {
+                    .Some(v) => v,
+                    .None => false,
+                }
+                let inner_ttp: bool = match pap.effective.inner_ttp {
+                    .Some(v) => v,
+                    .None => false,
+                }
+                let inner: bool = itap > 1i32 || inner_cell || inner_ttp
+                let ttp: bool = match pap.effective.ttp {
+                    .Some(v) => v,
+                    .None => false,
+                }
+                if inner {
+                    asm.emit_cell_paragraph(pap, inlines, mut cell_blocks, mut cell_styled)
+                } else if is_cell_mark && ttp {
+                    cell_styled.flush(mut cell_blocks)
+                    // Row end: the TTP mark's PAPX carries the TAP
+                    // (boundaries, merge flags, header row).
+                    if !row.is_empty() {
+                        table_rows.push(DocRow { cells: row.clone(), tap: pap.effective.tap.clone() })
+                        row.clear()
+                    }
+                } else if is_cell_mark {
+                    asm.emit_cell_paragraph(pap, inlines, mut cell_blocks, mut cell_styled)
+                    cell_styled.flush(mut cell_blocks)
+                    row.push(cell_blocks.clone())
+                    cell_blocks.clear()
+                } else {
+                    asm.emit_cell_paragraph(pap, inlines, mut cell_blocks, mut cell_styled)
+                }
+            } else {
+                flush_table(mut blocks, mut table_rows, mut row, mut cell_blocks)?
+                asm.emit_paragraph(pap, inlines, mut blocks, mut list_run, mut styled)
+            }
+        } else if c == 11u32 {
+            para.push_inline(anydoc.model.Inline.LineBreak)
+        } else if c == 19u32 {
+            para.field_begin()
+        } else if c == 20u32 {
+            para.field_separate()
+        } else if c == 21u32 {
+            para.field_end()
+        } else if c == 9u32 {
+            let style: anydoc.model.Style = asm.char_style(fc, i)
+            para.push_char(32u32, style)
+        } else if c == 30u32 {
+            let style: anydoc.model.Style = asm.char_style(fc, i)
+            para.push_char(45u32, style)
+        } else if c == 1u32 {
+            // Inline picture special character: extract the payload
+            // pointed at by sprmCPicLocation.
+            match asm.picture_at(fc)? {
+                .Some(image) => para.push_inline(image),
+                .None => {},
+            }
+        } else if c == 2u32 || c == 5u32 || c == 8u32 || c == 31u32 {
+            // dropped
+        } else if anydoc.shared.text.is_control(c) {
+            // dropped
+        } else {
+            let style: anydoc.model.Style = asm.char_style(fc, i)
+            para.push_char(c, style)
+        }
+        i = i + 1u64
+    }
+    let inlines: Vec<anydoc.model.Inline> = para.finish()
+    cell_styled.flush(mut cell_blocks)
+    flush_table(mut blocks, mut table_rows, mut row, mut cell_blocks)?
+    if !anydoc.model.inlines_are_empty(inlines.clone()) {
+        styled.flush(mut blocks)
+        anydoc.shared.list.flush_list(mut blocks, mut list_run)
+        blocks.push(anydoc.model.Block.Paragraph(inlines.clone()))
+    }
+    styled.flush(mut blocks)
+    anydoc.shared.list.flush_list(mut blocks, mut list_run)
+    .Ok(blocks)
+}
+
+/// Effective character style in specification order: paragraph/character
+/// style chain -> CHPX (toggles vs the style base) -> piece Prm.
+fn Assembler.char_style(asm: Assembler, fc: u32, char_index: u64) -> anydoc.model.Style {
+    let para_istd: u16 = match asm.papx.lookup(fc) {
+        .Some(p) => p.istd,
+        .None => 0u16,
+    }
+    let chpx_vec: Vec<u8> = match asm.chpx.lookup(fc) {
+        .Some(p) => p.chpx,
+        .None => [],
+    }
+    let chpx: [u8] = chpx_vec.view_of()
+    let istd: u16 = match anydoc.formats.doc.sprm.chpx_istd(chpx) {
+        .Some(v) => v,
+        .None => para_istd,
+    }
+    let resolved: anydoc.formats.doc.stsh.ResolvedStyle = asm.stylesheet.get(istd)
+    let base: anydoc.model.Style = resolved.chp
+    let style: anydoc.model.Style = anydoc.formats.doc.sprm.apply_chpx(chpx, base, base)
+    if char_index < asm.text.piece_of.len() {
+        let piece_idx: u64 = asm.text.piece_of[char_index].to_u64()
+        match asm.piece_prm(piece_idx) {
+            .Some(prc) => {
+                style = anydoc.formats.doc.sprm.apply_chpx(prc.view_of(), style, base)
+            },
+            .None => {},
+        }
+    }
+    style
+}
+
+fn Assembler.piece_prm(asm: Assembler, piece_idx: u64) -> Option<Vec<u8>> {
+    if piece_idx >= asm.piece_prcs.len() {
+        return .None
+    }
+    let prc_idx: u64 = match asm.piece_prcs[piece_idx] {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if prc_idx >= asm.prcs.len() {
+        return .None
+    }
+    .Some(asm.prcs[prc_idx].clone())
+}
+
+/// Paragraph properties in specification order: style chain -> PAPX ->
+/// piece Prm.
+fn Assembler.effective_pap(asm: Assembler, fc: u32, char_index: u64) -> EffectivePap {
+    let istd: u16 = 0u16
+    let papx_delta: anydoc.formats.doc.sprm.PapDelta = anydoc.formats.doc.sprm.PapDelta.default()
+    match asm.papx.lookup(fc) {
+        .Some(p) => {
+            istd = p.istd
+            papx_delta = p.pap.clone()
+        },
+        .None => {},
+    }
+    let resolved: anydoc.formats.doc.stsh.ResolvedStyle = asm.stylesheet.get(istd)
+    let effective: anydoc.formats.doc.sprm.PapDelta = anydoc.formats.doc.sprm.PapDelta.merge(resolved.pap.clone(), papx_delta)
+    if char_index < asm.text.piece_of.len() {
+        let piece_idx: u64 = asm.text.piece_of[char_index].to_u64()
+        match asm.piece_prm(piece_idx) {
+            .Some(prm) => {
+                let prm_delta: anydoc.formats.doc.sprm.PapDelta = anydoc.formats.doc.sprm.PapDelta.default()
+                let empty: Vec<u8> = []
+                anydoc.formats.doc.sprm.apply_pap_sprms(prm.view_of(), empty.view_of(), mut prm_delta)
+                effective = anydoc.formats.doc.sprm.PapDelta.merge(effective, prm_delta)
+            },
+            .None => {},
+        }
+    }
+    EffectivePap { istd, effective }
+}
+
+fn Assembler.emit_paragraph(
+    mut asm: Assembler,
+    pap: EffectivePap,
+    inlines: Vec<anydoc.model.Inline>,
+    mut blocks: Vec<anydoc.model.Block>,
+    mut list_run: Vec<anydoc.shared.list.ListEntry>,
+    mut styled: anydoc.shared.blockstyle.StyledRun,
+) {
+    let resolved: anydoc.formats.doc.stsh.ResolvedStyle = asm.stylesheet.get(pap.istd)
+    let block_opt: Option<anydoc.shared.blockstyle.BlockStyle> = resolved.block
+    match block_opt {
+        .Some(block) => {
+            // A styled container absorbs its blank paragraphs: they are the
+            // blank lines of a code block.
+            anydoc.shared.list.flush_list(mut blocks, mut list_run)
+            styled.push(block, inlines.clone(), mut blocks)
+            return
+        },
+        .None => {},
+    }
+    if anydoc.model.inlines_are_empty(inlines.clone()) {
+        styled.flush(mut blocks)
+        anydoc.shared.list.flush_list(mut blocks, mut list_run)
+        return
+    }
+    let heading: Option<u8> = match resolved.heading {
+        .Some(h) => .Some(h),
+        .None => match pap.effective.outline {
+            .Some(inner) => inner,
+            .None => .None,
+        },
+    }
+    match heading {
+        .Some(level) => {
+            styled.flush(mut blocks)
+            anydoc.shared.list.flush_list(mut blocks, mut list_run)
+            let content: Vec<anydoc.model.Inline> = inlines.clone()
+            anydoc.shared.delta.rebase_emphasis(mut content, resolved.chp)
+            // A numbered heading advances its sequence and keeps its number
+            // visible - headings have no native numbering in the output.
+            match asm.heading_label(pap) {
+                .Some(label) => {
+                    let with_label: Vec<anydoc.model.Inline> = []
+                    with_label.push(anydoc.model.Inline.Text { text: label, style: anydoc.model.Style.plain() })
+                    for x in move content {
+                        with_label.push(x)
+                    }
+                    content = with_label
+                },
+                .None => {},
+            }
+            blocks.push(anydoc.model.Block.Heading { level, anchor: .None, content })
+            return
+        },
+        .None => {},
+    }
+    // ilfo 0xF801 marks a paragraph whose list numbering is suppressed.
+    let ilfo: u16 = match pap.effective.ilfo {
+        .Some(v) => v,
+        .None => 0u16,
+    }
+    if ilfo != 0u16 && ilfo != 0xF801u16 {
+        let ilvl: u64 = match pap.effective.ilvl {
+            .Some(v) => v.to_u64(),
+            .None => 0u64,
+        }
+        let list: anydoc.formats.doc.lists.ListDef = match asm.lists.get(ilfo) {
+            .Some(l) => l,
+            .None => anydoc.formats.doc.lists.ListDef.unknown(ilfo),
+        }
+        let levels: u64 = anydoc.formats.doc.lists.LEVELS
+        let lvl_idx: u64 = if ilvl < levels { ilvl } else { levels - 1u64 }
+        let def: anydoc.formats.doc.lists.LevelDef = list.levels[lvl_idx].clone()
+        match def.marker {
+            .Some(marker) => {
+                let number: u64 = 0u64
+                let label: Option<str> = .None
+                if marker.ordered() {
+                    let pair: (u64, Option<str>) = asm.counters.next(ilfo, list.clone(), ilvl)
+                    number = pair.0
+                    label = pair.1
+                }
+                styled.flush(mut blocks)
+                let entry_blocks: Vec<anydoc.model.Block> = [anydoc.model.Block.Paragraph(inlines.clone())]
+                list_run.push(anydoc.shared.list.ListEntry {
+                    level: ilvl,
+                    key: anydoc.shared.list.ListKey { instance: list.lsid.to_u64(), marker },
+                    number,
+                    label,
+                    blocks: entry_blocks,
+                })
+                return
+            },
+            .None => {},
+        }
+        // Marker "none": numbering suppressed, plain paragraph.
+    }
+    styled.flush(mut blocks)
+    anydoc.shared.list.flush_list(mut blocks, mut list_run)
+    blocks.push(anydoc.model.Block.Paragraph(inlines.clone()))
+}
+
+/// Emit one paragraph into the current table cell. Styled runs are
+/// scoped to the cell and are flushed before ordinary cell content.
+fn Assembler.emit_cell_paragraph(
+    asm: Assembler,
+    pap: EffectivePap,
+    inlines: Vec<anydoc.model.Inline>,
+    mut blocks: Vec<anydoc.model.Block>,
+    mut styled: anydoc.shared.blockstyle.StyledRun,
+) {
+    let resolved: anydoc.formats.doc.stsh.ResolvedStyle = asm.stylesheet.get(pap.istd)
+    match resolved.block {
+        .Some(block) => {
+            styled.push(block, inlines.clone(), mut blocks)
+        },
+        .None => {
+            styled.flush(mut blocks)
+            if !anydoc.model.inlines_are_empty(inlines.clone()) {
+                blocks.push(anydoc.model.Block.Paragraph(inlines.clone()))
+            }
+        },
+    }
+}
+
+/// Extract the inline picture whose PICF + OfficeArt data the character's
+/// CHPX points at (`sprmCPicLocation`), retaining it as an asset.
+/// Unsupported or unreachable payloads degrade with a log.
+fn Assembler.picture_at(mut asm: Assembler, fc: u32) -> Result<Option<anydoc.model.Inline>, anydoc.error.ConvertError> {
+    let offset_opt: Option<u32> = match asm.chpx.lookup(fc) {
+        .Some(p) => anydoc.formats.doc.sprm.chpx_pic_location(p.chpx.view_of()),
+        .None => .None,
+    }
+    let offset_u32: u32 = match offset_opt {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    let offset: u64 = offset_u32.to_u64()
+    let lcb: u64 = match anydoc.shared.binary.get_u32(asm.data.view_of(), offset) {
+        .Some(v) => v.to_u64(),
+        .None => return .Ok(.None),
+    }
+    let cb_header: u64 = match anydoc.shared.binary.get_u16(asm.data.view_of(), offset + 4u64) {
+        .Some(v) => v.to_u64(),
+        .None => return .Ok(.None),
+    }
+    if offset > asm.data.len() || lcb > asm.data.len() - offset {
+        return .Ok(.None)
+    }
+    let picf: [u8] = asm.data[offset..offset + lcb]
+    let art_start: u64 = if cb_header < picf.len() { cb_header } else { picf.len() }
+    let art: [u8] = picf[art_start..]
+    let blip_opt: Option<anydoc.shared.officeart.Blip> = anydoc.shared.officeart.first_blip(art, anydoc.package.limits.MAX_ENTRY_BYTES)
+    let blip: anydoc.shared.officeart.Blip = match blip_opt {
+        .Some(b) => b,
+        .None => return .Ok(.None),
+    }
+    let part: str = "data/pic${offset}.${blip.extension}"
+    let id: anydoc.model.AssetId = asm.assets.add(blip.media_type, part, blip.bytes.view_of())?
+    .Ok(.Some(anydoc.model.Inline.Image { alt: "", source: anydoc.model.ImageSource.Asset(id) }))
+}
+
+/// The visible number label of a numbered heading paragraph, with its
+/// trailing separator; advances the list sequence.
+fn Assembler.heading_label(mut asm: Assembler, pap: EffectivePap) -> Option<str> {
+    let ilfo: u16 = match pap.effective.ilfo {
+        .Some(v) => v,
+        .None => 0u16,
+    }
+    if ilfo == 0u16 || ilfo == 0xF801u16 {
+        return .None
+    }
+    let ilvl: u64 = match pap.effective.ilvl {
+        .Some(v) => v.to_u64(),
+        .None => 0u64,
+    }
+    let list: anydoc.formats.doc.lists.ListDef = match asm.lists.get(ilfo) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let levels: u64 = anydoc.formats.doc.lists.LEVELS
+    let lvl_idx: u64 = if ilvl < levels { ilvl } else { levels - 1u64 }
+    let def: anydoc.formats.doc.lists.LevelDef = list.levels[lvl_idx].clone()
+    let marker: anydoc.model.MarkerKind = match def.marker {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if !marker.ordered() {
+        return .None
+    }
+    let pair: (u64, Option<str>) = asm.counters.next(ilfo, list.clone(), ilvl)
+    let number: u64 = pair.0
+    let label: Option<str> = pair.1
+    let text: str = match label {
+        .Some(l) => l,
+        .None => marker.label(number),
+    }
+    .Some("${text} ")
+}
+
+fn flush_table(
+    mut blocks: Vec<anydoc.model.Block>,
+    mut table_rows: Vec<DocRow>,
+    mut row: Vec<Vec<anydoc.model.Block>>,
+    mut cell_blocks: Vec<anydoc.model.Block>,
+) -> Result<(), anydoc.error.ConvertError> {
+    if !cell_blocks.is_empty() {
+        row.push(cell_blocks.clone())
+        cell_blocks.clear()
+    }
+    if !row.is_empty() {
+        table_rows.push(DocRow { cells: row.clone(), tap: .None })
+        row.clear()
+    }
+    if table_rows.is_empty() {
+        return .Ok(())
+    }
+    let taken: Vec<DocRow> = table_rows.clone()
+    table_rows.clear()
+    let rows: Vec<anydoc.shared.grid.GridRow> = []
+    for dr in taken {
+        rows.push(DocRow.into_grid_row(dr))
+    }
+    match anydoc.shared.grid.build_edge_table(rows)? {
+        .Some(block) => blocks.push(block),
+        .None => {},
+    }
+    .Ok(())
+}
+
+/// One accumulated table row: cell contents plus the TAP from the row-end
+/// mark (absent for rows without `sprmTDefTable`).
+struct DocRow {
+    cells: Vec<Vec<anydoc.model.Block>>
+    tap: Option<anydoc.formats.doc.sprm.Tap>
+}
+
+fn DocRow.into_grid_row(dr: DocRow) -> anydoc.shared.grid.GridRow {
+    let header: bool = match dr.tap.clone() {
+        .Some(t) => t.header,
+        .None => false,
+    }
+    let tap: anydoc.formats.doc.sprm.Tap = match dr.tap {
+        .Some(t) => t,
+        .None => anydoc.formats.doc.sprm.Tap.default(),
+    }
+    let cells: Vec<(Vec<anydoc.model.Block>, anydoc.shared.grid.CellProp)> = []
+    let k: u64 = 0u64
+    while k < dr.cells.len() {
+        let blocks: Vec<anydoc.model.Block> = dr.cells[k].clone()
+        let tc: anydoc.formats.doc.sprm.TapCell = if k < tap.cells.len() { tap.cells[k] } else { anydoc.formats.doc.sprm.TapCell.default() }
+        // Without a TAP boundary, a synthetic index-based edge keeps
+        // the flat column behavior.
+        let right: i64 = if k + 1u64 < tap.boundaries.len() {
+            tap.boundaries[k + 1u64]
+        } else {
+            (k.to_i64() + 1i64) * 1000i64
+        }
+        let prop: anydoc.shared.grid.CellProp = anydoc.shared.grid.CellProp {
+            merge_first: tc.horz_first,
+            merge_cont: tc.horz_cont,
+            vmerge_first: tc.vert_restart,
+            vmerge_cont: tc.vert_cont,
+            right,
+        }
+        cells.push((blocks, prop))
+        k = k + 1u64
+    }
+    anydoc.shared.grid.GridRow { cells, header }
+}
