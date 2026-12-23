@@ -1,0 +1,965 @@
+namespace anydoc.formats.odf.table
+
+// ODF tables: canonical grid construction with covered-cell consumption,
+// repeats honored in every container, a hard expansion budget for
+// repeat expansion, and typed value-attribute fallback for cells without
+// display text.
+//
+// Empty filler runs *inside* the used range materialize fully so every
+// later cell keeps its source coordinates; only trailing filler (empty rows
+// at the end, empty cells at a row's end) is elided. All materialization is
+// charged against the fixed expansion budget.
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+fn parse_u32_opt(s: str) -> Option<u32> {
+    match parse_u64_opt(s) {
+        .Some(n) => if n <= 4294967295u64 { .Some(n.to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn parse_table(
+    dom: anydoc.package.xml.Dom,
+    elem: u64,
+    mut ctx: anydoc.formats.odf.text.Ctx,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let state: TableState = TableState {
+        builder: anydoc.model.GridBuilder.new(),
+        expansion: 0u64,
+        expansion_bytes: 0u64,
+        pending_rows: 0u64,
+        header_rows: 0u64,
+        rows_emitted: 0u64,
+        checkboxes: read_checkboxes(dom, elem),
+    }
+    walk_rows(dom, elem, mut ctx, mut state, true)?
+    let table: anydoc.model.Table = state.builder.finish(anydoc.model.TableKind.Data)
+    if table.grid.is_empty() {
+        return .Ok([])
+    }
+    table.header_rows = resolve_header_rows_local(table, state.header_rows)
+    .Ok([anydoc.model.Block.Table(table)])
+}
+
+@derive(Copy, Eq)
+enum HKind {
+    Number
+    Bool
+    Date
+    Text
+}
+
+const H_SAMPLE_ROWS: u64 = 50u64
+const H_DOMINANCE_NUM: u64 = 9u64
+const H_DOMINANCE_DEN: u64 = 10u64
+const H_MAX_LABEL: u64 = 64u64
+
+/// Header-row detection matching the reference implementation (including
+/// bare clock times as temporal values).
+fn resolve_header_rows_local(table: anydoc.model.Table, declared: u64) -> u64 {
+    if declared > 0u64 {
+        let n: u64 = table.grid.len()
+        return if declared < n { declared } else { n }
+    }
+    let grid: Vec<Vec<anydoc.model.CellSlot>> = table.grid.clone()
+    if grid.len() < 2u64 {
+        return 0u64
+    }
+    for slot in grid[0].clone() {
+        match slot {
+            anydoc.model.CellSlot.Origin(c) => {
+                if !(c.col_span == 1u32 && c.row_span == 1u32) {
+                    return 0u64
+                }
+            },
+            anydoc.model.CellSlot.Covered { .. } => return 0u64,
+        }
+    }
+    let sample_end: u64 = if grid.len() < H_SAMPLE_ROWS + 1u64 { grid.len() } else { H_SAMPLE_ROWS + 1u64 }
+    let sample: Vec<Vec<anydoc.model.CellSlot>> = grid[1u64..sample_end].to_vec()
+    if grid[0].len() != modal_width(sample) {
+        return 0u64
+    }
+    let head: Vec<str> = []
+    for slot in grid[0].clone() {
+        head.push(slot_text(slot))
+    }
+    let body: Vec<Vec<str>> = []
+    for row in sample {
+        let texts: Vec<str> = []
+        for slot in row {
+            texts.push(slot_text(slot))
+        }
+        body.push(texts)
+    }
+    let width: u64 = content_width(head)
+    for row in body.clone() {
+        let w: u64 = content_width(row)
+        if w > width {
+            width = w
+        }
+    }
+    if width == 0u64 || width > head.len() {
+        return 0u64
+    }
+    let seen: Set<str> = Set.new<str>()
+    let c: u64 = 0u64
+    while c < width {
+        let value: str = head[c].clone()
+        if value.trim().is_empty() {
+            if c == 0u64 {
+                c = c + 1u64
+                continue
+            }
+            return 0u64
+        }
+        if value.contains("\n") {
+            return 0u64
+        }
+        if !seen.insert(fold(value)) {
+            return 0u64
+        }
+        c = c + 1u64
+    }
+    let header_votes: u64 = 0u64
+    let data_votes: u64 = 0u64
+    let repeat_votes: u64 = 0u64
+    let c2: u64 = 0u64
+    while c2 < width {
+        let label: str = head[c2].trim()
+        let values: Vec<str> = []
+        for row in body.clone() {
+            if c2 < row.len() {
+                let v: str = row[c2].trim()
+                if !v.is_empty() {
+                    values.push(v.clone())
+                }
+            }
+        }
+        if values.is_empty() {
+            c2 = c2 + 1u64
+            continue
+        }
+        match dominant_kind(values) {
+            .Some(kind) => {
+                if kind != HKind.Text {
+                    match classify(label) {
+                        .Some(HKind.Text) => header_votes = header_votes + 1u64,
+                        _ => data_votes = data_votes + 1u64,
+                    }
+                } else {
+                    let fl: str = fold(label)
+                    let repeated: bool = false
+                    for v in values {
+                        if fold(v) == fl {
+                            repeated = true
+                            break
+                        }
+                    }
+                    if repeated {
+                        repeat_votes = repeat_votes + 1u64
+                    }
+                }
+            },
+            .None => {},
+        }
+        c2 = c2 + 1u64
+    }
+    if header_votes > 0u64 || data_votes > 0u64 {
+        return if header_votes > data_votes { 1u64 } else { 0u64 }
+    }
+    if repeat_votes > 0u64 {
+        return 0u64
+    }
+    let labelled: bool = true
+    let c3: u64 = 0u64
+    while c3 < width {
+        if std.text.char_count(head[c3]) > H_MAX_LABEL {
+            labelled = false
+            break
+        }
+        c3 = c3 + 1u64
+    }
+    if labelled { 1u64 } else { 0u64 }
+}
+
+fn content_width(row: Vec<str>) -> u64 {
+    let i: u64 = row.len()
+    while i > 0u64 {
+        if !row[i - 1u64].trim().is_empty() {
+            return i
+        }
+        i = i - 1u64
+    }
+    0u64
+}
+
+fn modal_width(rows: Vec<Vec<anydoc.model.CellSlot>>) -> u64 {
+    let tally: Map<u64, u64> = Map.new<u64, u64>()
+    for row in rows {
+        let w: u64 = row.len()
+        match tally.lookup(w) {
+            .Some(n) => tally.insert(w, n + 1u64),
+            .None => tally.insert(w, 1u64),
+        }
+    }
+    let best_w: u64 = 0u64
+    let best_n: u64 = 0u64
+    for (w, n) in tally.into_entries() {
+        if n > best_n || (n == best_n && w > best_w) {
+            best_w = w
+            best_n = n
+        }
+    }
+    best_w
+}
+
+fn slot_text(slot: anydoc.model.CellSlot) -> str {
+    let cell: anydoc.model.Cell = match slot {
+        anydoc.model.CellSlot.Origin(c) => c,
+        anydoc.model.CellSlot.Covered { .. } => return "",
+    }
+    let out: str = ""
+    for block in cell.blocks {
+        match block {
+            anydoc.model.Block.Paragraph(inlines) => {
+                if !out.is_empty() {
+                    out.push("\n")
+                }
+                out.push(anydoc.model.inlines_to_plain_text(inlines))
+            },
+            _ => return "",
+        }
+    }
+    out
+}
+
+fn fold(value: str) -> str {
+    std.text.lower(value.trim())
+}
+
+fn dominant_kind(values: Vec<str>) -> Option<HKind> {
+    let kinds: [HKind; 4] = [HKind.Number, HKind.Bool, HKind.Date, HKind.Text]
+    for kind in kinds {
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < values.len() {
+            match classify(values[i]) {
+                .Some(k) => {
+                    if k == kind {
+                        n = n + 1u64
+                    }
+                },
+                .None => {},
+            }
+            i = i + 1u64
+        }
+        if n * H_DOMINANCE_DEN >= values.len() * H_DOMINANCE_NUM {
+            return .Some(kind)
+        }
+    }
+    .None
+}
+
+fn classify(value: str) -> Option<HKind> {
+    let v: str = value.trim()
+    if v.is_empty() {
+        return .None
+    }
+    if is_number(v) {
+        return .Some(HKind.Number)
+    }
+    let f: str = fold(v)
+    if f == "true" || f == "false" || f == "yes" || f == "no" {
+        return .Some(HKind.Bool)
+    }
+    if is_temporal(v) {
+        return .Some(HKind.Date)
+    }
+    .Some(HKind.Text)
+}
+
+fn is_number(value: str) -> bool {
+    let v: str = try { value.strip_suffix("%")? } catch { NotFound => value.clone() }
+    let cleaned: str = ""
+    for c in v.chars() {
+        let cu: u32 = c.to_u64().to_u32()
+        if cu == 44u32 || cu == 32u32 || cu == 95u32 || cu == 160u32 {
+            continue
+        }
+        cleaned.push(std.text.from_scalar(cu))
+    }
+    let has_digit: bool = false
+    for c in cleaned.chars() {
+        let cu: u32 = c.to_u64().to_u32()
+        if cu >= 48u32 && cu <= 57u32 {
+            has_digit = true
+            break
+        }
+    }
+    if !has_digit {
+        return false
+    }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(cleaned)?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn is_temporal(value: str) -> bool {
+    let sep: u64 = value.len()
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if b == 84u8 || b == 32u8 {
+            sep = i
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    let datev: view str = value[0u64..sep]
+    let timev: view str = if found { value[sep + 1u64..] } else { value[value.len()..] }
+    let date: str = datev.to_owned()
+    let time: str = timev.to_owned()
+    while time.ends_with("Z") {
+        let tv: view str = time[0u64..time.len() - 1u64]
+        time = tv.to_owned()
+    }
+    let dot: u64 = try { time.find(".")? } catch { NotFound => time.len() }
+    let time_before: view str = time[0u64..dot]
+    let time_trim: str = time_before.to_owned()
+    let is_clock_time: bool = {
+        let n: u64 = digit_groups(time_trim, [58u32, 0u32, 0u32], 1u64)
+        n == 2u64 || n == 3u64
+    }
+    if digit_groups(date, [45u32, 47u32, 46u32], 3u64) == 3u64 {
+        return time_trim.is_empty() || is_clock_time
+    }
+    let is_clock_date: bool = {
+        let n: u64 = digit_groups(date, [58u32, 0u32, 0u32], 1u64)
+        n == 2u64 || n == 3u64
+    }
+    time_trim.is_empty() && is_clock_date
+}
+
+fn digit_groups(value: str, seps: [u32; 3], count: u64) -> u64 {
+    let sep: u32 = 0u32
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < count {
+        let s: str = std.text.from_scalar(seps[i])
+        if value.contains(s) {
+            sep = seps[i]
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return 0u64
+    }
+    let sep_str: str = std.text.from_scalar(sep)
+    let parts: Vec<str> = value.split(sep_str)
+    for p in parts.clone() {
+        if p.len() < 1u64 || p.len() > 4u64 {
+            return 0u64
+        }
+        for c in p.chars() {
+            let cu: u32 = c.to_u64().to_u32()
+            if cu < 48u32 || cu > 57u32 {
+                return 0u64
+            }
+        }
+    }
+    parts.len()
+}
+
+struct TableState {
+    builder: anydoc.model.GridBuilder
+    expansion: u64
+    expansion_bytes: u64
+    pending_rows: u64
+    header_rows: u64
+    rows_emitted: u64
+    checkboxes: Map<str, Vec<anydoc.model.Inline>>
+}
+
+/// Checkbox controls declared in the table's `office:forms`. The mixed
+/// ("unknown") state has no token and is left out.
+fn read_checkboxes(dom: anydoc.package.xml.Dom, table: u64) -> Map<str, Vec<anydoc.model.Inline>> {
+    let out: Map<str, Vec<anydoc.model.Inline>> = Map.new<str, Vec<anydoc.model.Inline>>()
+    for forms in dom.find_all(table, anydoc.package.xml.NS_OFFICE, "forms") {
+        for cb in dom.descendants(forms, anydoc.package.xml.NS_FORM, "checkbox") {
+            let id_opt: Option<str> = match dom.attr_qualified(cb, anydoc.package.xml.NS_XML, "id") {
+                .Some(v) => .Some(v),
+                .None => dom.attr(cb, anydoc.package.xml.NS_FORM, "id"),
+            }
+            let id: str = match id_opt {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let state_opt: Option<str> = match dom.attr(cb, anydoc.package.xml.NS_FORM, "current-state") {
+                .Some(v) => .Some(v),
+                .None => dom.attr(cb, anydoc.package.xml.NS_FORM, "state"),
+            }
+            let checked: bool = match state_opt {
+                .Some(s) => {
+                    if s == "checked" {
+                        true
+                    } else if s == "unchecked" {
+                        false
+                    } else {
+                        continue
+                    }
+                },
+                .None => false,
+            }
+            let inlines: Vec<anydoc.model.Inline> = [anydoc.model.Inline.Checkbox(checked)]
+            let label: str = match dom.attr(cb, anydoc.package.xml.NS_FORM, "label") {
+                .Some(v) => anydoc.shared.text.clean_text(v),
+                .None => "",
+            }
+            if !label.is_empty() {
+                inlines.push(anydoc.model.Inline.plain(" ${label}"))
+            }
+            out.insert(id, inlines)
+        }
+    }
+    out
+}
+
+/// Append the checkboxes anchored in a cell after its content, on the same
+/// line. Controls under `table:shapes` are anchored to the page by
+/// coordinates alone, so they are not placed.
+fn append_cell_checkboxes(
+    dom: anydoc.package.xml.Dom,
+    cell: u64,
+    checkboxes: Map<str, Vec<anydoc.model.Inline>>,
+    mut blocks: Vec<anydoc.model.Block>,
+) {
+    for control in dom.find_all(cell, anydoc.package.xml.NS_DRAW, "control") {
+        let control_id: str = match dom.attr(control, anydoc.package.xml.NS_DRAW, "control") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let found: Vec<anydoc.model.Inline> = match checkboxes.lookup(control_id) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if blocks.is_empty() {
+            blocks.push(anydoc.model.Block.Paragraph(found))
+            continue
+        }
+        let last_idx: u64 = blocks.len() - 1u64
+        match blocks[last_idx].clone() {
+            anydoc.model.Block.Paragraph(inlines) => {
+                let merged: Vec<anydoc.model.Inline> = inlines
+                merged.push(anydoc.model.Inline.plain(" "))
+                merged.append_move(move found)
+                blocks[last_idx] = anydoc.model.Block.Paragraph(merged)
+            },
+            _ => blocks.push(anydoc.model.Block.Paragraph(found)),
+        }
+    }
+}
+
+fn charge(mut state: TableState, cells: u64) -> Result<(), anydoc.error.ConvertError> {
+    state.expansion = std.u64.saturating_add(state.expansion, cells)
+    if state.expansion > anydoc.package.limits.MAX_EXPANSION {
+        return .Err(anydoc.error.ConvertError.ResourceLimit {
+            limit: "max_expansion",
+            detail: "table repeat expansion exceeds the content budget",
+        })
+    }
+    .Ok(())
+}
+
+/// Charge text bytes that repeat expansion duplicates: the slot budget
+/// bounds positions, this bounds the amplified content itself.
+fn charge_bytes(mut state: TableState, bytes: u64) -> Result<(), anydoc.error.ConvertError> {
+    state.expansion_bytes = std.u64.saturating_add(state.expansion_bytes, bytes)
+    if state.expansion_bytes > anydoc.package.limits.MAX_EXPANSION_TEXT_BYTES {
+        return .Err(anydoc.error.ConvertError.ResourceLimit {
+            limit: "max_expansion_text_bytes",
+            detail: "table repeat expansion duplicates more text than the budget",
+        })
+    }
+    .Ok(())
+}
+
+/// One parsed cell of a row template, reused across row repeats.
+enum RowCell {
+    Covered { repeat: u64 }
+    Cell { repeat: u64, col_span: u32, row_span: u32, blocks: Vec<anydoc.model.Block>, bytes: u64 }
+}
+
+fn inline_bytes(inlines: Vec<anydoc.model.Inline>) -> u64 {
+    let total: u64 = 0u64
+    for i in inlines {
+        let n: u64 = match i {
+            anydoc.model.Inline.Text { text, .. } => text.len(),
+            anydoc.model.Inline.Link { content, target } => {
+                let target_len: u64 = match target {
+                    anydoc.model.LinkTarget.External(s) => s.len(),
+                    anydoc.model.LinkTarget.Relative(s) => s.len(),
+                    anydoc.model.LinkTarget.Anchor(s) => s.len(),
+                }
+                std.u64.saturating_add(inline_bytes(content), target_len)
+            },
+            anydoc.model.Inline.Image { alt, .. } => alt.len(),
+            anydoc.model.Inline.Math(tex) => tex.len(),
+            anydoc.model.Inline.Anchor(id) => id.len(),
+            anydoc.model.Inline.NoteRef(id) => id.len(),
+            anydoc.model.Inline.Checkbox(_) => 3u64,
+            anydoc.model.Inline.LineBreak => 1u64,
+        }
+        total = std.u64.saturating_add(total, n)
+    }
+    total
+}
+
+/// Approximate retained text bytes of parsed cell content.
+fn block_bytes(blocks: Vec<anydoc.model.Block>) -> u64 {
+    let total: u64 = 0u64
+    for b in blocks {
+        let n: u64 = match b {
+            anydoc.model.Block.Paragraph(i) => inline_bytes(i),
+            anydoc.model.Block.Heading { content, .. } => inline_bytes(content),
+            anydoc.model.Block.Math(tex) => tex.len(),
+            anydoc.model.Block.List(list) => {
+                let s: u64 = 0u64
+                for item in list.items {
+                    s = std.u64.saturating_add(s, block_bytes(item.blocks))
+                }
+                s
+            },
+            anydoc.model.Block.Table(t) => {
+                let s: u64 = 0u64
+                for row in t.grid {
+                    for slot in row {
+                        match slot {
+                            anydoc.model.CellSlot.Origin(c) => {
+                                s = std.u64.saturating_add(s, block_bytes(c.blocks))
+                            },
+                            anydoc.model.CellSlot.Covered { .. } => {},
+                        }
+                    }
+                }
+                s
+            },
+            anydoc.model.Block.BlockQuote(inner) => block_bytes(inner),
+            anydoc.model.Block.CodeBlock { text, .. } => text.len(),
+            anydoc.model.Block.Rule => 0u64,
+        }
+        total = std.u64.saturating_add(total, n)
+    }
+    total
+}
+
+fn walk_rows(
+    dom: anydoc.package.xml.Dom,
+    container: u64,
+    mut ctx: anydoc.formats.odf.text.Ctx,
+    mut state: TableState,
+    top: bool,
+) -> Result<(), anydoc.error.ConvertError> {
+    for child in dom.child_elems(container) {
+        let is_table: bool = match dom.elems[child].ns.clone() {
+            .Some(n) => n == anydoc.package.xml.NS_TABLE,
+            .None => false,
+        }
+        if !is_table {
+            continue
+        }
+        let local: str = dom.elems[child].local.clone()
+        match local {
+            "table-header-rows" => {
+                let before: u64 = state.rows_emitted
+                walk_rows(dom, child, mut ctx, mut state, false)?
+                if top && state.header_rows == 0u64 {
+                    state.header_rows = state.rows_emitted - before
+                }
+            },
+            "table-rows" | "table-row-group" => walk_rows(dom, child, mut ctx, mut state, false)?,
+            "table-row" => {
+                let repeat: u64 = match dom.attr(child, anydoc.package.xml.NS_TABLE, "number-rows-repeated") {
+                    .Some(v) => parse_u64_opt(v) ?? 1u64,
+                    .None => 1u64,
+                }
+                let r: u64 = if repeat < 1u64 { 1u64 } else { repeat }
+                emit_row(dom, child, mut ctx, mut state, r)?
+            },
+            _ => {},
+        }
+    }
+    .Ok(())
+}
+
+fn emit_row(
+    dom: anydoc.package.xml.Dom,
+    row: u64,
+    mut ctx: anydoc.formats.odf.text.Ctx,
+    mut state: TableState,
+    repeat: u64,
+) -> Result<(), anydoc.error.ConvertError> {
+    if row_is_empty(dom, row) {
+        state.pending_rows = std.u64.saturating_add(state.pending_rows, repeat)
+        return .Ok(())
+    }
+    // Materialize any buffered empty gap first, in full: rows after the gap
+    // keep their source coordinates. The rows are charged so a pathological
+    // gap hits the budget instead of memory.
+    if state.pending_rows > 0u64 {
+        charge(mut state, state.pending_rows)?
+        let k: u64 = 0u64
+        while k < state.pending_rows {
+            state.builder.next_row()
+            state.rows_emitted = state.rows_emitted + 1u64
+            k = k + 1u64
+        }
+        state.pending_rows = 0u64
+    }
+    // Parse the row template exactly once: repeated rows clone the parsed
+    // cells instead of reparsing, so per-parse side effects (notes, assets)
+    // happen once and the duplicated text bytes are charged up front.
+    let cells: Vec<RowCell> = parse_row_cells(dom, row, mut ctx, state.checkboxes)?
+    charge(mut state, std.u64.saturating_sub(repeat, 1u64))?
+    for cell in cells {
+        match cell {
+            RowCell.Cell { repeat: cell_repeat, bytes, .. } => {
+                let copies: u64 = std.u64.saturating_sub(std.u64.saturating_mul(repeat, cell_repeat), 1u64)
+                charge_bytes(mut state, std.u64.saturating_mul(bytes, copies))?
+            },
+            RowCell.Covered { .. } => {},
+        }
+    }
+    let k: u64 = 0u64
+    while k < repeat {
+        state.builder.next_row()
+        state.rows_emitted = state.rows_emitted + 1u64
+        emit_parsed_cells(cells, mut state)?
+        k = k + 1u64
+    }
+    .Ok(())
+}
+
+/// Parse one row's cells into the reusable template.
+fn parse_row_cells(
+    dom: anydoc.package.xml.Dom,
+    row: u64,
+    mut ctx: anydoc.formats.odf.text.Ctx,
+    checkboxes: Map<str, Vec<anydoc.model.Inline>>,
+) -> Result<Vec<RowCell>, anydoc.error.ConvertError> {
+    let out: Vec<RowCell> = []
+    for cell in dom.child_elems(row) {
+        let repeat: u64 = match dom.attr(cell, anydoc.package.xml.NS_TABLE, "number-columns-repeated") {
+            .Some(v) => parse_u64_opt(v) ?? 1u64,
+            .None => 1u64,
+        }
+        let r: u64 = if repeat < 1u64 { 1u64 } else { repeat }
+        if dom.is(cell, anydoc.package.xml.NS_TABLE, "covered-table-cell") {
+            out.push(RowCell.Covered { repeat: r })
+            continue
+        }
+        if !dom.is(cell, anydoc.package.xml.NS_TABLE, "table-cell") {
+            continue
+        }
+        let col_span: u32 = match dom.attr(cell, anydoc.package.xml.NS_TABLE, "number-columns-spanned") {
+            .Some(v) => parse_u32_opt(v) ?? 1u32,
+            .None => 1u32,
+        }
+        let cs: u32 = if col_span < 1u32 { 1u32 } else { col_span }
+        let row_span: u32 = match dom.attr(cell, anydoc.package.xml.NS_TABLE, "number-rows-spanned") {
+            .Some(v) => parse_u32_opt(v) ?? 1u32,
+            .None => 1u32,
+        }
+        let rs: u32 = if row_span < 1u32 { 1u32 } else { row_span }
+        let blocks: Vec<anydoc.model.Block> = cell_blocks(dom, cell, mut ctx)?
+        append_cell_checkboxes(dom, cell, checkboxes, mut blocks)
+        let bytes: u64 = block_bytes(blocks)
+        out.push(RowCell.Cell { repeat: r, col_span: cs, row_span: rs, blocks, bytes })
+    }
+    .Ok(out)
+}
+
+fn emit_parsed_cells(cells: Vec<RowCell>, mut state: TableState) -> Result<(), anydoc.error.ConvertError> {
+    let pending_cells: u64 = 0u64
+    for cell in cells {
+        match cell {
+            RowCell.Covered { repeat } => {
+                flush_gap(mut state, mut pending_cells)?
+                // One explicitly written covered position each; a stray one
+                // (no span accounts for it) becomes an empty cell inside
+                // covered().
+                charge(mut state, repeat)?
+                let k: u64 = 0u64
+                while k < repeat {
+                    let _ = state.builder.covered()
+                    k = k + 1u64
+                }
+            },
+            RowCell.Cell { repeat, col_span, row_span, blocks, .. } => {
+                if blocks.is_empty() && col_span == 1u32 && row_span == 1u32 {
+                    pending_cells = std.u64.saturating_add(pending_cells, repeat)
+                    continue
+                }
+                flush_gap(mut state, mut pending_cells)?
+                charge(mut state, std.u64.saturating_mul(repeat, col_span.to_u64()))?
+                let k: u64 = 0u64
+                while k < repeat {
+                    state.builder.place(anydoc.model.Cell.spanning(blocks.clone(), col_span, row_span))?
+                    k = k + 1u64
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Materialize a buffered empty-cell run in full so the next cell lands on
+/// its source column. Trailing runs are never flushed and stay elided.
+fn flush_gap(mut state: TableState, mut pending: u64) -> Result<(), anydoc.error.ConvertError> {
+    if pending == 0u64 {
+        return .Ok(())
+    }
+    charge(mut state, pending)?
+    let k: u64 = 0u64
+    while k < pending {
+        state.builder.place(anydoc.model.Cell { blocks: [], col_span: 1u32, row_span: 1u32 })?
+        k = k + 1u64
+    }
+    pending = 0u64
+    .Ok(())
+}
+
+/// A cell's blocks: its text content, or a typed value-attribute fallback
+/// when the producer wrote no display text.
+fn cell_blocks(
+    dom: anydoc.package.xml.Dom,
+    cell: u64,
+    mut ctx: anydoc.formats.odf.text.Ctx,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let blocks: Vec<anydoc.model.Block> = anydoc.formats.odf.text.parse_container(dom, cell, mut ctx)?
+    let has_content: bool = false
+    for b in blocks {
+        match b {
+            anydoc.model.Block.Paragraph(inlines) => {
+                if !anydoc.model.inlines_are_empty(inlines) {
+                    has_content = true
+                    break
+                }
+            },
+            _ => {
+                has_content = true
+                break
+            },
+        }
+    }
+    if has_content {
+        return .Ok(blocks)
+    }
+    match value_text(dom, cell) {
+        .Some(text) => .Ok([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain(text)])]),
+        .None => .Ok([]),
+    }
+}
+
+fn value_text(dom: anydoc.package.xml.Dom, cell: u64) -> Option<str> {
+    let value_type: str = match dom.attr(cell, anydoc.package.xml.NS_OFFICE, "value-type") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match value_type {
+        "percentage" => {
+            let raw: str = match dom.attr(cell, anydoc.package.xml.NS_OFFICE, "value") {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let v: f64 = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => return .None }
+            .Some("${trim_float(v * 100.0f64)}%")
+        },
+        "currency" => {
+            let raw: str = match dom.attr(cell, anydoc.package.xml.NS_OFFICE, "value") {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let v: f64 = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => return .None }
+            let cur: str = dom.attr(cell, anydoc.package.xml.NS_OFFICE, "currency") ?? ""
+            if cur.is_empty() {
+                .Some(trim_float(v))
+            } else {
+                .Some("${trim_float(v)} ${cur}")
+            }
+        },
+        "float" => {
+            let raw: str = match dom.attr(cell, anydoc.package.xml.NS_OFFICE, "value") {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let v: f64 = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => return .None }
+            .Some(trim_float(v))
+        },
+        "date" => dom.attr(cell, anydoc.package.xml.NS_OFFICE, "date-value"),
+        "time" => match dom.attr(cell, anydoc.package.xml.NS_OFFICE, "time-value") {
+            .Some(t) => .Some(duration_text(t)),
+            .None => .None,
+        },
+        "boolean" => match dom.attr(cell, anydoc.package.xml.NS_OFFICE, "boolean-value") {
+            .Some(b) => .Some(if b == "true" { "TRUE" } else { "FALSE" }),
+            .None => .None,
+        },
+        "string" => dom.attr(cell, anydoc.package.xml.NS_OFFICE, "string-value"),
+        _ => .None,
+    }
+}
+
+/// Shortest round-trip float formatting - no fixed-precision rounding.
+fn trim_float(v: f64) -> str {
+    anydoc.shared.floatfmt.shortest(v)
+}
+
+fn parse_f64_or(s: str, fallback: f64) -> f64 {
+    try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fallback }
+}
+
+fn pad3(n: u64) -> str {
+    if n < 10u64 {
+        "00${n}"
+    } else if n < 100u64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+/// Full ISO 8601 duration -> clock text: `P1DT2H` -> `26:00:00`,
+/// `PT26H30M15S` -> `26:30:15`, weeks are 7 days, and fractional values are
+/// valid on any component (`PT1.5H` -> `1:30:00`). Year/month components
+/// have no fixed length, and unrepresentably large values overflow the
+/// clock format, so both keep their raw ISO text.
+fn duration_text(iso: str) -> str {
+    let total: f64 = 0.0f64
+    let number: str = ""
+    let in_time: bool = false
+    let negative: bool = false
+    for c in iso.chars() {
+        let cu: u32 = c.to_u64().to_u32()
+        if cu == 45u32 && total == 0.0f64 && number.is_empty() {
+            negative = true
+        } else if cu == 80u32 {
+            // P
+        } else if cu == 84u32 {
+            in_time = true
+            number = ""
+        } else if (cu == 89u32 || cu == 77u32) && !in_time {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(number)?) } catch { std.Malformed { .. } => .None }
+            match parsed {
+                .Some(n) => {
+                    if n != 0.0f64 {
+                        return iso.clone()
+                    }
+                },
+                .None => {},
+            }
+            number = ""
+        } else if (cu == 87u32 || cu == 68u32) && !in_time {
+            let unit: f64 = if cu == 87u32 { 604800.0f64 } else { 86400.0f64 }
+            total = total + parse_f64_or(number, 0.0f64) * unit
+            number = ""
+        } else if (cu == 72u32 || cu == 77u32 || cu == 83u32) && in_time {
+            let unit: f64 = if cu == 72u32 {
+                3600.0f64
+            } else if cu == 77u32 {
+                60.0f64
+            } else {
+                1.0f64
+            }
+            total = total + parse_f64_or(number, 0.0f64) * unit
+            number = ""
+        } else if (cu >= 48u32 && cu <= 57u32) || cu == 46u32 {
+            number.push(std.text.from_scalar(cu))
+        } else {
+            number = ""
+        }
+    }
+    // Round to milliseconds; a value the clock format cannot represent
+    // exactly keeps its source text instead of silently degrading.
+    let total_ms_f: f64 = (total * 1000.0f64).round()
+    if !(total_ms_f >= 0.0f64 && total_ms_f < 1000000000000000000.0f64) {
+        return iso.clone()
+    }
+    let total_ms: u64 = total_ms_f.to_u64()
+    let sign: str = if negative { "-" } else { "" }
+    let hours: u64 = total_ms / 3600000u64
+    let rest: u64 = total_ms % 3600000u64
+    let minutes: u64 = rest / 60000u64
+    let ms: u64 = rest % 60000u64
+    if ms % 1000u64 != 0u64 {
+        let secs: u64 = ms / 1000u64
+        let frac: u64 = ms % 1000u64
+        "${sign}${hours}:${anydoc.shared.floatfmt.pad2(minutes)}:${anydoc.shared.floatfmt.pad2(secs)}.${pad3(frac)}"
+    } else {
+        "${sign}${hours}:${anydoc.shared.floatfmt.pad2(minutes)}:${anydoc.shared.floatfmt.pad2(ms / 1000u64)}"
+    }
+}
+
+fn row_is_empty(dom: anydoc.package.xml.Dom, row: u64) -> bool {
+    for cell in dom.child_elems(row) {
+        if dom.is(cell, anydoc.package.xml.NS_TABLE, "covered-table-cell") {
+            return false
+        }
+        if !dom.is(cell, anydoc.package.xml.NS_TABLE, "table-cell") {
+            continue
+        }
+        let spanned: bool = match dom.attr(cell, anydoc.package.xml.NS_TABLE, "number-columns-spanned") {
+            .Some(_) => true,
+            .None => false,
+        }
+        let rspanned: bool = match dom.attr(cell, anydoc.package.xml.NS_TABLE, "number-rows-spanned") {
+            .Some(_) => true,
+            .None => false,
+        }
+        let typed: bool = match dom.attr(cell, anydoc.package.xml.NS_OFFICE, "value-type") {
+            .Some(_) => true,
+            .None => false,
+        }
+        if spanned || rspanned || typed || !dom.elems[cell].children.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+/// One sheet of a spreadsheet body.
+pub fn parse_spreadsheet(
+    dom: anydoc.package.xml.Dom,
+    sheet: u64,
+    mut ctx: anydoc.formats.odf.text.Ctx,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let tables: Vec<u64> = []
+    for e in dom.child_elems(sheet) {
+        if dom.is(e, anydoc.package.xml.NS_TABLE, "table") {
+            tables.push(e)
+        }
+    }
+    let multi_sheet: bool = tables.len() > 1u64
+    let blocks: Vec<anydoc.model.Block> = []
+    for table in tables {
+        let name: str = dom.attr(table, anydoc.package.xml.NS_TABLE, "name") ?? ""
+        let content: Vec<anydoc.model.Block> = parse_table(dom, table, mut ctx)?
+        if content.is_empty() {
+            continue
+        }
+        if multi_sheet {
+            blocks.push(anydoc.model.Block.heading(2u8, [anydoc.model.Inline.plain(name)]))
+        }
+        blocks.append_move(move content)
+    }
+    .Ok(blocks)
+}

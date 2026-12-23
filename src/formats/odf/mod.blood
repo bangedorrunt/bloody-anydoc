@@ -1,0 +1,205 @@
+namespace anydoc.formats.odf
+
+// OpenDocument Text (.odt), Spreadsheet (.ods), and Presentation (.odp).
+
+pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(bytes)?
+
+    if is_encrypted(mut pkg)? {
+        return .Err(anydoc.error.ConvertError.Encrypted)
+    }
+
+    // styles.xml is optional; corrupt -> skipped (default styling).
+    let styles_tree: Option<anydoc.package.xml.Dom> = pkg.optional_xml_part("styles.xml")?
+
+    let content_tree: anydoc.package.xml.Dom = pkg.required_xml_part("content.xml")?
+
+    let styles: anydoc.formats.odf.styles.OdfStyles = anydoc.formats.odf.styles.OdfStyles.new()
+    match styles_tree {
+        .Some(tree) => styles.collect(tree, 0u64),
+        .None => {},
+    }
+    styles.collect(content_tree, 0u64)
+
+    let doc_id: u64 = match content_tree.find(0u64, anydoc.package.xml.NS_OFFICE, "document-content") {
+        .Some(d) => d,
+        .None => return .Err(anydoc.error.malformed_part("content.xml", "no office:body")),
+    }
+    let body: u64 = match content_tree.find(doc_id, anydoc.package.xml.NS_OFFICE, "body") {
+        .Some(b) => b,
+        .None => return .Err(anydoc.error.malformed_part("content.xml", "no office:body")),
+    }
+
+    let assets: anydoc.shared.assets.AssetSink = anydoc.shared.assets.AssetSink.new()
+    let ctx: anydoc.formats.odf.text.Ctx = anydoc.formats.odf.text.Ctx.new(move styles, move pkg, move assets)
+
+    let blocks: Vec<anydoc.model.Block> = match content_tree.find(body, anydoc.package.xml.NS_OFFICE, "text") {
+        .Some(text) => anydoc.formats.odf.text.parse_container(content_tree, text, mut ctx)?,
+        .None => match content_tree.find(body, anydoc.package.xml.NS_OFFICE, "spreadsheet") {
+            .Some(sheet) => anydoc.formats.odf.table.parse_spreadsheet(content_tree, sheet, mut ctx)?,
+            .None => match content_tree.find(body, anydoc.package.xml.NS_OFFICE, "presentation") {
+                .Some(pres) => parse_presentation(content_tree, pres, mut ctx)?,
+                .None => return .Err(anydoc.error.malformed_part(
+                    "content.xml",
+                    "no recognized office body (text, spreadsheet, or presentation)",
+                )),
+            },
+        },
+    }
+
+    let notes: Vec<anydoc.model.Note> = ctx.notes.clone()
+    let assets_out: Vec<anydoc.model.Asset> = ctx.assets.assets.clone()
+    .Ok(anydoc.model.Document { blocks, notes, assets: assets_out })
+}
+
+/// Encrypted ODF packages carry `manifest:encryption-data` elements on file
+/// entries. The manifest is parsed properly - substring matching would
+/// classify a document as encrypted over a mere comment. An absent or
+/// unreadable manifest proves nothing (content parsing decides), but fatal
+/// resource-limit errors propagate.
+fn is_encrypted(mut pkg: anydoc.package.archive.Package) -> Result<bool, anydoc.error.ConvertError> {
+    let tree_opt: Option<anydoc.package.xml.Dom> = pkg.optional_xml_part("META-INF/manifest.xml")?
+    let tree: anydoc.package.xml.Dom = match tree_opt {
+        .Some(t) => t,
+        .None => return .Ok(false),
+    }
+    match tree.first_descendant(0u64, anydoc.package.xml.NS_MANIFEST, "encryption-data") {
+        .Some(_) => .Ok(true),
+        .None => .Ok(false),
+    }
+}
+
+fn parse_presentation(
+    dom: anydoc.package.xml.Dom,
+    pres: u64,
+    mut ctx: anydoc.formats.odf.text.Ctx,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let blocks: Vec<anydoc.model.Block> = []
+    for page in dom.find_all(pres, anydoc.package.xml.NS_DRAW, "page") {
+        let title: Vec<anydoc.model.Block> = []
+        let body: Vec<anydoc.model.Block> = []
+        let notes: Vec<anydoc.model.Block> = []
+        walk_shapes(dom, page, mut ctx, mut title, mut body, mut notes)?
+        blocks.append_move(move title)
+        blocks.append_move(move body)
+        // Speaker notes are included (fixed policy), set off as a quote.
+        if !notes.is_empty() {
+            blocks.push(anydoc.model.Block.BlockQuote(notes))
+        }
+    }
+    .Ok(blocks)
+}
+
+/// Walk a page's shapes in document order, recursing into `draw:g` groups.
+fn walk_shapes(
+    dom: anydoc.package.xml.Dom,
+    parent: u64,
+    mut ctx: anydoc.formats.odf.text.Ctx,
+    mut title: Vec<anydoc.model.Block>,
+    mut body: Vec<anydoc.model.Block>,
+    mut notes: Vec<anydoc.model.Block>,
+) -> Result<(), anydoc.error.ConvertError> {
+    for child in dom.child_elems(parent) {
+        if dom.is(child, anydoc.package.xml.NS_PRESENTATION, "notes") {
+            for frame in dom.descendants(child, anydoc.package.xml.NS_DRAW, "frame") {
+                match dom.find(frame, anydoc.package.xml.NS_DRAW, "text-box") {
+                    .Some(text_box) => {
+                        let more: Vec<anydoc.model.Block> = anydoc.formats.odf.text.parse_container(dom, text_box, mut ctx)?
+                        notes.append_move(move more)
+                    },
+                    .None => {},
+                }
+            }
+            continue
+        }
+        let is_draw: bool = match dom.elems[child].ns.clone() {
+            .Some(n) => n == anydoc.package.xml.NS_DRAW,
+            .None => false,
+        }
+        if !is_draw {
+            continue
+        }
+        let local: str = dom.elems[child].local.clone()
+        match local {
+            "frame" => {
+                let class: str = dom.attr(child, anydoc.package.xml.NS_PRESENTATION, "class") ?? ""
+                if class == "page-number" || class == "date-time" || class == "footer" || class == "header" {
+                    continue
+                }
+                let inner: Vec<anydoc.model.Block> = []
+                for content in dom.child_elems(child) {
+                    if dom.is(content, anydoc.package.xml.NS_DRAW, "text-box") {
+                        let more: Vec<anydoc.model.Block> = anydoc.formats.odf.text.parse_container(dom, content, mut ctx)?
+                        inner.append_move(move more)
+                    } else if dom.is(content, anydoc.package.xml.NS_TABLE, "table") {
+                        let more: Vec<anydoc.model.Block> = anydoc.formats.odf.table.parse_table(dom, content, mut ctx)?
+                        inner.append_move(move more)
+                    } else if dom.is(content, anydoc.package.xml.NS_DRAW, "object") {
+                        match anydoc.formats.odf.text.formula_tex(dom, mut ctx, content)? {
+                            .Some(tex) => {
+                                inner.push(anydoc.model.Block.Math(tex))
+                                break
+                            },
+                            .None => {},
+                        }
+                    } else if dom.is(content, anydoc.package.xml.NS_DRAW, "image") {
+                        let out: Vec<anydoc.model.Inline> = []
+                        let boxes: Vec<anydoc.model.Block> = []
+                        anydoc.formats.odf.text.walk_frame(dom, child, mut ctx, mut out, mut boxes)?
+                        if !anydoc.model.inlines_are_empty(out) {
+                            inner.push(anydoc.model.Block.Paragraph(out))
+                        }
+                        inner.append_move(move boxes)
+                        break
+                    }
+                }
+                if class == "title" {
+                    push_title_heading(move inner, mut title)
+                } else {
+                    body.append_move(move inner)
+                }
+            },
+            "g" => walk_shapes(dom, child, mut ctx, mut title, mut body, mut notes)?,
+            "custom-shape" | "rect" | "ellipse" | "polygon" | "path" | "line" | "connector"
+            | "caption" => {
+                for content in dom.child_elems(child) {
+                    if dom.is(content, anydoc.package.xml.NS_TEXT, "p")
+                        || dom.is(content, anydoc.package.xml.NS_TEXT, "list")
+                    {
+                        let more: Vec<anydoc.model.Block> = anydoc.formats.odf.text.parse_container(dom, child, mut ctx)?
+                        body.append_move(move more)
+                        break
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    .Ok(())
+}
+
+/// Collapse a title frame's paragraphs into one slide heading.
+fn push_title_heading(
+    move inner: Vec<anydoc.model.Block>,
+    mut blocks: Vec<anydoc.model.Block>,
+) {
+    let inlines: Vec<anydoc.model.Inline> = []
+    for block in move inner {
+        match block {
+            anydoc.model.Block.Paragraph(para) => {
+                if anydoc.model.inlines_are_empty(para) {
+                    continue
+                }
+                if !inlines.is_empty() {
+                    inlines.push(anydoc.model.Inline.LineBreak)
+                }
+                inlines.append_move(move para)
+            },
+            _ => {},
+        }
+    }
+    if !anydoc.model.inlines_are_empty(inlines) {
+        let anchor: Option<str> = .Some(anydoc.model.inlines_to_plain_text(inlines))
+        blocks.push(anydoc.model.Block.Heading { level: 2u8, anchor, content: inlines })
+    }
+}
