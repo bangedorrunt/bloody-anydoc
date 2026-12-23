@@ -12,18 +12,22 @@ parsers. The Node.js, Python, and WebAssembly bindings are **not** ported, and
 there are no hosted OCR or network options (the Rust crate has none). A
 minimal CLI entry exists only to build and run differential tests.
 
-**Status: Phase 1 complete.** Phase 0 shipped the scaffold,
+**Status: Phase 2 complete.** Phase 0 shipped the scaffold,
 error/model/render/package/detect, CSV, EPUB, and PDF (via the built-in
-`pkg/pdf` seam). Phase 1 adds the modern ZIP+XML formats — DOCX/DOCM,
-ODT/ODS/ODP, PPTX/PPTM/PPSX/PPSM, and XLSX/XLSM — plus the shared helpers
-they need (list assembly, numbering patterns, style chains, block styles,
-fields, edge grids, markup compatibility, DrawingML charts/SmartArt, and
-OMML math), wired into `to_markdown`/`to_markdown_bytes`/`to_document` and
-format detection. Snapshot tests cover every modern fixture, the gated
-differential harness compares them against the Rust reference binary, and
-`pkg/verify` models cover numbering counters, list assembly, style cascade,
-and the table grid builder. Phase 2 remains: legacy DOC/PPT/XLS/XLSB/RTF
-and switching the PDF seam to the Blood pdf-inspector port when it lands.
+`pkg/pdf` seam). Phase 1 added the modern ZIP+XML formats — DOCX/DOCM,
+ODT/ODS/ODP, PPTX/PPTM/PPSX/PPSM, and XLSX/XLSM. Phase 2 adds the legacy
+formats — binary Word 97-2003 (`.doc`), binary PowerPoint (`.ppt`/`.pps`/
+`.pot`), OLE/BIFF `.xls`, binary `.xlsb`, and RTF — plus the shared legacy
+layer they need: a pure-Blood OLE2/CFB compound-file reader (header,
+FAT/DIFAT, directory tree, mini stream), checked little-endian readers,
+OfficeArt blip extraction, and WHATWG/encoding_rs-compatible code-page
+tables shared by DOC, RTF, and XLS. Every format is wired into
+`to_markdown`/`to_markdown_bytes`/`to_document` and format detection;
+snapshot tests cover every fixture, the gated differential harness compares
+them against the Rust reference binary, and `pkg/verify` models cover the
+CFB FAT/directory walk, the PPT record stream, the XLS BIFF record stream,
+and the RTF lexer/group state machine. The PDF seam remains `pkg/pdf` until
+the Blood pdf-inspector port lands.
 
 ## Requirements
 
@@ -41,7 +45,7 @@ and switching the PDF seam to the Blood pdf-inspector port when it lands.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check              # type/ownership/effect check
-blood test               # 317 tests (unit, fixture snapshot, property, verify model)
+blood test               # 474 tests (unit, fixture snapshot, property, verify model)
 blood lint src cli/src   # 0 warnings (advice only)
 blood build              # builds ./anydoc
 ./anydoc reference/anydoc/tests/fixtures/csv/sheet.csv
@@ -57,9 +61,11 @@ ANYDOC_DIFF=1 ANYDOC_REF_BIN=/path/to/anydoc/target/debug/examples/convert \
 ```
 
 The differential test compares stdout and exit code for every CSV, EPUB,
-DOCX, ODT, ODS, ODP, PPTX, and XLSX fixture, the malformed DOCX/ODT
-fixtures, and the `NeedsOcr` error text for the scanned/mixed PDF fixtures.
-`pdf/text.pdf` is checked for success and non-empty output only (see gaps).
+DOCX, ODT, ODS, ODP, PPTX, XLSX, DOC, PPT, XLS, XLSB, and RTF fixture, the
+malformed DOCX/ODT/DOC/PPT/RTF fixtures, the `deepnest--errors.ppt` abuse
+fixture (including stderr), and the `NeedsOcr` error text for the
+scanned/mixed PDF fixtures. `pdf/text.pdf` is checked for success and
+non-empty output only (see gaps).
 
 ## Public API
 
@@ -126,6 +132,10 @@ exactly-once span invariant).
 | `src/shared/mc.blood` | `src/shared/mc.rs` | `mc:AlternateContent` branch selection |
 | `src/shared/drawingml.blood` | `src/shared/drawingml.rs` | chart and SmartArt text extraction |
 | `src/shared/floatfmt.blood` | — | Rust-Display shortest float and spreadsheet 15-digit formatting |
+| `src/shared/binary.blood` | `src/shared/binary.rs` + `cfb` crate | checked LE readers, UTF-16LE units, OLE2/CFB compound-file reader (header, FAT/DIFAT, directory, mini stream) |
+| `src/shared/officeart.blood` | `src/shared/officeart.rs` | OfficeArt record walk and blip extraction (DOC pictures, PPT Pictures stream) |
+| `src/shared/encoding.blood` | `encoding_rs` 0.8.35 | WHATWG code-page decoding (single-byte and East Asian double-byte pages, reconsume rule) |
+| `src/shared/encoding_tables.blood` | `encoding_rs` 0.8.35 | generated hex tables for the shared code pages |
 | `src/shared/math/omml.blood` | `src/shared/math/omml.rs` | OMML → LaTeX |
 | `src/shared/math/mod.blood` | `src/shared/math/mod.rs` | math-line extraction |
 | `src/formats/detect.blood` | `src/formats/detect.rs` | content-based format detection |
@@ -136,11 +146,20 @@ exactly-once span invariant).
 | `src/formats/odf/*.blood` | `src/formats/odf/*.rs` | ODT/ODS/ODP parser (styles, tables, text) |
 | `src/formats/pptx/*.blood` | `src/formats/pptx/*.rs` | PPTX/PPTM/PPSX/PPSM parser and cascade |
 | `src/formats/sheet/*.blood` | `src/formats/sheet/{mod,xlsx,numfmt,controls}.rs` | XLSX/XLSM parser, number formats, VML checkboxes |
+| `src/formats/sheet/xls.blood` | `src/formats/sheet/xls.rs` | OLE/BIFF `.xls` parser (BIFF5–BIFF8, SST/CONTINUE, RK/MULRK, XF/FORMAT, checkboxes) |
+| `src/formats/sheet/xlsb.blood` | `src/formats/sheet/xlsb.rs` | binary SpreadsheetML `.xlsb` parser |
+| `src/formats/doc/*.blood` | `src/formats/doc/*.rs` | binary Word 97-2003 `.doc` parser (FIB, piece table, FKP CHPX/PAPX, STSH, lists, sprm) |
+| `src/formats/ppt/*.blood` | `src/formats/ppt/*.rs` | binary PowerPoint `.ppt`/`.pps`/`.pot` parser and style text |
+| `src/formats/rtf/*.blood` | `src/formats/rtf/*.rs` | RTF lexer, tables, list/font/style tables, parser |
 | `src/formats/parse.blood` | `src/formats/mod.rs` | format dispatch |
 | `src/verify/grid_model.blood` | — | `pkg/verify` table grid model + conformance SUT |
 | `src/verify/numbering_model.blood` | — | `pkg/verify` OOXML numbering counter model + conformance SUT |
 | `src/verify/list_model.blood` | — | `pkg/verify` list assembly model + conformance SUT |
 | `src/verify/style_model.blood` | — | `pkg/verify` style cascade model + conformance SUT |
+| `src/verify/cfb_model.blood` | — | `pkg/verify` CFB FAT/directory walk model + conformance SUT over the real reader |
+| `src/verify/ppt_record_model.blood` | — | `pkg/verify` PPT record-stream model + conformance SUT over `walk_bounded` |
+| `src/verify/biff_model.blood` | — | `pkg/verify` XLS BIFF record-stream model + conformance SUT over `biff_walk_step` |
+| `src/verify/rtf_lexer_model.blood` | — | `pkg/verify` RTF lexer/group state model + conformance SUT over the real lexer |
 | `cli/src/main.blood` | `examples/convert.rs` | minimal CLI for tests/differential |
 
 ## Verification
@@ -194,6 +213,48 @@ exactly-once span invariant).
   `shared.chain.StyleChains` + `shared.delta.StyleDelta`; four planted bugs
   (`parent-wins`, `no-cycle`, `ignore-parent`, `default-on`) caught; honest
   proof survives; three broken SUTs caught.
+- **Phase 2 fixture snapshots** (`src/phase2_doc_tests.blood`,
+  `src/phase2_ppt_tests.blood`, `src/phase2_xls_tests.blood`,
+  `src/phase2_rtf_tests.blood`): every DOC (4), PPT (3), XLS (1), XLSB (1),
+  and RTF (6) fixture plus the malformed DOC/PPT/RTF fixtures match the
+  reference insta snapshots byte-for-byte; `deepnest--errors.ppt` returns
+  `ResourceLimit`; inline picture assets are retained for DOC and RTF.
+- **Phase 2 property tests**: piece-table/FKP/sprm decoding, PPT record
+  headers and style runs, RK decoding, BIFF/XLSB record parsing, RTF lexer
+  tokenization, hex/unicode escapes, codepage decoding, table edge assembly,
+  and list patterns.
+- **`pkg/verify` CFB model** (`src/verify/cfb_model.blood` +
+  `cfb_model_tests.blood`): bounded compound file with a 2-entry FAT, open
+  validation (duplicate pointees, invalid entries, out-of-range pointers)
+  and the stream chain walk (termination, cycles, invalid next pointers,
+  short reads, byte backing); conformance over the real
+  `CompoundFile.open` + `read_ole_stream` on synthetic CFB images; six
+  planted mutants (`ignore-duplicate`, `ignore-invalid`, `ignore-range`,
+  `ignore-cycle`, `ignore-short`, `ignore-invalid-next`) caught by
+  `verify.breaks`; honest proof survives; three broken SUTs caught as
+  `ConformDrift`; 200-trial property test over random FAT shapes.
+- **`pkg/verify` PPT record model** (`src/verify/ppt_record_model.blood` +
+  `ppt_record_model_tests.blood`): bounded record-stream walk (8-byte
+  headers, container descent, depth limit, record budget, truncated bodies);
+  conformance over the real `ppt.walk_bounded`; five planted mutants
+  (`ignore-depth-limit`, `ignore-record-budget`, `skip-container-descent`,
+  `accept-truncated-body`, `wrong-header-size`) caught; honest proof
+  survives; three broken SUTs caught.
+- **`pkg/verify` BIFF model** (`src/verify/biff_model.blood` +
+  `biff_model_tests.blood`): bounded BIFF record walk (4-byte headers, body
+  bounds, CONTINUE continuation, BOF/EOF substream nesting, record budget,
+  truncation); conformance over the real `xls.biff_walk_step`; five planted
+  mutants (`ignore-length`, `ignore-continue`, `ignore-eof`, `ignore-budget`,
+  `accept-truncated-header`) caught; honest proof survives; three broken
+  SUTs caught.
+- **`pkg/verify` RTF lexer model** (`src/verify/rtf_lexer_model.blood` +
+  `rtf_lexer_model_tests.blood`): bounded lexer/group state machine (brace
+  depth, control words and delimiters, control symbols, hex escapes,
+  `\binN` skip, `\uN` unicode with fallback, destination groups);
+  conformance over the real `rtf.lexer.Lexer`; five planted mutants
+  (`ignore-depth`, `ignore-bin-skip`, `ignore-hex`,
+  `ignore-unicode-fallback`, `wrong-delimiter`) caught; honest proof
+  survives; three broken SUTs caught.
 
 ## Documented gaps and divergences
 
@@ -206,13 +267,15 @@ exactly-once span invariant).
   and does not decode custom font encodings (so `pdf/text.pdf` output is raw
   glyph bytes, not the reference Markdown). Switching to the Blood
   pdf-inspector port is a one-module change.
-- **Unported format parsers (Phase 2)**: legacy DOC, PPT, XLS/XLSB, and RTF
-  are detected correctly but `parse` returns `ConvertError::Unsupported("…
-  parser is not ported yet")`. XLSX/XLSM are ported; OLE/BIFF `.xls` and
-  binary `.xlsb` return `ConvertError::Unsupported("legacy xls/xlsb parser is
-  not ported yet")` (encrypted OLE still reports `Encrypted`). The shared
-  legacy helpers `shared/binary` and `shared/officeart` are deferred with
-  those formats. OMML math is ported and used by DOCX/PPTX/ODF snapshots.
+- **Legacy format gaps**: all legacy parsers are ported with no stubs. The
+  CFB reader implements the `cfb` crate's permissive mode (header, FAT/DIFAT,
+  directory tree, mini stream, read cap); it is read-only and does not
+  implement strict-mode-only checks. `xls.workbook_stream` picks the first
+  root child named `Workbook`/`Book` case-insensitively; a malformed CFB
+  holding a storage of that name alongside a valid stream under the other
+  name would differ from the reference. Code-page decoding uses generated
+  WHATWG tables matching `encoding_rs` 0.8.35 for the code pages DOC, RTF,
+  and XLS select.
 - **DOCX zip-open error text**: `pkg/zip` reports `Error.Truncated` /
   `Error.Malformed` where the Rust `zip` crate says `invalid Zip archive:
   Could not find EOCD`; `docx.parse` normalizes those two open-error strings
@@ -227,11 +290,6 @@ exactly-once span invariant).
 - **XML encoding**: the lenient DOM parser handles UTF-8, UTF-16LE/BE BOMs,
   and a `windows-1252`/`latin1` declaration; other declared encodings fall
   back to lossy UTF-8 (the reference uses `encoding_rs`).
-- **OLE detection**: `detect_ole` performs a minimal CFB header/FAT/directory
-  scan for mandated stream names (`WordDocument`, `PowerPoint Document`,
-  `Workbook`/`Book`); `probe_ole` detects encrypted OOXML by scanning for the
-  UTF-16LE stream names `EncryptionInfo`/`EncryptedPackage`. Full CFB
-  validation is not performed.
 - **Logging**: reference `log::debug`/`log::warn` calls are omitted; they do
   not change conversion behavior.
 - **ZIP limits**: `pkg/zip` enforces a 1 GiB archive byte cap in addition to
