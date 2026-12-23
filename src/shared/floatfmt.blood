@@ -9,7 +9,7 @@ fn is_digit(c: u32) -> bool {
 }
 
 fn parse_i64_or(s: str, fallback: i64) -> i64 {
-    try { std.num.parse_i64(s)? } catch { _ => fallback }
+    try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
 }
 
 /// Expand a shortest-round-trip `show` string (which may use exponent
@@ -227,7 +227,7 @@ fn round_significant(v: f64, sig: u64) -> f64 {
     out.push("e")
     let exp_out: i64 = e10 - (kept.len().to_i64() - 1i64)
     out.push("${exp_out}")
-    try { std.num.parse_f64(out)? } catch { _ => v }
+    try { std.num.parse_f64(out)? } catch { std.Malformed { .. } => v }
 }
 
 /// Spreadsheet float formatting: round to 15 significant decimal digits,

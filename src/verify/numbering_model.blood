@@ -1,0 +1,412 @@
+namespace anydoc.verify.numbering_model
+
+// Abstract state of the OOXML numbering counter protocol: three levels
+// (decimal, lower-alpha, lower-roman), per-level start values, lvlRestart
+// scheduling, and composite labels. Bounded to six Next actions so the
+// counter values stay small and exhaustive exploration is finite.
+
+const MAX_STEPS: u8 = 6u8
+const LEVELS: u8 = 3u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct NumberingState {
+    pub steps: u8
+    pub values: [u8; 3]
+    pub initialized: [bool; 3]
+    pub restart_pending: [bool; 3]
+    pub last_level: u8
+    pub last_value: u8
+    pub last_was_restart: bool
+    pub last_prev: u8
+    pub last_label_hash: u64
+    pub last_label_present: bool,
+    pub ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum NumberingAct {
+    Next { level: u8 }
+}
+
+/// `bug` 0 honest; 1 ignores restart_pending; 2 never increments; 3 never
+/// schedules deeper restarts; 4 uses start 0; 5 drops composite labels.
+@derive(Copy)
+pub struct NumberingModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> NumberingState {
+    NumberingState {
+        steps: 0u8,
+        values: [0u8; 3],
+        initialized: [false; 3],
+        restart_pending: [false; 3],
+        last_level: 0u8,
+        last_value: 0u8,
+        last_was_restart: false,
+        last_prev: 0u8,
+        last_label_hash: 0u64,
+        last_label_present: false,
+        ok: true,
+    }
+}
+
+fn action_name(a: NumberingAct) -> str {
+    match a {
+        NumberingAct.Next { level } => "next ${level}",
+    }
+}
+
+impl verify.Named<NumberingAct> for NumberingModel {
+    fn action_name(_m: Self, a: NumberingAct) -> str { action_name(a) }
+}
+
+fn start_of(level: u8) -> u8 {
+    if level == 2u8 { 2u8 } else { 1u8 }
+}
+
+fn marker_ordinal(level: u8, n: u8) -> str {
+    if level == 0u8 {
+        "${n}"
+    } else if level == 1u8 {
+        let alpha: str = ""
+        let x: u8 = n
+        while x > 0u8 {
+            let y: u8 = x - 1u8
+            alpha.push(std.text.from_scalar((97u32 + (y % 26u8).to_u32())))
+            x = y / 26u8
+        }
+        let rev: str = ""
+        let i: u64 = alpha.len()
+        while i > 0u64 {
+            let ch: view str = alpha[i - 1u64..i]
+            rev.push(ch.to_owned())
+            i = i - 1u64
+        }
+        rev
+    } else {
+        let roman: str = ""
+        let x: u8 = n
+        while x >= 10u8 {
+            roman.push("x")
+            x = x - 10u8
+        }
+        if x == 9u8 {
+            roman.push("ix")
+            x = 0u8
+        }
+        if x >= 5u8 {
+            roman.push("v")
+            x = x - 5u8
+        }
+        if x == 4u8 {
+            roman.push("iv")
+            x = 0u8
+        }
+        while x > 0u8 {
+            roman.push("i")
+            x = x - 1u8
+        }
+        roman
+    }
+}
+
+@overflow(wrap)
+fn fnv_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for ch in s.chars() {
+        h = (h ^ ch.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// Model label for the fixed patterns: level 0 `%1.` (default label, None),
+/// level 1 `%1.%2)` (composite), level 2 `%1.%2.%3` (composite).
+fn model_label(m: NumberingModel, s: NumberingState, level: u8) -> Option<str> {
+    if m.bug == 5u8 {
+        return .None
+    }
+    if level == 0u8 {
+        return .None
+    }
+    let v0: u8 = if s.initialized[0] && !s.restart_pending[0] { s.values[0] } else { start_of(0u8) }
+    let v1: u8 = if s.initialized[1] && !s.restart_pending[1] { s.values[1] } else { start_of(1u8) }
+    let v2: u8 = if s.initialized[2] && !s.restart_pending[2] { s.values[2] } else { start_of(2u8) }
+    if level == 1u8 {
+        .Some("${marker_ordinal(0u8, v0)}.${marker_ordinal(1u8, v1)})")
+    } else {
+        .Some("${marker_ordinal(0u8, v0)}.${marker_ordinal(1u8, v1)}.${marker_ordinal(2u8, v2)}")
+    }
+}
+
+fn model_step(m: NumberingModel, s: NumberingState, a: NumberingAct) -> Option<NumberingState> {
+    match a {
+        NumberingAct.Next { level } => {
+            if s.steps >= MAX_STEPS || level >= LEVELS {
+                return .None
+            }
+            let ilvl: u8 = level
+            let values: [u8; 3] = s.values
+            let initialized: [bool; 3] = s.initialized
+            let restart_pending: [bool; 3] = s.restart_pending
+            let prev: u8 = values[ilvl]
+            let was_restart: bool = !initialized[ilvl] || restart_pending[ilvl]
+            let start: u8 = if m.bug == 4u8 { 0u8 } else { start_of(ilvl) }
+            let value: u8 = if m.bug == 1u8 {
+                if !initialized[ilvl] { start } else if m.bug == 2u8 { prev } else { prev + 1u8 }
+            } else if was_restart {
+                start
+            } else if m.bug == 2u8 {
+                prev
+            } else {
+                prev + 1u8
+            }
+            values[ilvl] = value
+            initialized[ilvl] = true
+            restart_pending[ilvl] = false
+            if m.bug != 3u8 {
+                let deeper: u8 = ilvl + 1u8
+                while deeper < LEVELS {
+                    let triggered: bool = if deeper == 1u8 {
+                        true
+                    } else {
+                        false
+                    }
+                    if triggered {
+                        restart_pending[deeper] = true
+                    }
+                    deeper = deeper + 1u8
+                }
+            }
+            let label: Option<str> = model_label(m, NumberingState {
+                values,
+                initialized,
+                restart_pending,
+                ..s
+            }, ilvl)
+            let (label_hash, label_present) = match label {
+                .Some(l) => (fnv_hash(l), true),
+                .None => (0u64, false),
+            }
+            .Some(NumberingState {
+                steps: s.steps + 1u8,
+                values,
+                initialized,
+                restart_pending,
+                last_level: ilvl,
+                last_value: value,
+                last_was_restart: was_restart,
+                last_prev: prev,
+                last_label_hash: label_hash,
+                last_label_present: label_present,
+                ..s
+            })
+        },
+    }
+}
+
+fn model_check(s: NumberingState, mut broken: Vec<verify.FailureId>) {
+    if !s.ok {
+        broken.push(verify.FailureId.invariant("numbering-invariant", verify.FailureKind.Custom("broken-numbering")))
+    }
+    if s.steps > 0u8 {
+        let start: u8 = start_of(s.last_level)
+        if s.last_value < start {
+            broken.push(verify.FailureId.invariant("start-respected", verify.FailureKind.Custom("below-start")))
+        }
+        if s.last_was_restart {
+            if s.last_value != start {
+                broken.push(verify.FailureId.invariant("restart-resets", verify.FailureKind.Custom("restart-not-reset")))
+            }
+        } else {
+            if s.last_value != s.last_prev + 1u8 {
+                broken.push(verify.FailureId.invariant("increment", verify.FailureKind.Custom("not-incremented")))
+            }
+        }
+        // Using level 0 schedules a restart for level 1; level 2 never
+        // restarts (lvlRestart 0).
+        if s.last_level == 0u8 && !s.restart_pending[1] {
+            broken.push(verify.FailureId.invariant("restart-scheduled", verify.FailureKind.Custom("restart-not-scheduled")))
+        }
+        if s.last_level == 0u8 && s.restart_pending[2] {
+            broken.push(verify.FailureId.invariant("restart-scheduled", verify.FailureKind.Custom("unexpected-restart")))
+        }
+        // Level 0's pattern reproduces the default label; deeper levels
+        // carry composite labels.
+        if s.last_level == 0u8 && s.last_label_present {
+            broken.push(verify.FailureId.invariant("label-shape", verify.FailureKind.Custom("unexpected-label")))
+        }
+        if s.last_level > 0u8 && !s.last_label_present {
+            broken.push(verify.FailureId.invariant("label-shape", verify.FailureKind.Custom("missing-label")))
+        }
+    }
+}
+
+impl verify.Model<NumberingState, NumberingAct> for NumberingModel {
+    fn init(_m: Self, mut out: Vec<NumberingState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: NumberingState, mut out: Vec<NumberingAct>) {
+        if s.steps >= MAX_STEPS {
+            return
+        }
+        let level: u8 = 0u8
+        while level < LEVELS {
+            let a: NumberingAct = NumberingAct.Next { level }
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+            level = level + 1u8
+        }
+    }
+
+    fn step(m: Self, s: NumberingState, a: NumberingAct) -> Option<NumberingState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: NumberingState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real docx numbering parser and Counters
+// ---------------------------------------------------------------------------
+
+const NUMBERING_XML: str = "<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:numFmt w:val=\"decimal\"/><w:start w:val=\"1\"/><w:lvlText w:val=\"%1.\"/></w:lvl><w:lvl w:ilvl=\"1\"><w:numFmt w:val=\"lowerLetter\"/><w:start w:val=\"1\"/><w:lvlText w:val=\"%1.%2)\"/></w:lvl><w:lvl w:ilvl=\"2\"><w:numFmt w:val=\"lowerRoman\"/><w:start w:val=\"2\"/><w:lvlRestart w:val=\"0\"/><w:lvlText w:val=\"%1.%2.%3\"/></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>"
+
+pub struct NumberingSut {
+    pub counters: anydoc.formats.docx.numbering.Counters
+    pub instance: anydoc.formats.docx.numbering.Instance
+    pub steps: u8
+    pub last_level: u8
+    pub last_value: u8
+    pub last_was_restart: bool
+    pub last_prev: u8
+    pub last_label_hash: u64
+    pub last_label_present: bool
+    pub bug: u8
+}
+
+pub fn new_sut() -> NumberingSut {
+    let dom: anydoc.package.xml.Dom = match anydoc.package.xml.parse_xml(std.bytes.of_str(NUMBERING_XML)) {
+        .Ok(d) => d,
+        .Err(_) => anydoc.package.xml.Dom { elems: [] },
+    }
+    let root: u64 = match dom.find(0u64, anydoc.package.xml.NS_W, "numbering") {
+        .Some(r) => r,
+        .None => 0u64,
+    }
+    let numbering: anydoc.formats.docx.numbering.Numbering = match anydoc.formats.docx.numbering.parse(
+        dom,
+        root,
+        { _id: str => .None },
+    ) {
+        .Ok(n) => n,
+        .Err(_) => anydoc.formats.docx.numbering.Numbering.empty(),
+    }
+    let instance: anydoc.formats.docx.numbering.Instance = match numbering.instance(1u64) {
+        .Some(i) => i,
+        .None => anydoc.formats.docx.numbering.Instance { levels: [], pstyles: [] },
+    }
+    NumberingSut {
+        counters: anydoc.formats.docx.numbering.Counters.new(),
+        instance,
+        steps: 0u8,
+        last_level: 0u8,
+        last_value: 0u8,
+        last_was_restart: false,
+        last_prev: 0u8,
+        last_label_hash: 0u64,
+        last_label_present: false,
+        bug: 0u8,
+    }
+}
+
+impl verify.Sut<NumberingState, NumberingAct> for NumberingSut {
+    fn reset(mut sut: Self) {
+        sut.counters = anydoc.formats.docx.numbering.Counters.new()
+        sut.steps = 0u8
+        sut.last_level = 0u8
+        sut.last_value = 0u8
+        sut.last_was_restart = false
+        sut.last_prev = 0u8
+        sut.last_label_hash = 0u64
+        sut.last_label_present = false
+    }
+
+    fn apply(mut sut: Self, a: NumberingAct) fails { verify.Refused } {
+        match a {
+            NumberingAct.Next { level } => {
+                if sut.steps >= MAX_STEPS || level >= LEVELS { fail verify.Refused {} }
+                let (vals, inits, pend) = sut.counters.snapshot(1u64)
+                let lvl: u64 = level.to_u64()
+                let prev: u8 = vals[lvl].to_u8()
+                let was_restart: bool = !inits[lvl] || pend[lvl]
+                let (value, label) = sut.counters.next(1u64, lvl, sut.instance.clone())
+                sut.last_level = level
+                sut.last_value = value.to_u8()
+                sut.last_was_restart = was_restart
+                sut.last_prev = prev
+                match label {
+                    .Some(l) => {
+                        sut.last_label_hash = fnv_hash(l)
+                        sut.last_label_present = true
+                    },
+                    .None => {
+                        sut.last_label_hash = 0u64
+                        sut.last_label_present = false
+                    },
+                }
+                sut.steps = sut.steps + 1u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> NumberingState {
+        let (vals, inits, pend) = sut.counters.snapshot(1u64)
+        let values: [u8; 3] = [0u8; 3]
+        let initialized: [bool; 3] = [false; 3]
+        let restart_pending: [bool; 3] = [false; 3]
+        let i: u64 = 0u64
+        while i < 3u64 {
+            if i < vals.len() {
+                values[i] = vals[i].to_u8()
+                initialized[i] = inits[i]
+                restart_pending[i] = pend[i]
+            }
+            i = i + 1u64
+        }
+        let last_value: u8 = sut.last_value
+        let last_label_present: bool = sut.last_label_present
+        if sut.bug == 1u8 && sut.last_was_restart {
+            last_value = sut.last_prev + 1u8
+            values[sut.last_level] = last_value
+        } else if sut.bug == 2u8 && !sut.last_was_restart {
+            last_value = sut.last_prev
+            values[sut.last_level] = last_value
+        } else if sut.bug == 3u8 && sut.last_level == 0u8 {
+            restart_pending[1] = false
+        } else if sut.bug == 4u8 && sut.last_was_restart {
+            last_value = 0u8
+            values[sut.last_level] = 0u8
+        } else if sut.bug == 5u8 && sut.last_level > 0u8 {
+            last_label_present = false
+        }
+        NumberingState {
+            steps: sut.steps,
+            values,
+            initialized,
+            restart_pending,
+            last_level: sut.last_level,
+            last_value,
+            last_was_restart: sut.last_was_restart,
+            last_prev: sut.last_prev,
+            last_label_hash: sut.last_label_hash,
+            last_label_present,
+            ok: true,
+        }
+    }
+}

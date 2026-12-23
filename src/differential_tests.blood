@@ -51,7 +51,7 @@ test "differential: csv, epub and pdf OCR errors match Rust anydoc (ANYDOC_DIFF=
             let ref_bin: str = std.sys.Env.var("ANYDOC_REF_BIN") ?? "reference/anydoc/target/debug/examples/convert"
             let our_bin: str = std.sys.Env.var("ANYDOC_BLOOD_BIN") ?? "./anydoc"
             let failures: Vec<str> = []
-            let dirs: [str; 2] = ["csv", "epub"]
+            let dirs: [str; 8] = ["csv", "epub", "docx", "odt", "ods", "odp", "pptx", "xlsx"]
             for dir in dirs {
                 let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("reference/anydoc/tests/fixtures/${dir}")?
                 for e in entries {
@@ -60,6 +60,22 @@ test "differential: csv, epub and pdf OCR errors match Rust anydoc (ANYDOC_DIFF=
                     if !msg.is_empty() {
                         failures.push(msg)
                     }
+                }
+            }
+            let malformed_cases: [str; 7] = [
+                "corrupt-styles--skips.docx",
+                "empty--errors.docx",
+                "mismatched--recovers.docx",
+                "missing-styles--skips.docx",
+                "truncated--errors.docx",
+                "unclosed--recovers.docx",
+                "encrypted--errors.odt",
+            ]
+            for name in malformed_cases {
+                let path: str = "reference/anydoc/tests/fixtures/malformed/${name}"
+                let msg: str = compare_case("malformed/${name}", ref_bin, our_bin, path)
+                if !msg.is_empty() {
+                    failures.push(msg)
                 }
             }
             let pdf_cases: [str; 2] = ["handmade-mixed.pdf", "handmade-scanned.pdf"]

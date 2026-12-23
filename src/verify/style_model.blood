@@ -378,17 +378,17 @@ impl verify.Sut<StyleState, StyleAct> for StyleSut {
                         let acc: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta.empty()
                         if sut.bug == 1u8 {
                             for def_id in chain {
-                                acc = acc.merge(sut.defs[def_id].clone())
+                                acc = acc.merge(sut.defs[def_id])
                             }
                         } else if sut.bug == 3u8 {
                             if !chain.is_empty() {
-                                acc = acc.merge(sut.defs[chain[0]].clone())
+                                acc = acc.merge(sut.defs[chain[0]])
                             }
                         } else {
                             let i: u64 = chain.len()
                             while i > 0u64 {
                                 let def_id: u64 = chain[i - 1u64]
-                                acc = acc.merge(sut.defs[def_id].clone())
+                                acc = acc.merge(sut.defs[def_id])
                                 i = i - 1u64
                             }
                         }
@@ -407,7 +407,7 @@ impl verify.Sut<StyleState, StyleAct> for StyleSut {
         let italic: [u8; 3] = [0u8; 3]
         let i: u64 = 0u64
         while i < sut.len.to_u64() {
-            let d: anydoc.shared.delta.StyleDelta = sut.defs[i].clone()
+            let d: anydoc.shared.delta.StyleDelta = sut.defs[i]
             bold[i] = tri_code(d.bold)
             italic[i] = tri_code(d.italic)
             i = i + 1u64
