@@ -1,0 +1,44 @@
+namespace anydoc.shared.floatfmt_tests
+
+test "floatfmt: shortest matches Rust Display" {
+    let a: f64 = 3554.7000000000003
+    let b: f64 = 0.0000004
+    let c: f64 = 12.0
+    let d: f64 = 1.5
+    let e: f64 = 346289529.4918001
+    let f: f64 = 5649.5599999999995
+    assert anydoc.shared.floatfmt.shortest(a) == "3554.7000000000003"
+    assert anydoc.shared.floatfmt.shortest(b) == "0.0000004"
+    assert anydoc.shared.floatfmt.shortest(c) == "12"
+    assert anydoc.shared.floatfmt.shortest(d) == "1.5"
+    assert anydoc.shared.floatfmt.shortest(e) == "346289529.4918001"
+    assert anydoc.shared.floatfmt.shortest(f) == "5649.5599999999995"
+    let z: f64 = 0.0
+    assert anydoc.shared.floatfmt.shortest(z) == "0"
+}
+
+test "floatfmt: spreadsheet rounds to 15 significant digits" {
+    let a: f64 = 3554.7000000000003
+    let b: f64 = 5649.5599999999995
+    let c: f64 = 346289529.4918001
+    let d: f64 = 0.0000004
+    let e: f64 = 12.0
+    let f: f64 = 1.0
+    assert anydoc.shared.floatfmt.spreadsheet(a) == "3554.7"
+    assert anydoc.shared.floatfmt.spreadsheet(b) == "5649.56"
+    assert anydoc.shared.floatfmt.spreadsheet(c) == "346289529.4918"
+    assert anydoc.shared.floatfmt.spreadsheet(d) == "0.0000004"
+    assert anydoc.shared.floatfmt.spreadsheet(e) == "12"
+    assert anydoc.shared.floatfmt.spreadsheet(f) == "1"
+}
+
+test "floatfmt: time of day and durations" {
+    let t: f64 = 32694.184f64 / 86400.0f64
+    assert anydoc.shared.floatfmt.time_of_day(t) == "09:04:54"
+    let z: f64 = 0.0
+    assert anydoc.shared.floatfmt.time_of_day(z) == "00:00:00"
+    let days: f64 = (26.0f64 * 3600.0f64 + 30.0f64 * 60.0f64 + 15.0f64) / 86400.0f64
+    assert anydoc.shared.floatfmt.duration_days(days) == "26:30:15"
+    let neg: f64 = -0.5
+    assert anydoc.shared.floatfmt.duration_days(neg) == "-12:00:00"
+}

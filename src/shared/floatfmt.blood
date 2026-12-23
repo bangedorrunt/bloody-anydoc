@@ -1,0 +1,263 @@
+namespace anydoc.shared.floatfmt
+
+// Float formatting helpers matching Rust's `Display` for f64 (shortest
+// round-trip decimal, no exponent) and the spreadsheet 15-significant-digit
+// rounding used by anydoc.
+
+fn is_digit(c: u32) -> bool {
+    c >= 48u32 && c <= 57u32
+}
+
+fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(s)? } catch { _ => fallback }
+}
+
+/// Expand a shortest-round-trip `show` string (which may use exponent
+/// notation and a trailing `.0`) into Rust `Display` decimal notation.
+fn expand_decimal(raw: str) -> str {
+    let s: str = raw.clone()
+    let negative: bool = s.starts_with("-")
+    if negative {
+        let v: view str = s[1u64..]
+        let tmp: str = v.to_owned()
+        s = tmp
+    }
+    let exp: i64 = 0i64
+    let mantissa: str = s.clone()
+    let epos: Option<u64> = try { .Some(s.find("e")?) } catch { NotFound => .None }
+    let epos2: Option<u64> = match epos {
+        .Some(p) => .Some(p),
+        .None => try { .Some(s.find("E")?) } catch { NotFound => .None },
+    }
+    match epos2 {
+        .Some(p) => {
+            let mv: view str = s[0u64..p]
+            let mv_owned: str = mv.to_owned()
+            let ev: view str = s[p + 1u64..]
+            let ev_owned: str = ev.to_owned()
+            mantissa = mv_owned
+            exp = parse_i64_or(ev_owned, 0i64)
+        },
+        .None => {},
+    }
+    let dot: Option<u64> = try { .Some(mantissa.find(".")?) } catch { NotFound => .None }
+    let int_part: str = match dot {
+        .Some(p) => {
+            let iv: view str = mantissa[0u64..p]
+            iv.to_owned()
+        },
+        .None => mantissa.clone(),
+    }
+    let frac_part: str = match dot {
+        .Some(p) => {
+            let fv: view str = mantissa[p + 1u64..]
+            fv.to_owned()
+        },
+        .None => "",
+    }
+    let digits: str = int_part.clone()
+    digits.push(frac_part)
+    let all_zero: bool = true
+    for ch in digits.chars() {
+        if ch.to_u64().to_u32() != 48u32 {
+            all_zero = false
+            break
+        }
+    }
+    if all_zero {
+        if negative { return "-0" }
+        return "0"
+    }
+    let dec_pos: i64 = int_part.len().to_i64() + exp
+    // Strip leading zeros from digits, adjusting the decimal position.
+    let start: u64 = 0u64
+    while start < digits.len() && digits.byte(start) == 48u8 {
+        start = start + 1u64
+        dec_pos = dec_pos - 1i64
+    }
+    let dv: view str = digits[start..]
+    let d: str = dv.to_owned()
+    // Strip trailing zeros.
+    while d.len() > 1u64 && d.byte(d.len() - 1u64) == 48u8 {
+        let tv: view str = d[0u64..d.len() - 1u64]
+        let tmp: str = tv.to_owned()
+        d = tmp
+    }
+    let out: str = ""
+    if negative {
+        out.push("-")
+    }
+    if dec_pos <= 0i64 {
+        out.push("0.")
+        let z: i64 = -dec_pos
+        let k: i64 = 0i64
+        while k < z {
+            out.push("0")
+            k = k + 1i64
+        }
+        out.push(d)
+    } else if dec_pos >= d.len().to_i64() {
+        out.push(d)
+        let z: i64 = dec_pos - d.len().to_i64()
+        let k: i64 = 0i64
+        while k < z {
+            out.push("0")
+            k = k + 1i64
+        }
+    } else {
+        let pos: u64 = dec_pos.to_u64()
+        let iv: view str = d[0u64..pos]
+        let fv: view str = d[pos..]
+        out.push(iv)
+        out.push(".")
+        out.push(fv)
+    }
+    out
+}
+
+/// Rust `format!("{v}")` for a finite f64.
+pub fn shortest(v: f64) -> str {
+    let raw: str = std.text.show(v)
+    expand_decimal(raw)
+}
+
+/// Round a finite f64 to `sig` significant decimal digits and return the
+/// rounded value.
+fn round_significant(v: f64, sig: u64) -> f64 {
+    if v == 0.0f64 {
+        return v
+    }
+    let raw: str = std.text.show(v)
+    let s: str = raw.clone()
+    let negative: bool = s.starts_with("-")
+    if negative {
+        let vv: view str = s[1u64..]
+        let tmp: str = vv.to_owned()
+        s = tmp
+    }
+    let exp: i64 = 0i64
+    let mantissa: str = s.clone()
+    let epos: Option<u64> = try { .Some(s.find("e")?) } catch { NotFound => .None }
+    let epos2: Option<u64> = match epos {
+        .Some(p) => .Some(p),
+        .None => try { .Some(s.find("E")?) } catch { NotFound => .None },
+    }
+    match epos2 {
+        .Some(p) => {
+            let mv: view str = s[0u64..p]
+            let mv_owned: str = mv.to_owned()
+            let ev: view str = s[p + 1u64..]
+            let ev_owned: str = ev.to_owned()
+            mantissa = mv_owned
+            exp = parse_i64_or(ev_owned, 0i64)
+        },
+        .None => {},
+    }
+    let dot: Option<u64> = try { .Some(mantissa.find(".")?) } catch { NotFound => .None }
+    let int_part: str = match dot {
+        .Some(p) => {
+            let iv: view str = mantissa[0u64..p]
+            iv.to_owned()
+        },
+        .None => mantissa.clone(),
+    }
+    let frac_part: str = match dot {
+        .Some(p) => {
+            let fv: view str = mantissa[p + 1u64..]
+            fv.to_owned()
+        },
+        .None => "",
+    }
+    let digits: str = int_part.clone()
+    digits.push(frac_part)
+    let e10: i64 = exp + int_part.len().to_i64() - 1i64
+    let start: u64 = 0u64
+    while start < digits.len() && digits.byte(start) == 48u8 {
+        start = start + 1u64
+        e10 = e10 - 1i64
+    }
+    let dv: view str = digits[start..]
+    let d: str = dv.to_owned()
+    if d.len() <= sig {
+        return v
+    }
+    let keep: u64 = sig
+    let next: u8 = d.byte(keep)
+    let kept: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < keep {
+        kept.push(d.byte(i))
+        i = i + 1u64
+    }
+    if next >= 53u8 {
+        let j: i64 = keep.to_i64() - 1i64
+        let carry: bool = true
+        while j >= 0i64 && carry {
+            let idx: u64 = j.to_u64()
+            if kept[idx] == 57u8 {
+                kept[idx] = 48u8
+                j = j - 1i64
+            } else {
+                kept[idx] = kept[idx] + 1u8
+                carry = false
+            }
+        }
+        if carry {
+            let nk: Vec<u8> = [49u8]
+            for x in kept {
+                nk.push(x)
+            }
+            kept = nk
+            e10 = e10 + 1i64
+        }
+    }
+    // Strip trailing zeros.
+    while kept.len() > 1u64 && kept[kept.len() - 1u64] == 48u8 {
+        let _ = kept.pop() ?? 0u8
+    }
+    let out: str = ""
+    if negative {
+        out.push("-")
+    }
+    let k: u64 = 0u64
+    while k < kept.len() {
+        out.push(std.text.from_scalar(kept[k].to_u32()))
+        k = k + 1u64
+    }
+    out.push("e")
+    let exp_out: i64 = e10 - (kept.len().to_i64() - 1i64)
+    out.push("${exp_out}")
+    try { std.num.parse_f64(out)? } catch { _ => v }
+}
+
+/// Spreadsheet float formatting: round to 15 significant decimal digits,
+/// then shortest round-trip display.
+pub fn spreadsheet(v: f64) -> str {
+    let rounded: f64 = round_significant(v, 15u64)
+    shortest(rounded)
+}
+
+/// Render a time-of-day serial (a fraction of a day) as `hh:mm:ss`.
+pub fn time_of_day(days: f64) -> str {
+    let abs_days: f64 = if days < 0.0f64 { -days } else { days }
+    let total_secs: u64 = ((abs_days * 86400.0f64).round()).to_u64() % 86400u64
+    let h: u64 = total_secs / 3600u64
+    let m: u64 = (total_secs % 3600u64) / 60u64
+    let s: u64 = total_secs % 60u64
+    "${pad2(h)}:${pad2(m)}:${pad2(s)}"
+}
+
+/// Render an Excel duration (stored in days) as `[h]:mm:ss`.
+pub fn duration_days(days: f64) -> str {
+    let sign: str = if days < 0.0f64 { "-" } else { "" }
+    let abs_days: f64 = if days < 0.0f64 { -days } else { days }
+    let total_secs: u64 = ((abs_days * 86400.0f64).round()).to_u64()
+    let h: u64 = total_secs / 3600u64
+    let m: u64 = (total_secs % 3600u64) / 60u64
+    let s: u64 = total_secs % 60u64
+    "${sign}${h}:${pad2(m)}:${pad2(s)}"
+}
+
+pub fn pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
