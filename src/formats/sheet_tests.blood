@@ -717,34 +717,30 @@ test "sheet: a package that is not a workbook does not convert as one" {
     assert malformed
 }
 
-test "sheet: legacy xls and xlsb report unsupported" {
+test "sheet: legacy xls and xlsb malformed inputs report malformed" {
     let ole: Vec<u8> = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8, 0u8, 0u8]
     let res: Result<anydoc.model.Document, anydoc.error.ConvertError> =
         anydoc.formats.sheet.parse(ole)
-    let unsupported: bool = match res {
+    let malformed: bool = match res {
         .Err(e) => match e {
-            anydoc.error.ConvertError.Unsupported(msg) => {
-                msg == "legacy xls/xlsb parser is not ported yet"
-            },
+            anydoc.error.ConvertError.Malformed { .. } => true,
             _ => false,
         },
         .Ok(_) => false,
     }
-    assert unsupported
+    assert malformed
     let bytes: Vec<u8> = zip_of([
         ("xl/workbook.bin", [1u8, 2u8, 3u8]),
     ])?
     let res2: Result<anydoc.model.Document, anydoc.error.ConvertError> =
         anydoc.formats.sheet.parse(bytes)
-    let unsupported2: bool = match res2 {
+    let malformed2: bool = match res2 {
         .Err(e) => match e {
-            anydoc.error.ConvertError.Unsupported(msg) => {
-                msg == "legacy xls/xlsb parser is not ported yet"
-            },
+            anydoc.error.ConvertError.Malformed { .. } => true,
             _ => false,
         },
         .Ok(_) => false,
     }
-    assert unsupported2
+    assert malformed2
 }
 

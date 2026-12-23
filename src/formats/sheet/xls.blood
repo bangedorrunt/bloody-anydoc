@@ -1,0 +1,1687 @@
+namespace anydoc.formats.sheet.xls
+
+// In-house legacy Excel reader (.xls): OLE2 compound file holding a BIFF
+// record stream ([MS-XLS]). BIFF8 is the target; BIFF5/BIFF7 streams
+// degrade to their byte-string record layouts instead of erroring. Cell
+// values resolve their number format through the same engine and grid
+// assembly as the SpreadsheetML reader, so a workbook saved as .xls and as
+// .xlsx converts identically. Ported from `src/formats/sheet/xls.rs`.
+
+// Record types ([MS-XLS] 2.3.2), BIFF5-BIFF8 numbering.
+const BOF: u16 = 0x0809u16
+const EOF_REC: u16 = 0x000Au16
+const FILEPASS: u16 = 0x002Fu16
+const CODEPAGE: u16 = 0x0042u16
+const DATEMODE: u16 = 0x0022u16
+const BOUNDSHEET: u16 = 0x0085u16
+const SST: u16 = 0x00FCu16
+const CONTINUE: u16 = 0x003Cu16
+const FORMAT: u16 = 0x041Eu16
+const XF: u16 = 0x00E0u16
+const ROW: u16 = 0x0208u16
+const COLINFO: u16 = 0x007Du16
+const MERGEDCELLS: u16 = 0x00E5u16
+const LABELSST: u16 = 0x00FDu16
+const LABEL: u16 = 0x0204u16
+const RSTRING: u16 = 0x00D6u16
+const NUMBER: u16 = 0x0203u16
+const RK: u16 = 0x027Eu16
+const MULRK: u16 = 0x00BDu16
+const BOOLERR: u16 = 0x0205u16
+const FORMULA: u16 = 0x0006u16
+const STRING: u16 = 0x0207u16
+const MSODRAWING: u16 = 0x00ECu16
+const OBJ: u16 = 0x005Du16
+const TXO: u16 = 0x01B6u16
+
+/// BOF `dt` value for a worksheet (or dialog sheet) substream.
+const WORKSHEET_SUBSTREAM: u16 = 0x0010u16
+
+/// The BIFF8 grid is 256 columns; a larger column index is not a real cell.
+const MAX_COLS: u32 = 256u32
+
+/// A BIFF record header and body range within the stream.
+@derive(Copy, Eq)
+pub struct BiffRecord {
+    pub rec_type: u16
+    pub body_start: u64
+    pub body_len: u64
+    pub next: u64
+}
+
+/// The record at `pos`: type, payload range, and the position after it.
+/// `None` on a truncated header or payload.
+pub fn biff_record_at(data: [u8], pos: u64) -> Option<BiffRecord> {
+    if pos >= data.len() || data.len() - pos < 4u64 {
+        return .None
+    }
+    let rec_type: u16 = anydoc.shared.binary.get_u16(data, pos)?
+    let len: u64 = anydoc.shared.binary.get_u16(data, pos + 2u64)?.to_u64()
+    let body_at: u64 = pos + 4u64
+    if len > data.len() - body_at {
+        return .None
+    }
+    .Some(BiffRecord {
+        rec_type,
+        body_start: body_at,
+        body_len: len,
+        next: body_at + len,
+    })
+}
+
+/// State of the bounded BIFF record walk: substream nesting, record budget,
+/// CONTINUE continuation of SST/string records, and malformed/truncated
+/// handling. Exposed so the verification model drives the real walker.
+@derive(Copy, Eq)
+pub struct BiffWalkState {
+    pub pos: u64
+    pub depth: u32
+    pub prev_depth: u32
+    pub records: u64
+    pub done: bool
+    pub malformed: bool
+    pub malformed_kind: u8
+    pub limit: bool
+    pub last_type: u16
+    pub last_len: u64
+    pub continued: bool
+    pub sst_open: bool
+}
+
+pub fn biff_walk_init() -> BiffWalkState {
+    BiffWalkState {
+        pos: 0u64,
+        depth: 0u32,
+        prev_depth: 0u32,
+        records: 0u64,
+        done: false,
+        malformed: false,
+        malformed_kind: 0u8,
+        limit: false,
+        last_type: 0u16,
+        last_len: 0u64,
+        continued: false,
+        sst_open: false,
+    }
+}
+
+fn biff_continuable(rec_type: u16) -> bool {
+    rec_type == SST
+        || rec_type == LABEL
+        || rec_type == RSTRING
+        || rec_type == MSODRAWING
+        || rec_type == TXO
+        || rec_type == STRING
+}
+
+/// Advance the BIFF record walk by one record. Pure: the caller supplies the
+/// stream bytes and the current state. A truncated header or body marks the
+/// walk malformed; exceeding `max_records` marks it over budget; EOF at
+/// depth 1 ends the workbook globals substream.
+pub fn biff_walk_step(
+    data: [u8],
+    state: BiffWalkState,
+    max_records: u64,
+) -> BiffWalkState {
+    if state.done || state.malformed || state.limit {
+        return state
+    }
+    if state.pos >= data.len() {
+        return BiffWalkState { done: true, ..state }
+    }
+    if data.len() - state.pos < 4u64 {
+        return BiffWalkState {
+            malformed: true,
+            malformed_kind: 1u8,
+            prev_depth: state.depth,
+            ..state
+        }
+    }
+    let rec_type: u16 = anydoc.shared.binary.get_u16(data, state.pos) ?? 0u16
+    let len: u64 = (anydoc.shared.binary.get_u16(data, state.pos + 2u64) ?? 0u16).to_u64()
+    let body_at: u64 = state.pos + 4u64
+    if len > data.len() - body_at {
+        return BiffWalkState {
+            malformed: true,
+            malformed_kind: 2u8,
+            prev_depth: state.depth,
+            ..state
+        }
+    }
+    let records: u64 = state.records + 1u64
+    if records > max_records {
+        return BiffWalkState {
+            records,
+            limit: true,
+            prev_depth: state.depth,
+            ..state
+        }
+    }
+    let prev_depth: u32 = state.depth
+    let depth: u32 = state.depth
+    let done: bool = state.done
+    if rec_type == BOF {
+        depth = depth + 1u32
+    } else if rec_type == EOF_REC {
+        if depth == 1u32 {
+            done = true
+        } else if depth > 1u32 {
+            depth = depth - 1u32
+        }
+    }
+    let continued: bool = state.continued
+    let sst_open: bool = state.sst_open
+    if rec_type == CONTINUE && sst_open {
+        continued = true
+        sst_open = true
+    } else if biff_continuable(rec_type) {
+        continued = false
+        sst_open = true
+    } else {
+        continued = false
+        sst_open = false
+    }
+    BiffWalkState {
+        pos: body_at + len,
+        depth,
+        prev_depth,
+        records,
+        done,
+        malformed: state.malformed,
+        malformed_kind: state.malformed_kind,
+        limit: state.limit,
+        last_type: rec_type,
+        last_len: len,
+        continued,
+        sst_open,
+    }
+}
+
+/// The record at `pos` charging the stream-wide record budget.
+fn next_record(
+    data: [u8],
+    pos: u64,
+    mut records: u64,
+) -> Result<Option<BiffRecord>, anydoc.error.ConvertError> {
+    let rec_opt: Option<BiffRecord> = biff_record_at(data, pos)
+    let rec: BiffRecord = match rec_opt {
+        .Some(r) => r,
+        .None => return .Ok(.None),
+    }
+    records = records + 1u64
+    if records > anydoc.package.limits.MAX_RECORDS {
+        return .Err(anydoc.error.ConvertError.ResourceLimit {
+            limit: "max_records",
+            detail: "workbook stream exceeds ${anydoc.package.limits.MAX_RECORDS} records",
+        })
+    }
+    .Ok(.Some(rec))
+}
+
+/// The record body plus the bodies of the CONTINUE records that immediately
+/// follow it, and the position after them.
+fn continued(
+    data: [u8],
+    body_start: u64,
+    body_len: u64,
+    mut pos: u64,
+    mut records: u64,
+) -> Result<(Vec<(u64, u64)>, u64), anydoc.error.ConvertError> {
+    let segs: Vec<(u64, u64)> = [(body_start, body_len)]
+    let stop: bool = false
+    while !stop {
+        match next_record(data, pos, mut records)? {
+            .Some(rec) => {
+                if rec.rec_type != CONTINUE {
+                    records = records - 1u64
+                    stop = true
+                } else {
+                    segs.push((rec.body_start, rec.body_len))
+                    pos = rec.next
+                }
+            },
+            .None => stop = true,
+        }
+    }
+    .Ok((segs, pos))
+}
+
+/// Reader over a record's segments (base body plus CONTINUE bodies). Fixed
+/// fields never straddle a segment boundary, but may start exactly on one;
+/// only string character data crosses boundaries, and the string readers
+/// handle the repeated option-flags byte themselves.
+struct SegReader {
+    segs: Vec<(u64, u64)>
+    seg: u64
+    off: u64
+}
+
+fn seg_reader_new(move segs: Vec<(u64, u64)>) -> SegReader {
+    SegReader { segs, seg: 0u64, off: 0u64 }
+}
+
+fn seg_in_seg(r: SegReader) -> u64 {
+    if r.seg >= r.segs.len() {
+        return 0u64
+    }
+    let pair: (u64, u64) = r.segs[r.seg]
+    pair.1 - r.off
+}
+
+fn seg_normalize(mut r: SegReader) {
+    while r.seg < r.segs.len() && seg_in_seg(r) == 0u64 {
+        r.seg = r.seg + 1u64
+        r.off = 0u64
+    }
+}
+
+fn seg_next(mut r: SegReader) -> bool {
+    if r.seg + 1u64 < r.segs.len() {
+        r.seg = r.seg + 1u64
+        r.off = 0u64
+        true
+    } else {
+        false
+    }
+}
+
+/// `n` bytes from within one segment, as a (start, len) range in `data`.
+fn seg_bytes(mut r: SegReader, n: u64) -> Option<(u64, u64)> {
+    seg_normalize(mut r)
+    if r.seg >= r.segs.len() {
+        return .None
+    }
+    let pair: (u64, u64) = r.segs[r.seg]
+    if n > pair.1 - r.off {
+        return .None
+    }
+    let start: u64 = pair.0 + r.off
+    r.off = r.off + n
+    .Some((start, n))
+}
+
+fn seg_u8(data: [u8], mut r: SegReader) -> Option<u8> {
+    match seg_bytes(mut r, 1u64) {
+        .Some((start, _)) => .Some(data[start]),
+        .None => .None,
+    }
+}
+
+fn seg_u16(data: [u8], mut r: SegReader) -> Option<u16> {
+    match seg_bytes(mut r, 2u64) {
+        .Some((start, _)) => anydoc.shared.binary.get_u16(data, start),
+        .None => .None,
+    }
+}
+
+fn seg_u32(data: [u8], mut r: SegReader) -> Option<u32> {
+    match seg_bytes(mut r, 4u64) {
+        .Some((start, _)) => anydoc.shared.binary.get_u32(data, start),
+        .None => .None,
+    }
+}
+
+/// Skip `n` bytes across segment boundaries (non-character data carries no
+/// repeated flags byte).
+fn seg_skip(mut r: SegReader, n: u64) -> bool {
+    let rem: u64 = n
+    while rem > 0u64 {
+        seg_normalize(mut r)
+        let avail: u64 = seg_in_seg(r)
+        let step: u64 = if avail < rem { avail } else { rem }
+        if step == 0u64 {
+            return false
+        }
+        r.off = r.off + step
+        rem = rem - step
+    }
+    true
+}
+
+/// A BIFF8 Unicode string: XLUnicodeString, ShortXLUnicodeString (`short`),
+/// or XLUnicodeRichExtendedString (`rich`). Character data may continue
+/// into following segments; at every such boundary the option-flags byte is
+/// repeated and the encoding can switch between 8-bit compressed and 16-bit
+/// UTF-16, so it is re-read rather than carried over. Rich runs and
+/// phonetic data are skipped, matching the xlsx reader's handling of `rPh`.
+priv fn read_biff8_string(
+    data: [u8],
+    mut r: SegReader,
+    short: bool,
+    rich: bool,
+) -> Option<str> {
+    let cch: u64 = if short {
+        seg_u8(data, mut r)?.to_u64()
+    } else {
+        seg_u16(data, mut r)?.to_u64()
+    }
+    let flags: u8 = seg_u8(data, mut r)?
+    let wide: bool = flags & 0x01u8 != 0u8
+    let runs: u64 = if rich && flags & 0x08u8 != 0u8 {
+        seg_u16(data, mut r)?.to_u64()
+    } else {
+        0u64
+    }
+    let ext: u64 = if rich && flags & 0x04u8 != 0u8 {
+        seg_u32(data, mut r)?.to_u64()
+    } else {
+        0u64
+    }
+    let units: Vec<u16> = []
+    let remaining: u64 = cch
+    let wide_now: bool = wide
+    while remaining > 0u64 {
+        if seg_in_seg(r) == 0u64 {
+            if !seg_next(mut r) {
+                return .None
+            }
+            wide_now = seg_u8(data, mut r)? & 0x01u8 != 0u8
+        }
+        let unit: u64 = if wide_now { 2u64 } else { 1u64 }
+        let avail: u64 = seg_in_seg(r) / unit
+        let take: u64 = if avail < remaining { avail } else { remaining }
+        if take == 0u64 {
+            // A dangling half character: outside the format.
+            return .None
+        }
+        let (start, len) = seg_bytes(mut r, take * unit)?
+        if wide_now {
+            let got: Vec<u16> = anydoc.shared.binary.utf16le_units(data[start..start + len])
+            for u in got {
+                units.push(u)
+            }
+        } else {
+            let i: u64 = 0u64
+            while i < len {
+                units.push(data[start + i].to_u16())
+                i = i + 1u64
+            }
+        }
+        remaining = remaining - take
+    }
+    // A truncated trailer loses only the strings after this one; the reader
+    // then runs dry and the caller stops.
+    let _ = seg_skip(mut r, runs * 4u64)
+    let _ = seg_skip(mut r, ext)
+    .Some(std.utf16.utf16_to_utf8_lossy(units.view_of()))
+}
+
+/// A BIFF5/BIFF7 byte string (no flags byte), decoded per the workbook's
+/// CODEPAGE record.
+fn read_byte_string(
+    data: [u8],
+    mut r: SegReader,
+    short: bool,
+    encoding: u16,
+) -> Option<str> {
+    let cch: u64 = if short {
+        seg_u8(data, mut r)?.to_u64()
+    } else {
+        seg_u16(data, mut r)?.to_u64()
+    }
+    let bytes: Vec<u8> = []
+    let remaining: u64 = cch
+    while remaining > 0u64 {
+        seg_normalize(mut r)
+        let avail: u64 = seg_in_seg(r)
+        let take: u64 = if avail < remaining { avail } else { remaining }
+        if take == 0u64 {
+            return .None
+        }
+        let (start, len) = seg_bytes(mut r, take)?
+        let i: u64 = 0u64
+        while i < len {
+            bytes.push(data[start + i])
+            i = i + 1u64
+        }
+        remaining = remaining - take
+    }
+    .Some(decode_codepage(encoding, bytes))
+}
+
+/// ANSI code page from the CODEPAGE record, for BIFF5 byte strings (BIFF8
+/// strings carry their own encoding flag).
+fn codepage_encoding(cp: u16) -> u16 {
+    match cp {
+        874u16 => 874u16,
+        932u16 => 932u16,
+        936u16 => 936u16,
+        949u16 => 949u16,
+        950u16 => 950u16,
+        1250u16 => 1250u16,
+        1251u16 => 1251u16,
+        1253u16 => 1253u16,
+        1254u16 => 1254u16,
+        1255u16 => 1255u16,
+        1256u16 => 1256u16,
+        1257u16 => 1257u16,
+        1258u16 => 1258u16,
+        _ => 1252u16,
+    }
+}
+
+fn single_byte_table(cp: u16) -> [u16; 128] {
+    match cp {
+        874u16 => CP874,
+        1250u16 => CP1250,
+        1251u16 => CP1251,
+        1253u16 => CP1253,
+        1254u16 => CP1254,
+        1255u16 => CP1255,
+        1256u16 => CP1256,
+        1257u16 => CP1257,
+        1258u16 => CP1258,
+        _ => CP1252,
+    }
+}
+
+/// Decode a BIFF5/BIFF7 byte string in the workbook's code page. Single-byte
+/// code pages (874 and 1250-1258) map through their tables; the multi-byte
+/// East Asian code pages decode ASCII and Shift_JIS half-width katakana and
+/// replace unmapped bytes with U+FFFD.
+pub fn decode_codepage(cp: u16, bytes: Vec<u8>) -> str {
+    let out: str = ""
+    if cp == 932u16 || cp == 936u16 || cp == 949u16 || cp == 950u16 {
+        let i: u64 = 0u64
+        while i < bytes.len() {
+            let b: u8 = bytes[i]
+            if b < 0x80u8 {
+                out.push(std.text.from_scalar(b.to_u32()))
+                i = i + 1u64
+            } else if cp == 932u16 && b >= 0xA1u8 && b <= 0xDFu8 {
+                out.push(std.text.from_scalar(0xFF61u32 + (b - 0xA1u8).to_u32()))
+                i = i + 1u64
+            } else {
+                out.push("\u{fffd}")
+                i = i + 1u64
+            }
+        }
+        return out
+    }
+    let table: [u16; 128] = single_byte_table(cp)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            out.push(std.text.from_scalar(table[(b - 0x80u8).to_u64()].to_u32()))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+struct BoundSheet {
+    name: str
+    /// Absolute stream offset of the sheet substream's BOF record.
+    offset: u64
+    visible: bool
+}
+
+struct Globals {
+    biff8: bool
+    date1904: bool
+    encoding: u16
+    sst: Vec<str>
+    /// The XF table in record order; a cell's ixfe indexes it directly.
+    xfs: Vec<anydoc.formats.sheet.xlsx.CellFormat>
+    sheets: Vec<BoundSheet>
+}
+
+fn globals_format(g: Globals, ixfe: u16) -> anydoc.formats.sheet.xlsx.CellFormat {
+    let idx: u64 = ixfe.to_u64()
+    if idx < g.xfs.len() {
+        return g.xfs[idx].clone()
+    }
+    anydoc.formats.sheet.xlsx.CellFormat.General
+}
+
+fn globals_read_string(
+    g: Globals,
+    data: [u8],
+    mut r: SegReader,
+    short: bool,
+) -> Option<str> {
+    if g.biff8 {
+        read_biff8_string(data, mut r, short, false)
+    } else {
+        read_byte_string(data, mut r, short, g.encoding)
+    }
+}
+
+/// The workbook globals substream: SST, FORMAT/XF tables, sheet directory,
+/// date system, encryption marker.
+fn read_globals(
+    data: [u8],
+    mut records: u64,
+) -> Result<Globals, anydoc.error.ConvertError> {
+    let first_opt: Option<BiffRecord> = biff_record_at(data, 0u64)
+    let first: BiffRecord = match first_opt {
+        .Some(r) => r,
+        .None => return .Err(anydoc.error.malformed("empty workbook stream")),
+    }
+    if first.rec_type != BOF {
+        return .Err(anydoc.error.malformed("workbook stream does not start with a BOF record"))
+    }
+    let mut_globals: Globals = Globals {
+        biff8: anydoc.shared.binary.get_u16(data, first.body_start) == .Some(0x0600u16),
+        date1904: false,
+        encoding: 1252u16,
+        sst: [],
+        xfs: [],
+        sheets: [],
+    }
+    let formats: Map<u32, str> = Map.new<u32, str>()
+    let xf_ifmts: Vec<u16> = []
+    let depth: u64 = 1u64
+    let pos: u64 = first.next
+    let stop: bool = false
+    while !stop {
+        match next_record(data, pos, mut records)? {
+            .None => stop = true,
+            .Some(rec) => {
+                pos = rec.next
+                let rec_type: u16 = rec.rec_type
+                if rec_type == BOF {
+                    depth = depth + 1u64
+                } else if rec_type == EOF_REC {
+                    if depth == 1u64 {
+                        stop = true
+                    } else {
+                        depth = depth - 1u64
+                    }
+                } else if depth > 1u64 {
+                    // Nested substream records are ignored here.
+                } else if rec_type == FILEPASS {
+                    return .Err(anydoc.error.ConvertError.Encrypted)
+                } else if rec_type == CODEPAGE {
+                    match anydoc.shared.binary.get_u16(data, rec.body_start) {
+                        .Some(cp) => mut_globals.encoding = codepage_encoding(cp),
+                        .None => {},
+                    }
+                } else if rec_type == DATEMODE {
+                    mut_globals.date1904 =
+                        anydoc.shared.binary.get_u16(data, rec.body_start) == .Some(1u16)
+                } else if rec_type == BOUNDSHEET {
+                    match read_boundsheet(data, rec.body_start, rec.body_len, mut_globals) {
+                        .Some(sheet) => mut_globals.sheets.push(sheet),
+                        .None => {},
+                    }
+                } else if rec_type == FORMAT {
+                    match anydoc.shared.binary.get_u16(data, rec.body_start) {
+                        .Some(ifmt) => {
+                            let body_len: u64 = rec.body_len
+                            if body_len >= 2u64 {
+                                let segs: Vec<(u64, u64)> = [(rec.body_start + 2u64, body_len - 2u64)]
+                                let r: SegReader = seg_reader_new(move segs)
+                                match globals_read_string(mut_globals, data, mut r, !mut_globals.biff8) {
+                                    .Some(code) => formats.insert(ifmt.to_u32(), code),
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if rec_type == XF {
+                    if xf_ifmts.len() <= 65535u64 {
+                        match anydoc.shared.binary.get_u16(data, rec.body_start + 2u64) {
+                            .Some(ifmt) => xf_ifmts.push(ifmt),
+                            .None => {},
+                        }
+                    }
+                } else if rec_type == SST && mut_globals.biff8 {
+                    let (segs, after) = continued(
+                        data,
+                        rec.body_start,
+                        rec.body_len,
+                        mut pos,
+                        mut records,
+                    )?
+                    mut_globals.sst = read_sst(data, move segs)
+                    pos = after
+                }
+            },
+        }
+    }
+    // Resolved after the pass: FORMAT records are not ordered relative to
+    // the XFs that reference them.
+    let cache: Map<u16, anydoc.formats.sheet.xlsx.CellFormat> =
+        Map.new<u16, anydoc.formats.sheet.xlsx.CellFormat>()
+    let xfs: Vec<anydoc.formats.sheet.xlsx.CellFormat> = []
+    for ifmt in xf_ifmts {
+        match cache.lookup(ifmt) {
+            .Some(cf) => xfs.push(cf.clone()),
+            .None => {
+                let cf: anydoc.formats.sheet.xlsx.CellFormat =
+                    anydoc.formats.sheet.xlsx.resolve_format(ifmt.to_u32(), formats)
+                cache.insert(ifmt, cf.clone())
+                xfs.push(cf)
+            },
+        }
+    }
+    mut_globals.xfs = xfs
+    .Ok(mut_globals)
+}
+
+/// BOUNDSHEET: substream offset, hidden state, sheet type, name. Chart and
+/// macro sheets stay listed (their substreams fail the worksheet check and
+/// count as unreadable, matching the xlsx reader's treatment of their
+/// parts); VBA modules are not sheets in any container and are dropped.
+fn read_boundsheet(
+    data: [u8],
+    body_start: u64,
+    body_len: u64,
+    g: Globals,
+) -> Option<BoundSheet> {
+    let offset: u64 = anydoc.shared.binary.get_u32(data, body_start)?.to_u64()
+    if body_len < 6u64 {
+        return .None
+    }
+    let state: u8 = data[body_start + 4u64] & 0x03u8
+    if data[body_start + 5u64] == 0x06u8 {
+        return .None
+    }
+    let segs: Vec<(u64, u64)> = [(body_start + 6u64, body_len - 6u64)]
+    let r: SegReader = seg_reader_new(move segs)
+    let name: str = globals_read_string(g, data, mut r, true)?
+    .Some(BoundSheet {
+        name: anydoc.shared.text.clean_text(name),
+        offset,
+        visible: state == 0u8,
+    })
+}
+
+/// The shared string table (trap 1: strings routinely split across
+/// CONTINUE records, mid-character-data). A malformed tail keeps the
+/// entries read so far; LABELSST lookups past them log and stay empty.
+pub fn read_sst(data: [u8], move segs: Vec<(u64, u64)>) -> Vec<str> {
+    let r: SegReader = seg_reader_new(move segs)
+    let unique: u64 = match (seg_u32(data, mut r), seg_u32(data, mut r)) {
+        (.Some(_total), .Some(unique)) => unique.to_u64(),
+        _ => return [],
+    }
+    let out: Vec<str> = []
+    while out.len() < unique {
+        match read_biff8_string(data, mut r, false, true) {
+            .Some(text) => out.push(anydoc.shared.text.clean_text(text)),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// A cell record's leading (row, column, ixfe); `None` when the column is
+/// outside the grid the format defines.
+fn cell_ref(data: [u8], body_start: u64, body_len: u64) -> Option<(u32, u32, u16)> {
+    if body_len < 6u64 {
+        return .None
+    }
+    let row: u32 = anydoc.shared.binary.get_u16(data, body_start)?.to_u32()
+    let col: u32 = anydoc.shared.binary.get_u16(data, body_start + 2u64)?.to_u32()
+    let ixfe: u16 = anydoc.shared.binary.get_u16(data, body_start + 4u64)?
+    if col < MAX_COLS {
+        .Some((row, col, ixfe))
+    } else {
+        .None
+    }
+}
+
+fn get_f64(data: [u8], off: u64) -> Option<f64> {
+    if off >= data.len() || data.len() - off < 8u64 {
+        return .None
+    }
+    let lo: u64 = anydoc.shared.binary.get_u32(data, off)?.to_u64()
+    let hi: u64 = anydoc.shared.binary.get_u32(data, off + 4u64)?.to_u64()
+    .Some(std.f64.from_bits(lo | (hi << 32u64)))
+}
+
+/// What an OBJ needs from its shape: the cell the client anchor starts in,
+/// and whether the shape is hidden.
+@derive(Copy)
+struct Shape {
+    anchor: (u32, u32)
+    hidden: bool
+}
+
+/// The last shape in an MSODRAWING body. Containers are entered rather
+/// than skipped, so the scan stays linear whatever the nesting.
+fn last_shape(data: [u8]) -> Option<Shape> {
+    let sp_container: u16 = 0xF004u16
+    let opt: u16 = 0xF00Bu16
+    let client_anchor: u16 = 0xF010u16
+    // Group shape boolean properties: fHidden with its use bit.
+    let pid_group_shape: u16 = 0x03BFu16
+    let f_hidden: u32 = 0x00000002u32
+    let f_use_hidden: u32 = 0x00020000u32
+    let anchor: Option<(u32, u32)> = .None
+    let hidden: bool = false
+    let off: u64 = 0u64
+    let stop: bool = false
+    while !stop {
+        match anydoc.shared.officeart.record_at(data, off) {
+            .None => stop = true,
+            .Some(rec) => {
+                if rec.ver_inst & 0x000Fu16 == 0x000Fu16 {
+                    if rec.rec_type == sp_container {
+                        anchor = .None
+                        hidden = false
+                    }
+                    off = off + 8u64
+                } else {
+                    if rec.rec_type == client_anchor {
+                        let col_opt: Option<u16> =
+                            anydoc.shared.binary.get_u16(data, rec.body_start + 2u64)
+                        let row_opt: Option<u16> =
+                            anydoc.shared.binary.get_u16(data, rec.body_start + 6u64)
+                        match (col_opt, row_opt) {
+                            (.Some(col), .Some(row)) => {
+                                anchor = .Some((row.to_u32(), col.to_u32()))
+                            },
+                            _ => {},
+                        }
+                    } else if rec.rec_type == opt {
+                        let count: u64 = (rec.ver_inst >> 4u16).to_u64()
+                        let i: u64 = 0u64
+                        while i < count {
+                            let pid_opt: Option<u16> = anydoc.shared.binary.get_u16(
+                                data,
+                                rec.body_start + i * 6u64,
+                            )
+                            let op_opt: Option<u32> = anydoc.shared.binary.get_u32(
+                                data,
+                                rec.body_start + i * 6u64 + 2u64,
+                            )
+                            match (pid_opt, op_opt) {
+                                (.Some(pid), .Some(op)) => {
+                                    if pid & 0x3FFFu16 == pid_group_shape
+                                        && op & f_use_hidden != 0u32
+                                    {
+                                        hidden = op & f_hidden != 0u32
+                                    }
+                                },
+                                _ => break,
+                            }
+                            i = i + 1u64
+                        }
+                    }
+                    off = off + 8u64 + rec.body_len
+                }
+            },
+        }
+    }
+    match anchor {
+        .Some(at) => .Some(Shape { anchor: at, hidden }),
+        .None => .None,
+    }
+}
+
+/// The checked state of an OBJ record when its FtCmo names a checkbox and
+/// its FtCblsData carries a definite state (2 is mixed, which has no token).
+fn obj_checkbox(data: [u8], body_start: u64, body_len: u64) -> Option<bool> {
+    let ft_end: u16 = 0x0000u16
+    let ft_cmo: u16 = 0x0015u16
+    let ft_cbls_data: u16 = 0x0012u16
+    let ot_checkbox: u16 = 0x000Bu16
+    let off: u64 = 0u64
+    let is_checkbox: bool = false
+    let state: Option<u16> = .None
+    let stop: bool = false
+    while !stop {
+        let ft_opt: Option<u16> = anydoc.shared.binary.get_u16(data, body_start + off)
+        let cb_opt: Option<u16> = anydoc.shared.binary.get_u16(data, body_start + off + 2u64)
+        match (ft_opt, cb_opt) {
+            (.Some(ft), .Some(cb)) => {
+                if ft == ft_end {
+                    stop = true
+                } else {
+                    let cb_len: u64 = cb.to_u64()
+                    if off + 4u64 + cb_len > body_len {
+                        return .None
+                    }
+                    if ft == ft_cmo {
+                        is_checkbox = anydoc.shared.binary.get_u16(data, body_start + off + 4u64)
+                            == .Some(ot_checkbox)
+                    } else if ft == ft_cbls_data {
+                        state = anydoc.shared.binary.get_u16(data, body_start + off + 4u64)
+                    }
+                    off = off + 4u64 + cb_len
+                }
+            },
+            _ => stop = true,
+        }
+    }
+    match (is_checkbox, state) {
+        (true, .Some(0u16)) => .Some(false),
+        (true, .Some(1u16)) => .Some(true),
+        _ => .None,
+    }
+}
+
+/// The text of a TXO record: `cchText` characters spread over the CONTINUE
+/// records after it, each opening with its own encoding flag byte.
+fn txo_text(data: [u8], segs: Vec<(u64, u64)>) -> Option<str> {
+    if segs.is_empty() {
+        return .None
+    }
+    let first: (u64, u64) = segs[0]
+    let remaining: u64 = anydoc.shared.binary.get_u16(data, first.0 + 10u64)?.to_u64()
+    let units: Vec<u16> = []
+    let rem: u64 = remaining
+    let i: u64 = 1u64
+    while i < segs.len() && rem > 0u64 {
+        let seg: (u64, u64) = segs[i]
+        if seg.1 == 0u64 {
+            return .None
+        }
+        let flags: u8 = data[seg.0]
+        let chars_start: u64 = seg.0 + 1u64
+        let chars_len: u64 = seg.1 - 1u64
+        if flags & 0x01u8 != 0u8 {
+            let avail: u64 = chars_len / 2u64
+            let take: u64 = if avail < rem { avail } else { rem }
+            let got: Vec<u16> = anydoc.shared.binary.utf16le_units(
+                data[chars_start..chars_start + take * 2u64],
+            )
+            for u in got {
+                units.push(u)
+            }
+            rem = rem - take
+        } else {
+            let take: u64 = if chars_len < rem { chars_len } else { rem }
+            let j: u64 = 0u64
+            while j < take {
+                units.push(data[chars_start + j].to_u16())
+                j = j + 1u64
+            }
+            rem = rem - take
+        }
+        i = i + 1u64
+    }
+    .Some(std.utf16.utf16_to_utf8_lossy(units.view_of()))
+}
+
+/// Record only non-empty cell text, like the xlsx reader.
+fn put(mut out: anydoc.formats.sheet.xlsx.SheetContent, row: u32, col: u32, move text: str) {
+    if !text.is_empty() {
+        out.cells.insert(anydoc.formats.sheet.controls.cell_key(row, col), text)
+    }
+}
+
+/// A reader over `segs` with the first segment's leading `skip` bytes (the
+/// cell header before the string) removed.
+fn string_reader(segs: Vec<(u64, u64)>, skip: u64) -> Option<SegReader> {
+    if segs.is_empty() {
+        return .None
+    }
+    let first: (u64, u64) = segs[0]
+    if first.1 < skip {
+        return .None
+    }
+    let parts: Vec<(u64, u64)> = [(first.0 + skip, first.1 - skip)]
+    let i: u64 = 1u64
+    while i < segs.len() {
+        parts.push(segs[i])
+        i = i + 1u64
+    }
+    .Some(seg_reader_new(parts))
+}
+
+fn concat_segs(data: [u8], segs: Vec<(u64, u64)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for seg in segs {
+        let i: u64 = 0u64
+        while i < seg.1 {
+            out.push(data[seg.0 + i])
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+/// One worksheet substream into the shared `SheetContent` shape. `Ok(None)`
+/// means the substream is missing or not a worksheet (chart or macro
+/// sheets), which the caller counts as unreadable.
+fn read_sheet(
+    data: [u8],
+    globals: Globals,
+    offset: u64,
+    mut records: u64,
+) -> Result<Option<anydoc.formats.sheet.xlsx.SheetContent>, anydoc.error.ConvertError> {
+    let first_opt: Option<BiffRecord> = biff_record_at(data, offset)
+    let first: BiffRecord = match first_opt {
+        .Some(r) => r,
+        .None => return .Ok(.None),
+    }
+    if first.rec_type != BOF
+        || anydoc.shared.binary.get_u16(data, first.body_start + 2u64)
+            != .Some(WORKSHEET_SUBSTREAM)
+    {
+        return .Ok(.None)
+    }
+    let mut_out: anydoc.formats.sheet.xlsx.SheetContent =
+        anydoc.formats.sheet.xlsx.SheetContent {
+            cells: Map.new<u64, str>(),
+            checkboxes: Map.new<u64, Vec<anydoc.formats.sheet.controls.Checkbox>>(),
+            hidden_rows: Set.new<u32>(),
+            hidden_cols: [],
+            merges: [],
+        }
+    let depth: u64 = 1u64
+    // A FORMULA whose cached value is a string: (row, col, ixfe) waiting
+    // for the STRING record that carries the text.
+    let pending: Option<(u32, u32, u16)> = .None
+    // A drawing object's shape arrives in MSODRAWING ahead of its OBJ, and
+    // a checkbox's caption in the TXO after it.
+    let shape: Option<Shape> = .None
+    let last_checkbox: Option<(u32, u32)> = .None
+    let pos: u64 = first.next
+    let stop: bool = false
+    while !stop {
+        match next_record(data, pos, mut records)? {
+            .None => stop = true,
+            .Some(rec) => {
+                pos = rec.next
+                let rec_type: u16 = rec.rec_type
+                let body_start: u64 = rec.body_start
+                let body_len: u64 = rec.body_len
+                if rec_type == BOF {
+                    depth = depth + 1u64
+                } else if rec_type == EOF_REC {
+                    if depth == 1u64 {
+                        stop = true
+                    } else {
+                        depth = depth - 1u64
+                    }
+                } else if depth > 1u64 {
+                    // Nested substream records are ignored here.
+                } else if rec_type == ROW {
+                    if body_len > 12u64 && data[body_start + 12u64] & 0x20u8 != 0u8 {
+                        match anydoc.shared.binary.get_u16(data, body_start) {
+                            .Some(row) => mut_out.hidden_rows.insert(row.to_u32()),
+                            .None => {},
+                        }
+                    }
+                } else if rec_type == COLINFO {
+                    let first_opt2: Option<u16> =
+                        anydoc.shared.binary.get_u16(data, body_start)
+                    let last_opt: Option<u16> =
+                        anydoc.shared.binary.get_u16(data, body_start + 2u64)
+                    let flags_opt: Option<u16> =
+                        anydoc.shared.binary.get_u16(data, body_start + 8u64)
+                    match (first_opt2, last_opt, flags_opt) {
+                        (.Some(first_c), .Some(last_c), .Some(flags)) => {
+                            if flags & 0x01u16 != 0u16 && first_c <= last_c {
+                                let capped: u16 = if last_c > 255u16 { 255u16 } else { last_c }
+                                mut_out.hidden_cols.push((first_c.to_u32(), capped.to_u32()))
+                            }
+                        },
+                        _ => {},
+                    }
+                } else if rec_type == MERGEDCELLS {
+                    let declared: u64 = anydoc.shared.binary
+                        .get_u16(data, body_start)
+                        .unwrap_or(0u16)
+                        .to_u64()
+                    let avail: u64 = if body_len > 2u64 { (body_len - 2u64) / 8u64 } else { 0u64 }
+                    let count: u64 = if declared < avail { declared } else { avail }
+                    let i: u64 = 0u64
+                    while i < count {
+                        let at: u64 = body_start + 2u64 + i * 8u64
+                        let r1_opt: Option<u16> = anydoc.shared.binary.get_u16(data, at)
+                        let r2_opt: Option<u16> = anydoc.shared.binary.get_u16(data, at + 2u64)
+                        let c1_opt: Option<u16> = anydoc.shared.binary.get_u16(data, at + 4u64)
+                        let c2_opt: Option<u16> = anydoc.shared.binary.get_u16(data, at + 6u64)
+                        match (r1_opt, r2_opt, c1_opt, c2_opt) {
+                            (.Some(r1), .Some(r2), .Some(c1), .Some(c2)) => {
+                                let rlo: u32 = if r1 < r2 { r1.to_u32() } else { r2.to_u32() }
+                                let rhi: u32 = if r1 > r2 { r1.to_u32() } else { r2.to_u32() }
+                                let clo: u32 = if c1 < c2 { c1.to_u32() } else { c2.to_u32() }
+                                let chi: u32 = if c1 > c2 { c1.to_u32() } else { c2.to_u32() }
+                                if clo >= MAX_COLS || (rlo == rhi && clo == chi) {
+                                    // out of grid or single cell
+                                } else {
+                                    let chi_capped: u32 = if chi > 255u32 { 255u32 } else { chi }
+                                    mut_out.merges.push((rlo, clo, rhi, chi_capped))
+                                }
+                            },
+                            _ => break,
+                        }
+                        i = i + 1u64
+                    }
+                } else if rec_type == LABELSST {
+                    match cell_ref(data, body_start, body_len) {
+                        .Some((row, col, ixfe)) => {
+                            match anydoc.shared.binary.get_u32(data, body_start + 6u64) {
+                                .Some(isst) => {
+                                    match globals.sst.get_view(isst.to_u64()) {
+                                        .Some(text) => {
+                                            let fmt: anydoc.formats.sheet.xlsx.CellFormat =
+                                                globals_format(globals, ixfe)
+                                            put(
+                                                mut mut_out,
+                                                row,
+                                                col,
+                                                anydoc.formats.sheet.xlsx.format_as_text(
+                                                    fmt,
+                                                    text.to_owned(),
+                                                ),
+                                            )
+                                        },
+                                        .None => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if rec_type == LABEL || rec_type == RSTRING {
+                    let (segs, after) = continued(
+                        data,
+                        body_start,
+                        body_len,
+                        mut pos,
+                        mut records,
+                    )?
+                    pos = after
+                    match cell_ref(data, body_start, body_len) {
+                        .Some((row, col, ixfe)) => {
+                            match string_reader(segs, 6u64) {
+                                .Some(r) => {
+                                    match globals_read_string(globals, data, mut r, false) {
+                                        .Some(text) => {
+                                            let fmt: anydoc.formats.sheet.xlsx.CellFormat =
+                                                globals_format(globals, ixfe)
+                                            let cleaned: str =
+                                                anydoc.shared.text.clean_text(text)
+                                            put(
+                                                mut mut_out,
+                                                row,
+                                                col,
+                                                anydoc.formats.sheet.xlsx.format_as_text(
+                                                    fmt,
+                                                    cleaned,
+                                                ),
+                                            )
+                                        },
+                                        .None => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if rec_type == NUMBER {
+                    match cell_ref(data, body_start, body_len) {
+                        .Some((row, col, ixfe)) => {
+                            match get_f64(data, body_start + 6u64) {
+                                .Some(n) => {
+                                    let fmt: anydoc.formats.sheet.xlsx.CellFormat =
+                                        globals_format(globals, ixfe)
+                                    put(
+                                        mut mut_out,
+                                        row,
+                                        col,
+                                        anydoc.formats.sheet.xlsx.render_number(
+                                            fmt,
+                                            n,
+                                            globals.date1904,
+                                        ),
+                                    )
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if rec_type == RK {
+                    match cell_ref(data, body_start, body_len) {
+                        .Some((row, col, ixfe)) => {
+                            match anydoc.shared.binary.get_u32(data, body_start + 6u64) {
+                                .Some(rk) => {
+                                    let n: f64 = anydoc.formats.sheet.rk_number(rk)
+                                    let fmt: anydoc.formats.sheet.xlsx.CellFormat =
+                                        globals_format(globals, ixfe)
+                                    put(
+                                        mut mut_out,
+                                        row,
+                                        col,
+                                        anydoc.formats.sheet.xlsx.render_number(
+                                            fmt,
+                                            n,
+                                            globals.date1904,
+                                        ),
+                                    )
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if rec_type == MULRK {
+                    let row_opt: Option<u16> = anydoc.shared.binary.get_u16(data, body_start)
+                    let col_first_opt: Option<u16> =
+                        anydoc.shared.binary.get_u16(data, body_start + 2u64)
+                    match (row_opt, col_first_opt) {
+                        (.Some(row), .Some(col_first)) => {
+                            let pairs: u64 = if body_len > 6u64 {
+                                (body_len - 6u64) / 6u64
+                            } else {
+                                0u64
+                            }
+                            let i: u64 = 0u64
+                            while i < pairs {
+                                let ixfe_opt: Option<u16> = anydoc.shared.binary.get_u16(
+                                    data,
+                                    body_start + 4u64 + i * 6u64,
+                                )
+                                let rk_opt: Option<u32> = anydoc.shared.binary.get_u32(
+                                    data,
+                                    body_start + 6u64 + i * 6u64,
+                                )
+                                match (ixfe_opt, rk_opt) {
+                                    (.Some(ixfe), .Some(rk)) => {
+                                        let col: u32 = col_first.to_u32() + i.to_u32()
+                                        if col >= MAX_COLS {
+                                            break
+                                        }
+                                        let n: f64 = anydoc.formats.sheet.rk_number(rk)
+                                        let fmt: anydoc.formats.sheet.xlsx.CellFormat =
+                                            globals_format(globals, ixfe)
+                                        let text: str =
+                                            anydoc.formats.sheet.xlsx.render_number(
+                                                fmt,
+                                                n,
+                                                globals.date1904,
+                                            )
+                                        put(mut mut_out, row.to_u32(), col, text)
+                                    },
+                                    _ => break,
+                                }
+                                i = i + 1u64
+                            }
+                        },
+                        _ => {},
+                    }
+                } else if rec_type == BOOLERR {
+                    match cell_ref(data, body_start, body_len) {
+                        .Some((row, col, _ixfe)) => {
+                            if body_len > 7u64 {
+                                let value: u8 = data[body_start + 6u64]
+                                let is_err: u8 = data[body_start + 7u64]
+                                let text_opt: Option<str> = if is_err == 0u8 {
+                                    if value == 0u8 {
+                                        .Some("FALSE")
+                                    } else {
+                                        .Some("TRUE")
+                                    }
+                                } else {
+                                    anydoc.formats.sheet.error_literal(value)
+                                }
+                                match text_opt {
+                                    .Some(text) => put(
+                                        mut mut_out,
+                                        row,
+                                        col,
+                                        text.clone(),
+                                    ),
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if rec_type == FORMULA {
+                    match cell_ref(data, body_start, body_len) {
+                        .Some((row, col, ixfe)) => {
+                            if body_len >= 14u64 {
+                                let v0: u8 = data[body_start + 6u64]
+                                let v2: u8 = data[body_start + 8u64]
+                                let v6: u8 = data[body_start + 12u64]
+                                let v7: u8 = data[body_start + 13u64]
+                                if v6 == 0xFFu8 && v7 == 0xFFu8 {
+                                    if v0 == 0x00u8 {
+                                        pending = .Some((row, col, ixfe))
+                                    } else if v0 == 0x01u8 {
+                                        let text: str = if v2 == 0u8 { "FALSE" } else { "TRUE" }
+                                        put(mut mut_out, row, col, text.clone())
+                                    } else if v0 == 0x02u8 {
+                                        match anydoc.formats.sheet.error_literal(v2) {
+                                            .Some(text) => put(
+                                                mut mut_out,
+                                                row,
+                                                col,
+                                                text.clone(),
+                                            ),
+                                            .None => {},
+                                        }
+                                    }
+                                } else {
+                                    match get_f64(data, body_start + 6u64) {
+                                        .Some(n) => {
+                                            let fmt: anydoc.formats.sheet.xlsx.CellFormat =
+                                                globals_format(globals, ixfe)
+                                            let text: str =
+                                                anydoc.formats.sheet.xlsx.render_number(
+                                                    fmt,
+                                                    n,
+                                                    globals.date1904,
+                                                )
+                                            put(mut mut_out, row, col, text)
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if rec_type == MSODRAWING && globals.biff8 {
+                    let (segs, after) = continued(
+                        data,
+                        body_start,
+                        body_len,
+                        mut pos,
+                        mut records,
+                    )?
+                    pos = after
+                    if segs.len() == 1u64 {
+                        let seg: (u64, u64) = segs[0]
+                        shape = last_shape(data[seg.0..seg.0 + seg.1])
+                    } else {
+                        let joined: Vec<u8> = concat_segs(data, segs)
+                        shape = last_shape(joined.view_of())
+                    }
+                    last_checkbox = .None
+                } else if rec_type == OBJ && globals.biff8 {
+                    last_checkbox = .None
+                    match obj_checkbox(data, body_start, body_len) {
+                        .Some(checked) => {
+                            match shape {
+                                .Some(sh) => {
+                                    shape = .None
+                                    if !sh.hidden && sh.anchor.1 < MAX_COLS {
+                                        let at: (u32, u32) = sh.anchor
+                                        let key: u64 =
+                                            anydoc.formats.sheet.controls.cell_key(at.0, at.1)
+                                        let cb: anydoc.formats.sheet.controls.Checkbox =
+                                            anydoc.formats.sheet.controls.Checkbox {
+                                                checked,
+                                                caption: "",
+                                            }
+                                        match mut_out.checkboxes.lookup(key) {
+                                            .Some(v) => {
+                                                v.push(cb)
+                                                mut_out.checkboxes.insert(key, v)
+                                            },
+                                            .None => {
+                                                mut_out.checkboxes.insert(key, [cb])
+                                            },
+                                        }
+                                        last_checkbox = .Some(at)
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if rec_type == TXO {
+                    let (segs, after) = continued(
+                        data,
+                        body_start,
+                        body_len,
+                        mut pos,
+                        mut records,
+                    )?
+                    pos = after
+                    match last_checkbox {
+                        .Some(at) => {
+                            last_checkbox = .None
+                            match txo_text(data, segs) {
+                                .Some(caption) => {
+                                    let key: u64 =
+                                        anydoc.formats.sheet.controls.cell_key(at.0, at.1)
+                                    match mut_out.checkboxes.lookup(key) {
+                                        .Some(v) => {
+                                            if !v.is_empty() {
+                                                let last: u64 = v.len() - 1u64
+                                                let cleaned: str =
+                                                    anydoc.shared.text.clean_text(caption)
+                                                v[last].caption = cleaned
+                                                mut_out.checkboxes.insert(key, v)
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if rec_type == STRING {
+                    let (segs, after) = continued(
+                        data,
+                        body_start,
+                        body_len,
+                        mut pos,
+                        mut records,
+                    )?
+                    pos = after
+                    match pending {
+                        .Some((row, col, ixfe)) => {
+                            pending = .None
+                            match string_reader(segs, 0u64) {
+                                .Some(r) => {
+                                    match globals_read_string(globals, data, mut r, false) {
+                                        .Some(text) => {
+                                            let fmt: anydoc.formats.sheet.xlsx.CellFormat =
+                                                globals_format(globals, ixfe)
+                                            let cleaned: str =
+                                                anydoc.shared.text.clean_text(text)
+                                            put(
+                                                mut mut_out,
+                                                row,
+                                                col,
+                                                anydoc.formats.sheet.xlsx.format_as_text(
+                                                    fmt,
+                                                    cleaned,
+                                                ),
+                                            )
+                                        },
+                                        .None => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    .Ok(.Some(mut_out))
+}
+
+/// The BIFF stream: `Workbook` (BIFF8) or `Book` (older BIFF), matched
+/// case-insensitively like detection because producers vary.
+fn workbook_stream(
+    ole: anydoc.shared.binary.CompoundFile,
+) -> Result<Vec<u8>, anydoc.error.ConvertError> {
+    let names: Vec<str> = ole.root_children()
+    let chosen: Option<str> = .None
+    for name in names {
+        let lower: str = std.text.ascii_lower_str(name)
+        if lower == "workbook" || lower == "book" {
+            chosen = .Some(name.clone())
+            break
+        }
+    }
+    match chosen {
+        .Some(name) => anydoc.shared.binary.read_ole_stream(ole, name),
+        .None => .Err(anydoc.error.ConvertError.MissingPart { part: "Workbook" }),
+    }
+}
+
+/// Render a numeric cell through the shared xlsx engine (parity helper).
+pub fn render_number(
+    fmt: anydoc.formats.sheet.xlsx.CellFormat,
+    n: f64,
+    date1904: bool,
+) -> str {
+    anydoc.formats.sheet.xlsx.render_number(fmt, n, date1904)
+}
+
+/// Apply a text section through the shared xlsx engine (parity helper).
+pub fn format_as_text(
+    fmt: anydoc.formats.sheet.xlsx.CellFormat,
+    text: str,
+) -> str {
+    anydoc.formats.sheet.xlsx.format_as_text(fmt, text)
+}
+
+pub fn parse(move bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let ole: anydoc.shared.binary.CompoundFile =
+        match anydoc.shared.binary.CompoundFile.open(bytes) {
+            .Ok(o) => o,
+            .Err(e) => {
+                return .Err(anydoc.error.malformed("not an OLE2 compound file: ${e}"))
+            },
+        }
+    let data: Vec<u8> = workbook_stream(ole)?
+    let records: u64 = 0u64
+    let globals: Globals = read_globals(data.view_of(), mut records)?
+    let visible: Vec<BoundSheet> = []
+    for sheet in globals.sheets {
+        if sheet.visible {
+            visible.push(sheet.clone())
+        }
+    }
+    let multi_sheet: bool = visible.len() > 1u64
+    let doc: anydoc.model.Document =
+        anydoc.model.Document { blocks: [], notes: [], assets: [] }
+    let failed: u64 = 0u64
+    // One budget for the workbook, so sheets cannot multiply the cap.
+    let slots: u64 = 0u64
+    for sheet in visible {
+        match read_sheet(data.view_of(), globals, sheet.offset, mut records)? {
+            .Some(content) => {
+                match anydoc.formats.sheet.xlsx.build_table(mut content, mut slots)? {
+                    .Some(table) => {
+                        if multi_sheet {
+                            doc.blocks.push(anydoc.model.Block.heading(
+                                2u8,
+                                [anydoc.model.Inline.plain(sheet.name)],
+                            ))
+                        }
+                        doc.blocks.push(anydoc.model.Block.Table(table))
+                    },
+                    .None => {},
+                }
+            },
+            .None => {
+                failed = failed + 1u64
+            },
+        }
+    }
+    if !visible.is_empty() && failed == visible.len() {
+        return .Err(anydoc.error.malformed("no sheet in the workbook could be read"))
+    }
+    .Ok(doc)
+}
+
+// Single-byte code page tables (0x80..0xFF), matching encoding_rs.
+const CP874: [u16; 128] = [
+8364u16, 129u16, 130u16, 131u16, 132u16, 8230u16, 134u16, 135u16, 
+136u16, 137u16, 138u16, 139u16, 140u16, 141u16, 142u16, 143u16, 
+144u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 
+152u16, 153u16, 154u16, 155u16, 156u16, 157u16, 158u16, 159u16, 
+160u16, 3585u16, 3586u16, 3587u16, 3588u16, 3589u16, 3590u16, 3591u16, 
+3592u16, 3593u16, 3594u16, 3595u16, 3596u16, 3597u16, 3598u16, 3599u16, 
+3600u16, 3601u16, 3602u16, 3603u16, 3604u16, 3605u16, 3606u16, 3607u16, 
+3608u16, 3609u16, 3610u16, 3611u16, 3612u16, 3613u16, 3614u16, 3615u16, 
+3616u16, 3617u16, 3618u16, 3619u16, 3620u16, 3621u16, 3622u16, 3623u16, 
+3624u16, 3625u16, 3626u16, 3627u16, 3628u16, 3629u16, 3630u16, 3631u16, 
+3632u16, 3633u16, 3634u16, 3635u16, 3636u16, 3637u16, 3638u16, 3639u16, 
+3640u16, 3641u16, 3642u16, 65533u16, 65533u16, 65533u16, 65533u16, 3647u16, 
+3648u16, 3649u16, 3650u16, 3651u16, 3652u16, 3653u16, 3654u16, 3655u16, 
+3656u16, 3657u16, 3658u16, 3659u16, 3660u16, 3661u16, 3662u16, 3663u16, 
+3664u16, 3665u16, 3666u16, 3667u16, 3668u16, 3669u16, 3670u16, 3671u16, 
+3672u16, 3673u16, 3674u16, 3675u16, 65533u16, 65533u16, 65533u16, 65533u16, 
+];
+
+const CP1250: [u16; 128] = [
+8364u16, 129u16, 8218u16, 131u16, 8222u16, 8230u16, 8224u16, 8225u16, 
+136u16, 8240u16, 352u16, 8249u16, 346u16, 356u16, 381u16, 377u16, 
+144u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 
+152u16, 8482u16, 353u16, 8250u16, 347u16, 357u16, 382u16, 378u16, 
+160u16, 711u16, 728u16, 321u16, 164u16, 260u16, 166u16, 167u16, 
+168u16, 169u16, 350u16, 171u16, 172u16, 173u16, 174u16, 379u16, 
+176u16, 177u16, 731u16, 322u16, 180u16, 181u16, 182u16, 183u16, 
+184u16, 261u16, 351u16, 187u16, 317u16, 733u16, 318u16, 380u16, 
+340u16, 193u16, 194u16, 258u16, 196u16, 313u16, 262u16, 199u16, 
+268u16, 201u16, 280u16, 203u16, 282u16, 205u16, 206u16, 270u16, 
+272u16, 323u16, 327u16, 211u16, 212u16, 336u16, 214u16, 215u16, 
+344u16, 366u16, 218u16, 368u16, 220u16, 221u16, 354u16, 223u16, 
+341u16, 225u16, 226u16, 259u16, 228u16, 314u16, 263u16, 231u16, 
+269u16, 233u16, 281u16, 235u16, 283u16, 237u16, 238u16, 271u16, 
+273u16, 324u16, 328u16, 243u16, 244u16, 337u16, 246u16, 247u16, 
+345u16, 367u16, 250u16, 369u16, 252u16, 253u16, 355u16, 729u16, 
+];
+
+const CP1251: [u16; 128] = [
+1026u16, 1027u16, 8218u16, 1107u16, 8222u16, 8230u16, 8224u16, 8225u16, 
+8364u16, 8240u16, 1033u16, 8249u16, 1034u16, 1036u16, 1035u16, 1039u16, 
+1106u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 
+152u16, 8482u16, 1113u16, 8250u16, 1114u16, 1116u16, 1115u16, 1119u16, 
+160u16, 1038u16, 1118u16, 1032u16, 164u16, 1168u16, 166u16, 167u16, 
+1025u16, 169u16, 1028u16, 171u16, 172u16, 173u16, 174u16, 1031u16, 
+176u16, 177u16, 1030u16, 1110u16, 1169u16, 181u16, 182u16, 183u16, 
+1105u16, 8470u16, 1108u16, 187u16, 1112u16, 1029u16, 1109u16, 1111u16, 
+1040u16, 1041u16, 1042u16, 1043u16, 1044u16, 1045u16, 1046u16, 1047u16, 
+1048u16, 1049u16, 1050u16, 1051u16, 1052u16, 1053u16, 1054u16, 1055u16, 
+1056u16, 1057u16, 1058u16, 1059u16, 1060u16, 1061u16, 1062u16, 1063u16, 
+1064u16, 1065u16, 1066u16, 1067u16, 1068u16, 1069u16, 1070u16, 1071u16, 
+1072u16, 1073u16, 1074u16, 1075u16, 1076u16, 1077u16, 1078u16, 1079u16, 
+1080u16, 1081u16, 1082u16, 1083u16, 1084u16, 1085u16, 1086u16, 1087u16, 
+1088u16, 1089u16, 1090u16, 1091u16, 1092u16, 1093u16, 1094u16, 1095u16, 
+1096u16, 1097u16, 1098u16, 1099u16, 1100u16, 1101u16, 1102u16, 1103u16, 
+];
+
+const CP1252: [u16; 128] = [
+8364u16, 129u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 
+710u16, 8240u16, 352u16, 8249u16, 338u16, 141u16, 381u16, 143u16, 
+144u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 
+732u16, 8482u16, 353u16, 8250u16, 339u16, 157u16, 382u16, 376u16, 
+160u16, 161u16, 162u16, 163u16, 164u16, 165u16, 166u16, 167u16, 
+168u16, 169u16, 170u16, 171u16, 172u16, 173u16, 174u16, 175u16, 
+176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 
+184u16, 185u16, 186u16, 187u16, 188u16, 189u16, 190u16, 191u16, 
+192u16, 193u16, 194u16, 195u16, 196u16, 197u16, 198u16, 199u16, 
+200u16, 201u16, 202u16, 203u16, 204u16, 205u16, 206u16, 207u16, 
+208u16, 209u16, 210u16, 211u16, 212u16, 213u16, 214u16, 215u16, 
+216u16, 217u16, 218u16, 219u16, 220u16, 221u16, 222u16, 223u16, 
+224u16, 225u16, 226u16, 227u16, 228u16, 229u16, 230u16, 231u16, 
+232u16, 233u16, 234u16, 235u16, 236u16, 237u16, 238u16, 239u16, 
+240u16, 241u16, 242u16, 243u16, 244u16, 245u16, 246u16, 247u16, 
+248u16, 249u16, 250u16, 251u16, 252u16, 253u16, 254u16, 255u16, 
+];
+
+const CP1253: [u16; 128] = [
+8364u16, 129u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 
+136u16, 8240u16, 138u16, 8249u16, 140u16, 141u16, 142u16, 143u16, 
+144u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 
+152u16, 8482u16, 154u16, 8250u16, 156u16, 157u16, 158u16, 159u16, 
+160u16, 901u16, 902u16, 163u16, 164u16, 165u16, 166u16, 167u16, 
+168u16, 169u16, 65533u16, 171u16, 172u16, 173u16, 174u16, 8213u16, 
+176u16, 177u16, 178u16, 179u16, 900u16, 181u16, 182u16, 183u16, 
+904u16, 905u16, 906u16, 187u16, 908u16, 189u16, 910u16, 911u16, 
+912u16, 913u16, 914u16, 915u16, 916u16, 917u16, 918u16, 919u16, 
+920u16, 921u16, 922u16, 923u16, 924u16, 925u16, 926u16, 927u16, 
+928u16, 929u16, 65533u16, 931u16, 932u16, 933u16, 934u16, 935u16, 
+936u16, 937u16, 938u16, 939u16, 940u16, 941u16, 942u16, 943u16, 
+944u16, 945u16, 946u16, 947u16, 948u16, 949u16, 950u16, 951u16, 
+952u16, 953u16, 954u16, 955u16, 956u16, 957u16, 958u16, 959u16, 
+960u16, 961u16, 962u16, 963u16, 964u16, 965u16, 966u16, 967u16, 
+968u16, 969u16, 970u16, 971u16, 972u16, 973u16, 974u16, 65533u16, 
+];
+
+const CP1254: [u16; 128] = [
+8364u16, 129u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 
+710u16, 8240u16, 352u16, 8249u16, 338u16, 141u16, 142u16, 143u16, 
+144u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 
+732u16, 8482u16, 353u16, 8250u16, 339u16, 157u16, 158u16, 376u16, 
+160u16, 161u16, 162u16, 163u16, 164u16, 165u16, 166u16, 167u16, 
+168u16, 169u16, 170u16, 171u16, 172u16, 173u16, 174u16, 175u16, 
+176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 
+184u16, 185u16, 186u16, 187u16, 188u16, 189u16, 190u16, 191u16, 
+192u16, 193u16, 194u16, 195u16, 196u16, 197u16, 198u16, 199u16, 
+200u16, 201u16, 202u16, 203u16, 204u16, 205u16, 206u16, 207u16, 
+286u16, 209u16, 210u16, 211u16, 212u16, 213u16, 214u16, 215u16, 
+216u16, 217u16, 218u16, 219u16, 220u16, 304u16, 350u16, 223u16, 
+224u16, 225u16, 226u16, 227u16, 228u16, 229u16, 230u16, 231u16, 
+232u16, 233u16, 234u16, 235u16, 236u16, 237u16, 238u16, 239u16, 
+287u16, 241u16, 242u16, 243u16, 244u16, 245u16, 246u16, 247u16, 
+248u16, 249u16, 250u16, 251u16, 252u16, 305u16, 351u16, 255u16, 
+];
+
+const CP1255: [u16; 128] = [
+8364u16, 129u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 
+710u16, 8240u16, 138u16, 8249u16, 140u16, 141u16, 142u16, 143u16, 
+144u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 
+732u16, 8482u16, 154u16, 8250u16, 156u16, 157u16, 158u16, 159u16, 
+160u16, 161u16, 162u16, 163u16, 8362u16, 165u16, 166u16, 167u16, 
+168u16, 169u16, 215u16, 171u16, 172u16, 173u16, 174u16, 175u16, 
+176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 
+184u16, 185u16, 247u16, 187u16, 188u16, 189u16, 190u16, 191u16, 
+1456u16, 1457u16, 1458u16, 1459u16, 1460u16, 1461u16, 1462u16, 1463u16, 
+1464u16, 1465u16, 1466u16, 1467u16, 1468u16, 1469u16, 1470u16, 1471u16, 
+1472u16, 1473u16, 1474u16, 1475u16, 1520u16, 1521u16, 1522u16, 1523u16, 
+1524u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 
+1488u16, 1489u16, 1490u16, 1491u16, 1492u16, 1493u16, 1494u16, 1495u16, 
+1496u16, 1497u16, 1498u16, 1499u16, 1500u16, 1501u16, 1502u16, 1503u16, 
+1504u16, 1505u16, 1506u16, 1507u16, 1508u16, 1509u16, 1510u16, 1511u16, 
+1512u16, 1513u16, 1514u16, 65533u16, 65533u16, 8206u16, 8207u16, 65533u16, 
+];
+
+const CP1256: [u16; 128] = [
+8364u16, 1662u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 
+710u16, 8240u16, 1657u16, 8249u16, 338u16, 1670u16, 1688u16, 1672u16, 
+1711u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 
+1705u16, 8482u16, 1681u16, 8250u16, 339u16, 8204u16, 8205u16, 1722u16, 
+160u16, 1548u16, 162u16, 163u16, 164u16, 165u16, 166u16, 167u16, 
+168u16, 169u16, 1726u16, 171u16, 172u16, 173u16, 174u16, 175u16, 
+176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 
+184u16, 185u16, 1563u16, 187u16, 188u16, 189u16, 190u16, 1567u16, 
+1729u16, 1569u16, 1570u16, 1571u16, 1572u16, 1573u16, 1574u16, 1575u16, 
+1576u16, 1577u16, 1578u16, 1579u16, 1580u16, 1581u16, 1582u16, 1583u16, 
+1584u16, 1585u16, 1586u16, 1587u16, 1588u16, 1589u16, 1590u16, 215u16, 
+1591u16, 1592u16, 1593u16, 1594u16, 1600u16, 1601u16, 1602u16, 1603u16, 
+224u16, 1604u16, 226u16, 1605u16, 1606u16, 1607u16, 1608u16, 231u16, 
+232u16, 233u16, 234u16, 235u16, 1609u16, 1610u16, 238u16, 239u16, 
+1611u16, 1612u16, 1613u16, 1614u16, 244u16, 1615u16, 1616u16, 247u16, 
+1617u16, 249u16, 1618u16, 251u16, 252u16, 8206u16, 8207u16, 1746u16, 
+];
+
+const CP1257: [u16; 128] = [
+8364u16, 129u16, 8218u16, 131u16, 8222u16, 8230u16, 8224u16, 8225u16, 
+136u16, 8240u16, 138u16, 8249u16, 140u16, 168u16, 711u16, 184u16, 
+144u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 
+152u16, 8482u16, 154u16, 8250u16, 156u16, 175u16, 731u16, 159u16, 
+160u16, 65533u16, 162u16, 163u16, 164u16, 65533u16, 166u16, 167u16, 
+216u16, 169u16, 342u16, 171u16, 172u16, 173u16, 174u16, 198u16, 
+176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 
+248u16, 185u16, 343u16, 187u16, 188u16, 189u16, 190u16, 230u16, 
+260u16, 302u16, 256u16, 262u16, 196u16, 197u16, 280u16, 274u16, 
+268u16, 201u16, 377u16, 278u16, 290u16, 310u16, 298u16, 315u16, 
+352u16, 323u16, 325u16, 211u16, 332u16, 213u16, 214u16, 215u16, 
+370u16, 321u16, 346u16, 362u16, 220u16, 379u16, 381u16, 223u16, 
+261u16, 303u16, 257u16, 263u16, 228u16, 229u16, 281u16, 275u16, 
+269u16, 233u16, 378u16, 279u16, 291u16, 311u16, 299u16, 316u16, 
+353u16, 324u16, 326u16, 243u16, 333u16, 245u16, 246u16, 247u16, 
+371u16, 322u16, 347u16, 363u16, 252u16, 380u16, 382u16, 729u16, 
+];
+
+const CP1258: [u16; 128] = [
+8364u16, 129u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 
+710u16, 8240u16, 138u16, 8249u16, 338u16, 141u16, 142u16, 143u16, 
+144u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 
+732u16, 8482u16, 154u16, 8250u16, 339u16, 157u16, 158u16, 376u16, 
+160u16, 161u16, 162u16, 163u16, 164u16, 165u16, 166u16, 167u16, 
+168u16, 169u16, 170u16, 171u16, 172u16, 173u16, 174u16, 175u16, 
+176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 
+184u16, 185u16, 186u16, 187u16, 188u16, 189u16, 190u16, 191u16, 
+192u16, 193u16, 194u16, 258u16, 196u16, 197u16, 198u16, 199u16, 
+200u16, 201u16, 202u16, 203u16, 768u16, 205u16, 206u16, 207u16, 
+272u16, 209u16, 777u16, 211u16, 212u16, 416u16, 214u16, 215u16, 
+216u16, 217u16, 218u16, 219u16, 220u16, 431u16, 771u16, 223u16, 
+224u16, 225u16, 226u16, 259u16, 228u16, 229u16, 230u16, 231u16, 
+232u16, 233u16, 234u16, 235u16, 769u16, 237u16, 238u16, 239u16, 
+273u16, 241u16, 803u16, 243u16, 244u16, 417u16, 246u16, 247u16, 
+248u16, 249u16, 250u16, 251u16, 252u16, 432u16, 8363u16, 255u16, 
+];
+

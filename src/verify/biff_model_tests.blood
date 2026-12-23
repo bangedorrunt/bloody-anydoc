@@ -1,0 +1,94 @@
+namespace anydoc.verify.biff_model
+
+test "biff model: exhaustive exploration and conformance over real biff_walk_step" {
+    let model = BiffModel { bug: 0 }
+    let sp = verify.spec<BiffModel, BiffState, BiffAct>(model)
+    let found = sp.try_explore(.{ name: "biff_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "biff_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "biff model: planted ignore-length bug is caught" {
+    let mutant = verify.spec<BiffModel, BiffState, BiffAct>(BiffModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "biff_model_mutant_len" }).verdict
+    let verdict = verify.breaks("ignore-length", proof, op: .Some("record-bounds"), kind: .Some(verify.FailureKind.Custom("truncated-body-accepted")))
+    verdict.assert_caught()
+}
+
+test "biff model: planted ignore-continue bug is caught" {
+    let mutant = verify.spec<BiffModel, BiffState, BiffAct>(BiffModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "biff_model_mutant_continue" }).verdict
+    let verdict = verify.breaks("ignore-continue", proof, op: .Some("continue-continuation"), kind: .Some(verify.FailureKind.Custom("continue-not-continued")))
+    verdict.assert_caught()
+}
+
+test "biff model: planted ignore-eof bug is caught" {
+    let mutant = verify.spec<BiffModel, BiffState, BiffAct>(BiffModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "biff_model_mutant_eof" }).verdict
+    let verdict = verify.breaks("ignore-eof", proof, op: .Some("eof-substream"), kind: .Some(verify.FailureKind.Custom("eof-not-ended")))
+    verdict.assert_caught()
+}
+
+test "biff model: planted ignore-budget bug is caught" {
+    let mutant = verify.spec<BiffModel, BiffState, BiffAct>(BiffModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "biff_model_mutant_budget" }).verdict
+    let verdict = verify.breaks("ignore-budget", proof, op: .Some("record-budget"), kind: .Some(verify.FailureKind.Custom("over-budget")))
+    verdict.assert_caught()
+}
+
+test "biff model: planted accept-truncated-header bug is caught" {
+    let mutant = verify.spec<BiffModel, BiffState, BiffAct>(BiffModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "biff_model_mutant_header" }).verdict
+    let verdict = verify.breaks("accept-truncated-header", proof, op: .Some("header-bounds"), kind: .Some(verify.FailureKind.Custom("truncated-header-accepted")))
+    verdict.assert_caught()
+}
+
+test "biff model: honest proof survives the mutation gate" {
+    let honest = verify.spec<BiffModel, BiffState, BiffAct>(BiffModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "biff_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "biff model: conformance catches a broken SUT that drops CONTINUE" {
+    let sp = verify.spec<BiffModel, BiffState, BiffAct>(BiffModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "biff_model_sut_continue" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "biff_model_sut_continue" })
+    let verdict = verify.breaks("sut-drop-continue", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "biff model: conformance catches a broken SUT that ignores EOF" {
+    let sp = verify.spec<BiffModel, BiffState, BiffAct>(BiffModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "biff_model_sut_eof" })
+    let broken = new_sut()
+    broken.bug = 2u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "biff_model_sut_eof" })
+    let verdict = verify.breaks("sut-ignore-eof", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "biff model: conformance catches a broken SUT that ignores the record budget" {
+    let sp = verify.spec<BiffModel, BiffState, BiffAct>(BiffModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "biff_model_sut_budget" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "biff_model_sut_budget" })
+    let verdict = verify.breaks("sut-ignore-budget", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
