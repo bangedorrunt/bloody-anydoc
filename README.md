@@ -174,8 +174,8 @@ exactly-once span invariant).
 - **API shape**: `to_markdown_bytes`/`to_document` take `Option<Format>`
   rather than `impl Into<Option<Format>>`; `Format::from_path` takes `str`.
 - **CLI**: minimal mirror of `examples/convert.rs` (`<file>`, `-f/--format`,
-  `-o/--output`, `--assets` accepted but ignored); no stdin, no OCR options,
-  no timing line on stderr.
+  `-o/--output`, `--assets` accepted but ignored) plus `--version`/`-V` and
+  `--help`/`-h`; no stdin, no OCR options, no timing line on stderr.
 
 ## Reference
 
