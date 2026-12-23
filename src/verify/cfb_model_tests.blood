@@ -1,0 +1,134 @@
+namespace anydoc.verify.cfb_model
+
+test "cfb model: exhaustive exploration and conformance over real CompoundFile" {
+    let model = CfbModel { bug: 0 }
+    let sp = verify.spec<CfbModel, CfbState, CfbAct>(model)
+    let found = sp.try_explore(.{ name: "cfb_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "cfb_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "cfb model: planted ignore-duplicate bug is caught" {
+    let mutant = verify.spec<CfbModel, CfbState, CfbAct>(CfbModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "cfb_model_mutant_dup" }).verdict
+    let verdict = verify.breaks("ignore-duplicate", proof, op: .Some("open-rejects-duplicates"), kind: .Some(verify.FailureKind.Custom("duplicate-pointee")))
+    verdict.assert_caught()
+}
+
+test "cfb model: planted ignore-invalid bug is caught" {
+    let mutant = verify.spec<CfbModel, CfbState, CfbAct>(CfbModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "cfb_model_mutant_invalid" }).verdict
+    let verdict = verify.breaks("ignore-invalid", proof, op: .Some("open-rejects-invalid"), kind: .Some(verify.FailureKind.Custom("invalid-fat-entry")))
+    verdict.assert_caught()
+}
+
+test "cfb model: planted ignore-range bug is caught" {
+    let mutant = verify.spec<CfbModel, CfbState, CfbAct>(CfbModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "cfb_model_mutant_range" }).verdict
+    let verdict = verify.breaks("ignore-range", proof, op: .Some("open-rejects-range"), kind: .Some(verify.FailureKind.Custom("out-of-range-pointer")))
+    verdict.assert_caught()
+}
+
+test "cfb model: planted ignore-cycle bug is caught" {
+    let mutant = verify.spec<CfbModel, CfbState, CfbAct>(CfbModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "cfb_model_mutant_cycle" }).verdict
+    let verdict = verify.breaks("ignore-cycle", proof, op: .Some("chain-terminates"), kind: .Some(verify.FailureKind.Custom("unterminated-chain")))
+    verdict.assert_caught()
+}
+
+test "cfb model: planted ignore-short bug is caught" {
+    let mutant = verify.spec<CfbModel, CfbState, CfbAct>(CfbModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "cfb_model_mutant_short" }).verdict
+    let verdict = verify.breaks("ignore-short", proof, op: .Some("bytes-backed"), kind: .Some(verify.FailureKind.Custom("unbacked-bytes")))
+    verdict.assert_caught()
+}
+
+test "cfb model: planted ignore-invalid-next bug is caught" {
+    let mutant = verify.spec<CfbModel, CfbState, CfbAct>(CfbModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "cfb_model_mutant_next" }).verdict
+    let verdict = verify.breaks("ignore-invalid-next", proof, op: .Some("chain-terminates"), kind: .Some(verify.FailureKind.Custom("unterminated-chain")))
+    verdict.assert_caught()
+}
+
+test "cfb model: honest proof survives the mutation gate" {
+    let honest = verify.spec<CfbModel, CfbState, CfbAct>(CfbModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "cfb_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "cfb model: conformance catches a broken SUT that treats cycles as the end" {
+    let sp = verify.spec<CfbModel, CfbState, CfbAct>(CfbModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "cfb_model_sut_cycle" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "cfb_model_sut_cycle" })
+    let verdict = verify.breaks("sut-ignore-cycle", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "cfb model: conformance catches a broken SUT that ignores short reads" {
+    let sp = verify.spec<CfbModel, CfbState, CfbAct>(CfbModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "cfb_model_sut_short" })
+    let broken = new_sut()
+    broken.bug = 2u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "cfb_model_sut_short" })
+    let verdict = verify.breaks("sut-ignore-short", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "cfb model: conformance catches a broken SUT that ignores duplicate pointees" {
+    let sp = verify.spec<CfbModel, CfbState, CfbAct>(CfbModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "cfb_model_sut_dup" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "cfb_model_sut_dup" })
+    let verdict = verify.breaks("sut-ignore-duplicate", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "cfb model property: random FAT shapes either fail cleanly or read the exact stream" {
+    verify.property(seed: 90210, trials: 200) { mut t =>
+        let fat: [u8; 2] = [t.uint_span(0u64, 5u64).to_u8(), t.uint_span(0u64, 5u64).to_u8()]
+        let start: u8 = t.uint_span(0u64, 2u64).to_u8()
+        let len: u8 = t.uint_span(0u64, 2u64).to_u8()
+        let data: Vec<u8> = build_cfb(fat, start, len)
+        match anydoc.shared.binary.CompoundFile.open(move data) {
+            .Ok(ole) => {
+                match anydoc.shared.binary.read_ole_stream(ole, "S") {
+                    .Ok(bytes) => {
+                        assert bytes.len() == len.to_u64() * 4096u64
+                        let k: u64 = 0u64
+                        while k < bytes.len() {
+                            let off: u64 = k % 4096u64
+                            let want: u8 = (off % 251u64).to_u8()
+                            assert bytes[k] == want
+                            k = k + 1u64
+                        }
+                    },
+                    .Err(e) => {
+                        let msg: str = e.message()
+                        assert msg.contains("duplicate sector id") || msg.contains("next_id") || msg.contains("failed to fill whole buffer")
+                    },
+                }
+            },
+            .Err(e) => {
+                assert e.contains("pointed to twice") || e.contains("not a valid FAT entry") || e.contains("points to")
+            },
+        }
+        true
+    }
+}
