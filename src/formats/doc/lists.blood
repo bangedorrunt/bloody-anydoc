@@ -1,0 +1,352 @@
+namespace anydoc.formats.doc.lists
+
+// Word binary list tables: `PlfLst` (list definitions with per-level
+// formats) and `PlfLfo` (list format overrides referenced by `sprmPIlfo`),
+// resolved per [MS-DOC]: each list keeps its identity (`lsid`) so numbering
+// state is shared by every LFO referencing the same list, levels keep their
+// restart limits (`fNoRestart`/`ilvlRestartLim`), LFOLVL start-at overrides
+// apply when their LFO is first used, and the number text (`xst` with
+// `rgbxchNums` placeholders) is preserved for composite markers.
+
+pub const LEVELS: u64 = 9u64
+
+pub struct LevelDef {
+    pub marker: Option<anydoc.model.MarkerKind>
+    pub start: u64
+    /// Restart rule, as in WordprocessingML `lvlRestart`: `None` = restart
+    /// after any more significant level (`fNoRestart` clear), `Some(0)` =
+    /// never restart, `Some(n)` = restart when a level with ilvl < n is used
+    /// (`fNoRestart` set with `ilvlRestartLim`).
+    pub restart: Option<u32>
+    /// The level's number text (`xst` with `rgbxchNums` placeholders and
+    /// LVLF `fLegal`); empty for bullets and malformed levels.
+    pub pattern: anydoc.shared.numbering.NumberPattern
+}
+
+pub fn LevelDef.default() -> LevelDef {
+    LevelDef {
+        marker: .Some(anydoc.model.MarkerKind.Bullet),
+        start: 1u64,
+        restart: .None,
+        pattern: anydoc.shared.numbering.NumberPattern.empty(),
+    }
+}
+
+pub struct ListDef {
+    /// List identity: numbering state is keyed by this, not the ilfo, so
+    /// every override referencing the same list continues its sequence.
+    pub lsid: u32
+    pub levels: Vec<LevelDef>
+    /// LFOLVL start-at overrides; each restarts the shared sequence at its
+    /// value when this LFO is first used at that level.
+    pub start_override: Vec<Option<u64>>
+}
+
+fn default_levels() -> Vec<LevelDef> {
+    let out: Vec<LevelDef> = []
+    let i: u64 = 0u64
+    while i < LEVELS {
+        out.push(LevelDef.default())
+        i = i + 1u64
+    }
+    out
+}
+
+fn empty_overrides() -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    let i: u64 = 0u64
+    while i < LEVELS {
+        out.push(.None)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn ListDef.unknown(ilfo: u16) -> ListDef {
+    ListDef {
+        lsid: 4294967295u32 ^ ilfo.to_u32(),
+        levels: default_levels(),
+        start_override: empty_overrides(),
+    }
+}
+
+pub struct Lists {
+    /// 1-based ilfo -> resolved definition.
+    by_ilfo: Map<u16, ListDef> = Map.new<u16, ListDef>()
+}
+
+pub fn Lists.new() -> Lists {
+    Lists { by_ilfo: Map.new<u16, ListDef>() }
+}
+
+pub fn Lists.get(lists: Lists, ilfo: u16) -> Option<ListDef> {
+    lists.by_ilfo.lookup(ilfo)
+}
+
+/// FIB offsets (Word 97+): fcPlfLst/lcbPlfLst at 0x2E2, fcPlfLfo at 0x2EA.
+pub fn parse(word_doc: [u8], table: [u8]) -> Lists {
+    let lst_fc: u64 = (anydoc.shared.binary.get_u32(word_doc, 0x2E2u64) ?? 0u32).to_u64()
+    let lst_lcb: u64 = (anydoc.shared.binary.get_u32(word_doc, 0x2E6u64) ?? 0u32).to_u64()
+    let lfo_fc: u64 = (anydoc.shared.binary.get_u32(word_doc, 0x2EAu64) ?? 0u32).to_u64()
+    let lfo_lcb: u64 = (anydoc.shared.binary.get_u32(word_doc, 0x2EEu64) ?? 0u32).to_u64()
+
+    let lists: Lists = Lists.new()
+    if lst_lcb == 0u64 {
+        return lists
+    }
+    // lcbPlfLst covers only the LSTF array; each list's LVL structures
+    // follow it in the table stream, uncounted.
+    let by_lsid: Map<u32, Vec<LevelDef>> = parse_plf_lst(table, lst_fc, lst_lcb)
+    if lfo_fc > table.len() || lfo_lcb > table.len() - lfo_fc {
+        return lists
+    }
+    let plf_lfo: [u8] = table[lfo_fc..lfo_fc + lfo_lcb]
+    parse_plf_lfo(plf_lfo, by_lsid, mut lists)
+    lists
+}
+
+const LSTF_SIZE: u64 = 28u64
+
+fn parse_plf_lst(table: [u8], fc: u64, lcb: u64) -> Map<u32, Vec<LevelDef>> {
+    let out: Map<u32, Vec<LevelDef>> = Map.new<u32, Vec<LevelDef>>()
+    if fc > table.len() {
+        return out
+    }
+    let plf: [u8] = table[fc..]
+    let count: u64 = match anydoc.shared.binary.get_u16(plf, 0u64) {
+        .Some(v) => v.to_u64(),
+        .None => return out,
+    }
+    let lstfs: Vec<(u32, bool)> = []
+    let pos: u64 = 2u64
+    let n: u64 = 0u64
+    while n < count {
+        if pos > plf.len() || plf.len() - pos < LSTF_SIZE {
+            return out
+        }
+        let record: [u8] = plf[pos..pos + LSTF_SIZE]
+        let lsid: u32 = match anydoc.shared.binary.get_u32(record, 0u64) {
+            .Some(v) => v,
+            .None => return out,
+        }
+        let simple: bool = (record[26u64] & 0x01u8) != 0u8
+        lstfs.push((lsid, simple))
+        pos = pos + LSTF_SIZE
+        n = n + 1u64
+    }
+    // The LVL array begins where lcbPlfLst ends, still relative to `plf`.
+    let pos2: u64 = lcb
+    for (lsid, simple) in lstfs {
+        let n_levels: u64 = if simple { 1u64 } else { LEVELS }
+        let levels: Vec<LevelDef> = default_levels()
+        let slot: u64 = 0u64
+        while slot < n_levels {
+            match parse_lvl(plf, pos2) {
+                .Some(pair) => {
+                    levels[slot] = pair.0
+                    pos2 = pair.1
+                },
+                .None => return out,
+            }
+            slot = slot + 1u64
+        }
+        if simple {
+            // A simple list applies its single level everywhere.
+            let def: LevelDef = levels[0].clone()
+            let i: u64 = 0u64
+            while i < LEVELS {
+                levels[i] = def.clone()
+                i = i + 1u64
+            }
+        }
+        out.insert(lsid, levels)
+    }
+    out
+}
+
+/// One LVL: an LVLF header, then PAPX and CHPX grpprls, then the number text.
+pub fn parse_lvl(plf: [u8], pos: u64) -> Option<(LevelDef, u64)> {
+    let lvlf_size: u64 = 28u64
+    if pos > plf.len() || plf.len() - pos < lvlf_size {
+        return .None
+    }
+    let record: [u8] = plf[pos..]
+    let header: [u8] = record[0u64..lvlf_size]
+    let start: u64 = match anydoc.shared.binary.get_u32(header, 0u64) {
+        .Some(v) => v.to_u64(),
+        .None => return .None,
+    }
+    let nfc: u8 = header[4u64]
+    let flags: u8 = header[5u64]
+    let legal: bool = (flags & 0x04u8) != 0u8
+    let no_restart: bool = (flags & 0x08u8) != 0u8
+    // rgbxchNums: one-based offsets of number placeholders within xst,
+    // zero-terminated unless full.
+    let placeholder_offsets: Vec<u8> = []
+    let pi: u64 = 6u64
+    while pi < 15u64 {
+        let b: u8 = header[pi]
+        if b == 0u8 {
+            break
+        }
+        placeholder_offsets.push(b)
+        pi = pi + 1u64
+    }
+    let restart_lim: u8 = header[26u64]
+    let cb_papx: u64 = header[25u64].to_u64()
+    let cb_chpx: u64 = header[24u64].to_u64()
+    let next0: u64 = lvlf_size + cb_papx + cb_chpx
+    let xch_count: u64 = match anydoc.shared.binary.get_u16(record, next0) {
+        .Some(v) => v.to_u64(),
+        .None => return .None,
+    }
+    let next: u64 = next0 + 2u64
+    let marker: Option<anydoc.model.MarkerKind> = marker_for_nfc(nfc)
+    let text: Vec<anydoc.shared.numbering.NumberText> = []
+    let ordered: bool = match marker {
+        .Some(m) => m.ordered(),
+        .None => false,
+    }
+    if ordered {
+        let i: u64 = 0u64
+        while i < xch_count {
+            let unit: u64 = i * 2u64 + next
+            let ch: u16 = match anydoc.shared.binary.get_u16(record, unit) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let placeholder: u8 = ((i + 1u64) & 0xFFu64).to_u8()
+            let is_placeholder: bool = false
+            for off in placeholder_offsets {
+                if off == placeholder {
+                    is_placeholder = true
+                    break
+                }
+            }
+            if ch <= 0x08u16 && is_placeholder {
+                text.push(anydoc.shared.numbering.NumberText.Level(ch.to_u8()))
+            } else {
+                let scalar: u32 = ch.to_u32()
+                let valid_scalar: bool = !(scalar >= 0xD800u32 && scalar <= 0xDFFFu32)
+                if valid_scalar && !anydoc.shared.text.is_control(scalar) {
+                    let s: str = std.text.from_scalar(scalar)
+                    if text.is_empty() {
+                        text.push(anydoc.shared.numbering.NumberText.Literal(s))
+                    } else {
+                        let last_idx: u64 = text.len() - 1u64
+                        match text[last_idx].clone() {
+                            anydoc.shared.numbering.NumberText.Literal(prev) => {
+                                let merged: str = prev.clone()
+                                merged.push(s)
+                                text[last_idx] = anydoc.shared.numbering.NumberText.Literal(merged)
+                            },
+                            _ => text.push(anydoc.shared.numbering.NumberText.Literal(s)),
+                        }
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    let next2: u64 = next + xch_count * 2u64
+    let restart: Option<u32> = if no_restart { .Some(restart_lim.to_u32()) } else { .None }
+    .Some((
+        LevelDef {
+            marker,
+            start,
+            restart,
+            pattern: anydoc.shared.numbering.NumberPattern { text, legal },
+        },
+        pos + next2,
+    ))
+}
+
+const LFO_SIZE: u64 = 16u64
+
+fn parse_plf_lfo(plf: [u8], by_lsid: Map<u32, Vec<LevelDef>>, mut lists: Lists) {
+    let count: u64 = match anydoc.shared.binary.get_u32(plf, 0u64) {
+        .Some(v) => v.to_u64(),
+        .None => return,
+    }
+    let lfos: Vec<(u32, u64)> = []
+    let pos: u64 = 4u64
+    let n: u64 = 0u64
+    while n < count {
+        if pos > plf.len() || plf.len() - pos < LFO_SIZE {
+            return
+        }
+        let record: [u8] = plf[pos..pos + LFO_SIZE]
+        let lsid: u32 = match anydoc.shared.binary.get_u32(record, 0u64) {
+            .Some(v) => v,
+            .None => return,
+        }
+        let clfolvl: u64 = record[12u64].to_u64()
+        lfos.push((lsid, clfolvl))
+        pos = pos + LFO_SIZE
+        n = n + 1u64
+    }
+    let pos2: u64 = pos
+    let i: u64 = 0u64
+    while i < lfos.len() {
+        let lsid: u32 = lfos[i].0
+        let clfolvl: u64 = lfos[i].1
+        let ilfo: u16 = ((i + 1u64) & 0xFFFFu64).to_u16()
+        let def: ListDef = match by_lsid.lookup(lsid) {
+            .Some(levels) => ListDef { lsid, levels: levels.clone(), start_override: empty_overrides() },
+            .None => ListDef.unknown(ilfo),
+        }
+        let k: u64 = 0u64
+        while k < clfolvl {
+            if pos2 > plf.len() || plf.len() - pos2 < 8u64 {
+                break
+            }
+            let override_record: [u8] = plf[pos2..pos2 + 8u64]
+            let start_at: u32 = match anydoc.shared.binary.get_u32(override_record, 0u64) {
+                .Some(v) => v,
+                .None => break,
+            }
+            let bits: u8 = override_record[4u64]
+            let ilvl: u64 = (bits & 0x0Fu8).to_u64()
+            let f_start_at: bool = (bits & 0x10u8) != 0u8
+            let f_formatting: bool = (bits & 0x20u8) != 0u8
+            pos2 = pos2 + 8u64
+            if f_formatting {
+                // The override embeds a full LVL; its own start wins.
+                match parse_lvl(plf, pos2) {
+                    .Some(pair) => {
+                        let lvl_def: LevelDef = pair.0
+                        let next: u64 = pair.1
+                        if ilvl < LEVELS {
+                            if f_start_at {
+                                def.start_override[ilvl] = .Some(lvl_def.start)
+                            }
+                            def.levels[ilvl] = lvl_def
+                        }
+                        pos2 = next
+                    },
+                    .None => break,
+                }
+            } else if f_start_at && ilvl < LEVELS {
+                def.levels[ilvl].start = start_at.to_u64()
+                def.start_override[ilvl] = .Some(start_at.to_u64())
+            }
+            k = k + 1u64
+        }
+        lists.by_ilfo.insert(ilfo, def)
+        i = i + 1u64
+    }
+}
+
+/// MS-OSHARED numbering format codes.
+fn marker_for_nfc(nfc: u8) -> Option<anydoc.model.MarkerKind> {
+    match nfc {
+        0u8 => .Some(anydoc.model.MarkerKind.Decimal),
+        1u8 => .Some(anydoc.model.MarkerKind.UpperRoman),
+        2u8 => .Some(anydoc.model.MarkerKind.LowerRoman),
+        3u8 => .Some(anydoc.model.MarkerKind.UpperAlpha),
+        4u8 => .Some(anydoc.model.MarkerKind.LowerAlpha),
+        23u8 => .Some(anydoc.model.MarkerKind.Bullet),
+        0xFFu8 => .None,
+        _ => .Some(anydoc.model.MarkerKind.Decimal),
+    }
+}
