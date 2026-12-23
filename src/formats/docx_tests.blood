@@ -1,0 +1,531 @@
+namespace anydoc.formats.docx_tests
+
+priv fn snapshot_body(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text(path)?
+    let lines: Vec<str> = text.lines()
+    let out: str = ""
+    let i: u64 = 4u64
+    while i < lines.len() {
+        if i > 4u64 {
+            out.push("\n")
+        }
+        out.push(lines[i].clone())
+        i = i + 1u64
+    }
+    out.push("\n")
+    out
+}
+
+priv fn zip_of(parts: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { zip.Error } {
+    let za: zip.Archive = zip.Archive.new()
+    for (name, bytes) in parts {
+        za.put(name, bytes.view_of(), zip.Method.Stored)?
+    }
+    za.to_bytes()
+}
+
+priv fn docx_parts(parts: Vec<(str, str)>) -> Vec<u8> fails { zip.Error } {
+    let zipped: Vec<(str, Vec<u8>)> = []
+    for (name, body) in parts {
+        zipped.push((name.clone(), std.bytes.of_str(body)))
+    }
+    zip_of(zipped)?
+}
+
+test "docx: fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 11] = [
+            ("handmade-altpath.docx", "snapshots__docx__handmade-altpath.docx.snap"),
+            ("handmade-blockstyle.docx", "snapshots__docx__handmade-blockstyle.docx.snap"),
+            ("handmade-manyrefs.docx", "snapshots__docx__handmade-manyrefs.docx.snap"),
+            ("handmade-math.docx", "snapshots__docx__handmade-math.docx.snap"),
+            ("handmade-numbering.docx", "snapshots__docx__handmade-numbering.docx.snap"),
+            ("handmade-ole.docx", "snapshots__docx__handmade-ole.docx.snap"),
+            ("handmade-outline.docx", "snapshots__docx__handmade-outline.docx.snap"),
+            ("handmade-rich.docx", "snapshots__docx__handmade-rich.docx.snap"),
+            ("handmade-strict.docx", "snapshots__docx__handmade-strict.docx.snap"),
+            ("handmade-tables.docx", "snapshots__docx__handmade-tables.docx.snap"),
+            ("text.docx", "snapshots__docx__text.docx.snap"),
+        ]
+        for (fixture, snap) in cases {
+            let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/docx/${fixture}")?
+            let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+            let got: str = anydoc.render.markdown.document_to_markdown(doc)
+            let want: str = snapshot_body("reference/anydoc/tests/snapshots/${snap}")?
+            assert got == want
+        }
+    }
+}
+
+test "docx: malformed fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 6] = [
+            ("corrupt-styles--skips.docx", "snapshots__malformed__corrupt-styles--skips.docx.snap"),
+            ("empty--errors.docx", "snapshots__malformed__empty--errors.docx.snap"),
+            ("mismatched--recovers.docx", "snapshots__malformed__mismatched--recovers.docx.snap"),
+            ("missing-styles--skips.docx", "snapshots__malformed__missing-styles--skips.docx.snap"),
+            ("truncated--errors.docx", "snapshots__malformed__truncated--errors.docx.snap"),
+            ("unclosed--recovers.docx", "snapshots__malformed__unclosed--recovers.docx.snap"),
+        ]
+        for (fixture, snap) in cases {
+            let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/malformed/${fixture}")?
+            let got: str = match anydoc.formats.docx.parse(bytes) {
+                .Ok(doc) => anydoc.render.markdown.document_to_markdown(doc),
+                .Err(e) => "ERROR: ${e.message()}\n",
+            }
+            let want: str = snapshot_body("reference/anydoc/tests/snapshots/${snap}")?
+            assert got == want
+        }
+    }
+}
+
+const W: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
+
+priv fn docx(document: str, rels: str) -> Vec<u8> fails { zip.Error } {
+    docx_parts([
+        ("word/document.xml", document.clone()),
+        ("word/_rels/document.xml.rels", rels.clone()),
+    ])?
+}
+
+priv fn numbering_with_start(start: str) -> str {
+    "<w:numbering ${W}><w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:numFmt w:val=\"decimal\"/><w:start w:val=\"${start}\"/></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>"
+}
+
+priv fn numbered_paragraphs() -> str {
+    let para: str = "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>item</w:t></w:r></w:p>"
+    "<w:document ${W}><w:body>${para}${para}</w:body></w:document>"
+}
+
+test "docx: linked image relationship becomes an external source" {
+    let document: str = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><w:body><w:p><w:r><w:drawing><a:blip r:link=\"rId9\"/></w:drawing></w:r></w:p></w:body></w:document>"
+    let rels: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"https://e.com/pic.png\" TargetMode=\"External\"/></Relationships>"
+    let doc: anydoc.model.Document = anydoc.formats.docx.parse(docx(document, rels)?)?
+    let found: bool = false
+    for b in doc.blocks {
+        match b {
+            anydoc.model.Block.Paragraph(inlines) => {
+                for inline in inlines {
+                    match inline {
+                        anydoc.model.Inline.Image { source, .. } => {
+                            assert source == anydoc.model.ImageSource.External("https://e.com/pic.png")
+                            found = true
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    assert found
+    assert doc.assets.is_empty()
+}
+
+test "docx: huge numbering start values cannot overflow" {
+    let starts: [str; 3] = ["18446744073709551615", "-5", "2147483647"]
+    for start in starts {
+        let bytes: Vec<u8> = docx_parts([
+            ("word/document.xml", numbered_paragraphs()),
+            ("word/numbering.xml", numbering_with_start(start)),
+        ])?
+        let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+        assert !doc.blocks.is_empty()
+    }
+}
+
+test "docx: partial numPr inherits property by property" {
+    let document: str = "<w:document ${W}><w:body><w:p><w:pPr><w:pStyle w:val=\"Listy\"/><w:numPr><w:ilvl w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>second level</w:t></w:r></w:p></w:body></w:document>"
+    let styles: str = "<w:styles ${W}><w:style w:type=\"paragraph\" w:styleId=\"Listy\"><w:pPr><w:numPr><w:numId w:val=\"1\"/></w:numPr></w:pPr></w:style></w:styles>"
+    let numbering: str = "<w:numbering ${W}><w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:numFmt w:val=\"decimal\"/><w:start w:val=\"1\"/></w:lvl><w:lvl w:ilvl=\"1\"><w:numFmt w:val=\"lowerLetter\"/><w:start w:val=\"1\"/></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>"
+    let bytes: Vec<u8> = docx_parts([
+        ("word/document.xml", document),
+        ("word/styles.xml", styles),
+        ("word/numbering.xml", numbering),
+    ])?
+    let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+    match doc.blocks[0].clone() {
+        anydoc.model.Block.List(list) => {
+            assert list.marker == anydoc.model.MarkerKind.LowerAlpha
+        },
+        _ => assert false,
+    }
+}
+
+test "docx: unmarked run edge whitespace is kept" {
+    let document: str = "<w:document ${W}><w:body><w:p><w:r><w:t>This</w:t></w:r><w:r><w:t> by-law</w:t></w:r><w:r><w:t> grants</w:t></w:r></w:p></w:body></w:document>"
+    let bytes: Vec<u8> = docx_parts([("word/document.xml", document)])?
+    let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+    match doc.blocks[0].clone() {
+        anydoc.model.Block.Paragraph(inlines) => {
+            assert anydoc.model.inlines_to_plain_text(inlines) == "This by-law grants"
+        },
+        _ => assert false,
+    }
+}
+
+test "docx: page break between runs keeps the word boundary" {
+    let cases: [(str, str); 2] = [
+        (
+            "<w:p><w:r><w:t>Alfa</w:t><w:br w:type=\"page\"/><w:t>Beta</w:t></w:r></w:p>",
+            "Alfa\\\nBeta\n",
+        ),
+        (
+            "<w:p><w:r><w:t>Alfa</w:t><w:br w:type=\"page\"/></w:r></w:p><w:p><w:r><w:t>Beta</w:t></w:r></w:p>",
+            "Alfa\n\nBeta\n",
+        ),
+    ]
+    for (body, expected) in cases {
+        let document: str = "<w:document ${W}><w:body>${body}</w:body></w:document>"
+        let bytes: Vec<u8> = docx_parts([("word/document.xml", document)])?
+        let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+        let markdown: str = anydoc.render.markdown.document_to_markdown(doc)
+        assert markdown == expected
+    }
+}
+
+test "docx: numbered heading keeps its number" {
+    let document: str = "<w:document ${W}><w:body><w:p><w:pPr><w:pStyle w:val=\"H1\"/></w:pPr><w:r><w:t>Intro</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"H1\"/></w:pPr><w:r><w:t>Details</w:t></w:r></w:p></w:body></w:document>"
+    let styles: str = "<w:styles ${W}><w:style w:type=\"paragraph\" w:styleId=\"H1\"><w:name w:val=\"heading 1\"/><w:pPr><w:numPr><w:numId w:val=\"1\"/></w:numPr></w:pPr></w:style></w:styles>"
+    let numbering: str = "<w:numbering ${W}><w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:numFmt w:val=\"decimal\"/><w:start w:val=\"1\"/><w:lvlText w:val=\"%1.\"/><w:pStyle w:val=\"H1\"/></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>"
+    let bytes: Vec<u8> = docx_parts([
+        ("word/document.xml", document),
+        ("word/styles.xml", styles),
+        ("word/numbering.xml", numbering),
+    ])?
+    let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+    let headings: Vec<str> = []
+    for b in doc.blocks {
+        match b {
+            anydoc.model.Block.Heading { content, .. } => {
+                headings.push(anydoc.model.inlines_to_plain_text(content))
+            },
+            _ => {},
+        }
+    }
+    assert headings.len() == 2u64
+    assert headings[0] == "1. Intro"
+    assert headings[1] == "2. Details"
+}
+
+test "docx: on off covers the full value space" {
+    let cases: [(str, Option<bool>); 8] = [
+        ("<w:b/>", .Some(true)),
+        ("<w:b w:val=\"1\"/>", .Some(true)),
+        ("<w:b w:val=\"true\"/>", .Some(true)),
+        ("<w:b w:val=\"on\"/>", .Some(true)),
+        ("<w:b w:val=\"0\"/>", .Some(false)),
+        ("<w:b w:val=\"false\"/>", .Some(false)),
+        ("<w:b w:val=\"off\"/>", .Some(false)),
+        ("", .None),
+    ]
+    for (xml, expect) in cases {
+        let doc_xml: str = "<w:rPr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">${xml}</w:rPr>"
+        let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(doc_xml))?
+        let rpr: u64 = dom.find(0u64, anydoc.package.xml.NS_W, "rPr") ?? 0u64
+        let got: Option<bool> = anydoc.formats.docx.styles.on_off(dom, rpr, "b")
+        assert got == expect
+    }
+}
+
+test "docx: toggles flip the base and double flips cancel" {
+    let base: anydoc.model.Style = anydoc.model.Style { bold: true, italic: false, strike: false, code: false }
+    let flip: anydoc.formats.docx.styles.Toggles = anydoc.formats.docx.styles.Toggles { bold: true, italic: false, strike: false }
+    assert !flip.apply_over(base).bold
+    assert flip.xor(flip).apply_over(base).bold
+}
+
+test "docx: style false contributes nothing to parity" {
+    let styles_xml: str = "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:style w:type=\"character\" w:styleId=\"NotBold\"><w:rPr><w:b w:val=\"0\"/></w:rPr></w:style><w:style w:type=\"character\" w:styleId=\"Flip\"><w:basedOn w:val=\"NotBold\"/><w:rPr><w:b/></w:rPr></w:style></w:styles>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(styles_xml))?
+    let root: u64 = dom.find(0u64, anydoc.package.xml.NS_W, "styles") ?? 0u64
+    let styles: anydoc.formats.docx.styles.Styles = anydoc.formats.docx.styles.Styles.parse(move dom, root)
+    let t1: anydoc.formats.docx.styles.Toggles = styles.run_toggles("NotBold")?
+    assert t1 == anydoc.formats.docx.styles.Toggles.empty()
+    let t2: anydoc.formats.docx.styles.Toggles = styles.run_toggles("Flip")?
+    assert t2.bold
+}
+
+priv fn text_piece(value: str) -> anydoc.formats.docx.content.Piece {
+    anydoc.formats.docx.content.Piece.Inlines([anydoc.model.Inline.plain(value)])
+}
+
+priv fn assert_para_text(block: anydoc.model.Block, expected: str) {
+    match block {
+        anydoc.model.Block.Paragraph(inlines) => {
+            assert anydoc.model.inlines_to_plain_text(inlines) == expected
+        },
+        _ => assert false,
+    }
+}
+
+test "docx: heading attachments keep source order" {
+    let blocks: Vec<anydoc.model.Block> = []
+    let runs: anydoc.formats.docx.content.Runs = anydoc.formats.docx.content.Runs.new()
+    let pieces: Vec<anydoc.formats.docx.content.Piece> = [
+        text_piece("before"),
+        anydoc.formats.docx.content.Piece.Blocks([anydoc.model.Block.Rule]),
+        text_piece("after"),
+    ]
+    anydoc.formats.docx.content.emit_paragraph(
+        anydoc.formats.docx.content.ParaKind.Heading {
+            level: 2u8,
+            label: .None,
+            base: anydoc.model.Style.plain(),
+        },
+        move pieces,
+        mut blocks,
+        mut runs,
+    )
+    assert blocks.len() == 3u64
+    match blocks[0].clone() {
+        anydoc.model.Block.Heading { content, .. } => {
+            assert anydoc.model.inlines_to_plain_text(content) == "before"
+        },
+        _ => assert false,
+    }
+    match blocks[1].clone() {
+        anydoc.model.Block.Rule => {},
+        _ => assert false,
+    }
+    assert_para_text(blocks[2].clone(), "after")
+}
+
+test "docx: list attachments keep source order inside the item" {
+    let blocks: Vec<anydoc.model.Block> = []
+    let runs: anydoc.formats.docx.content.Runs = anydoc.formats.docx.content.Runs.new()
+    let pieces: Vec<anydoc.formats.docx.content.Piece> = [
+        text_piece("before"),
+        anydoc.formats.docx.content.Piece.Blocks([anydoc.model.Block.Rule]),
+        text_piece("after"),
+    ]
+    anydoc.formats.docx.content.emit_paragraph(
+        anydoc.formats.docx.content.ParaKind.ListItem {
+            ilvl: 0u64,
+            key: anydoc.shared.list.ListKey { instance: 1u64, marker: anydoc.model.MarkerKind.Bullet },
+            number: 0u64,
+            label: .None,
+        },
+        move pieces,
+        mut blocks,
+        mut runs,
+    )
+    runs.flush(mut blocks)
+    assert blocks.len() == 1u64
+    match blocks[0].clone() {
+        anydoc.model.Block.List(list) => {
+            assert list.items[0].blocks.len() == 3u64
+            assert_para_text(list.items[0].blocks[0].clone(), "before")
+            match list.items[0].blocks[1].clone() {
+                anydoc.model.Block.Rule => {},
+                _ => assert false,
+            }
+            assert_para_text(list.items[0].blocks[2].clone(), "after")
+        },
+        _ => assert false,
+    }
+}
+
+test "docx: a bookmark only paragraph keeps its anchor" {
+    let blocks: Vec<anydoc.model.Block> = []
+    let runs: anydoc.formats.docx.content.Runs = anydoc.formats.docx.content.Runs.new()
+    let pieces: Vec<anydoc.formats.docx.content.Piece> = [
+        anydoc.formats.docx.content.Piece.Inlines([anydoc.model.Inline.Anchor("mark")]),
+    ]
+    anydoc.formats.docx.content.emit_paragraph(
+        anydoc.formats.docx.content.ParaKind.Plain,
+        move pieces,
+        mut blocks,
+        mut runs,
+    )
+    assert blocks.len() == 1u64
+    match blocks[0].clone() {
+        anydoc.model.Block.Paragraph(inlines) => {
+            assert inlines.len() == 1u64
+            match inlines[0].clone() {
+                anydoc.model.Inline.Anchor(name) => assert name == "mark",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "docx: an empty list item carries no blocks" {
+    let blocks: Vec<anydoc.model.Block> = []
+    let runs: anydoc.formats.docx.content.Runs = anydoc.formats.docx.content.Runs.new()
+    let pieces: Vec<anydoc.formats.docx.content.Piece> = []
+    anydoc.formats.docx.content.emit_paragraph(
+        anydoc.formats.docx.content.ParaKind.ListItem {
+            ilvl: 0u64,
+            key: anydoc.shared.list.ListKey { instance: 1u64, marker: anydoc.model.MarkerKind.Bullet },
+            number: 0u64,
+            label: .None,
+        },
+        move pieces,
+        mut blocks,
+        mut runs,
+    )
+    runs.flush(mut blocks)
+    assert blocks.len() == 1u64
+    match blocks[0].clone() {
+        anydoc.model.Block.List(list) => assert list.items[0].blocks.is_empty(),
+        _ => assert false,
+    }
+}
+
+test "docx: attachments split styled runs in place" {
+    let blocks: Vec<anydoc.model.Block> = []
+    let runs: anydoc.formats.docx.content.Runs = anydoc.formats.docx.content.Runs.new()
+    let pieces: Vec<anydoc.formats.docx.content.Piece> = [
+        text_piece("before"),
+        anydoc.formats.docx.content.Piece.Blocks([anydoc.model.Block.Rule]),
+        text_piece("after"),
+    ]
+    anydoc.formats.docx.content.emit_paragraph(
+        anydoc.formats.docx.content.ParaKind.Styled(anydoc.shared.blockstyle.BlockStyle.Code),
+        move pieces,
+        mut blocks,
+        mut runs,
+    )
+    runs.flush(mut blocks)
+    assert blocks.len() == 3u64
+    match blocks[0].clone() {
+        anydoc.model.Block.CodeBlock { text, .. } => assert text == "before",
+        _ => assert false,
+    }
+    match blocks[1].clone() {
+        anydoc.model.Block.Rule => {},
+        _ => assert false,
+    }
+    match blocks[2].clone() {
+        anydoc.model.Block.CodeBlock { text, .. } => assert text == "after",
+        _ => assert false,
+    }
+}
+
+test "docx: ole payload wins over its preview image" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/docx/handmade-ole.docx")?
+        let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+        let expected: str = std.text.repeat("DOCX-OLE-PAYLOAD", 4u64)
+        let found: bool = false
+        for asset in doc.assets {
+            if asset.media_type == "application/vnd.ms-ole-object" {
+                assert asset.bytes == std.bytes.of_str(expected)
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "docx: repeated part references convert and dedupe" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/docx/handmade-manyrefs.docx")?
+        let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+        assert doc.assets.len() == 1u64
+    }
+}
+
+test "docx: fields resolve hyperlinks and pass through other results" {
+    let document: str = "<w:document ${W} xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><w:body><w:p><w:fldSimple w:instr=\"HYPERLINK &quot;https://example.com&quot;\"><w:r><w:t>Example</w:t></w:r></w:fldSimple><w:r><w:t> and </w:t></w:r><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText> HYPERLINK &quot;https://example.org&quot; </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>Other</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p></w:body></w:document>"
+    let bytes: Vec<u8> = docx_parts([("word/document.xml", document)])?
+    let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+    match doc.blocks[0].clone() {
+        anydoc.model.Block.Paragraph(inlines) => {
+            assert anydoc.model.inlines_to_plain_text(inlines) == "Example and Other"
+            let links: Vec<anydoc.model.LinkTarget> = []
+            for inline in inlines {
+                match inline {
+                    anydoc.model.Inline.Link { target, .. } => links.push(target.clone()),
+                    _ => {},
+                }
+            }
+            assert links.len() == 2u64
+            assert links[0] == anydoc.model.LinkTarget.External("https://example.com")
+            assert links[1] == anydoc.model.LinkTarget.External("https://example.org")
+        },
+        _ => assert false,
+    }
+}
+
+test "docx: alternate content picks supported choice else fallback" {
+    let document: str = "<w:document ${W} xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:foo=\"urn:unknown\"><w:body><mc:AlternateContent><mc:Choice Requires=\"wps\"><w:p><w:r><w:t>Choice</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent><mc:AlternateContent><mc:Choice Requires=\"foo\"><w:p><w:r><w:t>Unknown</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback2</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:body></w:document>"
+    let bytes: Vec<u8> = docx_parts([("word/document.xml", document)])?
+    let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+    assert doc.blocks.len() == 2u64
+    assert_para_text(doc.blocks[0].clone(), "Choice")
+    assert_para_text(doc.blocks[1].clone(), "Fallback2")
+}
+
+test "docx: table grid spans and vertical merges resolve" {
+    let document: str = "<w:document ${W}><w:body><w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>D</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p><w:r><w:t>cont</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>E</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"
+    let bytes: Vec<u8> = docx_parts([("word/document.xml", document)])?
+    let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+    match doc.blocks[0].clone() {
+        anydoc.model.Block.Table(t) => {
+            assert t.grid.len() == 3u64
+            assert t.grid[0].len() == 3u64
+            match t.grid[0][0].clone() {
+                anydoc.model.CellSlot.Origin(c) => assert c.col_span == 2u32,
+                _ => assert false,
+            }
+            match t.grid[0][2].clone() {
+                anydoc.model.CellSlot.Origin(c) => {
+                    assert_para_text(c.blocks[0].clone(), "B")
+                },
+                _ => assert false,
+            }
+            match t.grid[1][0].clone() {
+                anydoc.model.CellSlot.Origin(c) => assert c.row_span == 2u32,
+                _ => assert false,
+            }
+            match t.grid[2][0].clone() {
+                anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+                    assert origin_row == 1u64
+                    assert origin_col == 0u64
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "docx: table grid fillers and legacy hMerge fold" {
+    let document: str = "<w:document ${W}><w:body><w:tbl><w:tr><w:trPr><w:gridBefore w:val=\"1\"/><w:gridAfter w:val=\"1\"/></w:trPr><w:tc><w:p><w:r><w:t>M</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:hMerge w:val=\"restart\"/></w:tcPr><w:p><w:r><w:t>X</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:hMerge/></w:tcPr><w:p><w:r><w:t>Y</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"
+    let bytes: Vec<u8> = docx_parts([("word/document.xml", document)])?
+    let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+    match doc.blocks[0].clone() {
+        anydoc.model.Block.Table(t) => {
+            assert t.grid.len() == 2u64
+            assert t.grid[0].len() == 3u64
+            match t.grid[0][1].clone() {
+                anydoc.model.CellSlot.Origin(c) => {
+                    assert c.blocks.len() == 1u64
+                    assert_para_text(c.blocks[0].clone(), "M")
+                },
+                _ => assert false,
+            }
+            match t.grid[1][0].clone() {
+                anydoc.model.CellSlot.Origin(c) => {
+                    assert c.col_span == 2u32
+                    assert c.blocks.len() == 2u64
+                    assert_para_text(c.blocks[0].clone(), "X")
+                    assert_para_text(c.blocks[1].clone(), "Y")
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "docx: text boxes become blocks and fallback is skipped" {
+    let document: str = "<w:document ${W} xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><w:body><w:p><w:r><w:drawing><mc:AlternateContent><mc:Choice Requires=\"wps\"><wps:txbx><w:txbxContent><w:p><w:r><w:t>ChoiceBox</w:t></w:r></w:p></w:txbxContent></wps:txbx></mc:Choice><mc:Fallback><w:txbxContent><w:p><w:r><w:t>FallbackBox</w:t></w:r></w:p></w:txbxContent></mc:Fallback></mc:AlternateContent></w:drawing></w:r></w:p></w:body></w:document>"
+    let bytes: Vec<u8> = docx_parts([("word/document.xml", document)])?
+    let doc: anydoc.model.Document = anydoc.formats.docx.parse(bytes)?
+    assert doc.blocks.len() == 1u64
+    assert_para_text(doc.blocks[0].clone(), "ChoiceBox")
+}

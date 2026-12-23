@@ -1,0 +1,298 @@
+namespace anydoc.formats.docx.styles
+
+// WordprocessingML style table.
+//
+// Bold/italic/strike are *toggle properties* (ECMA-376 §17.7.3): within the
+// style hierarchy a `true` specification toggles the inherited value and a
+// `false` specification leaves it unchanged, so the style layers contribute
+// a true-count *parity* XORed over the `docDefaults` base. Direct run
+// formatting is absolute on/off.
+
+/// Per-property parity of `true` toggle specifications in a style chain.
+@derive(Copy, Eq)
+pub struct Toggles {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+}
+
+pub fn Toggles.empty() -> Toggles {
+    Toggles { bold: false, italic: false, strike: false }
+}
+
+pub fn Toggles.xor(a: Toggles, b: Toggles) -> Toggles {
+    Toggles {
+        bold: a.bold != b.bold,
+        italic: a.italic != b.italic,
+        strike: a.strike != b.strike,
+    }
+}
+
+pub fn Toggles.apply_over(t: Toggles, base: anydoc.model.Style) -> anydoc.model.Style {
+    anydoc.model.Style {
+        bold: base.bold != t.bold,
+        italic: base.italic != t.italic,
+        strike: base.strike != t.strike,
+        code: base.code,
+    }
+}
+
+pub struct Styles {
+    dom: anydoc.package.xml.Dom
+    chains: anydoc.shared.chain.StyleChains
+    /// docDefaults as absolute values (the base the toggles flip over).
+    pub doc_defaults: anydoc.model.Style
+}
+
+pub fn Styles.empty() -> Styles {
+    Styles {
+        dom: anydoc.package.xml.Dom { elems: [] },
+        chains: anydoc.shared.chain.StyleChains.new(),
+        doc_defaults: anydoc.model.Style.plain(),
+    }
+}
+
+pub fn Styles.parse(move dom: anydoc.package.xml.Dom, root: u64) -> Styles {
+    let chains: anydoc.shared.chain.StyleChains = anydoc.shared.chain.StyleChains.new()
+    for style in dom.find_all(root, anydoc.package.xml.NS_W, "style") {
+        match dom.attr(style, anydoc.package.xml.NS_W, "styleId") {
+            .Some(id) => {
+                let parent: Option<str> = match dom.find(style, anydoc.package.xml.NS_W, "basedOn") {
+                    .Some(e) => dom.attr(e, anydoc.package.xml.NS_W, "val"),
+                    .None => .None,
+                }
+                chains.insert(id, style, parent)
+            },
+            .None => {},
+        }
+    }
+    let doc_defaults: anydoc.model.Style = match dom.find(root, anydoc.package.xml.NS_W, "docDefaults") {
+        .Some(d) => match dom.find(d, anydoc.package.xml.NS_W, "rPrDefault") {
+            .Some(rd) => match dom.find(rd, anydoc.package.xml.NS_W, "rPr") {
+                .Some(rpr) => rpr_delta(dom, rpr).resolve(),
+                .None => anydoc.model.Style.plain(),
+            },
+            .None => anydoc.model.Style.plain(),
+        },
+        .None => anydoc.model.Style.plain(),
+    }
+    Styles { dom, chains, doc_defaults }
+}
+
+/// The parity of `true` toggle specifications along a style's `basedOn`
+/// chain. A `false` in a style leaves the inherited value unchanged.
+pub fn Styles.run_toggles(styles: Styles, id: str) -> Result<Toggles, anydoc.error.ConvertError> {
+    let parity: Toggles = Toggles.empty()
+    let ids: Vec<u64> = styles.chains.walk(id)?
+    for sid in ids {
+        match styles.dom.find(sid, anydoc.package.xml.NS_W, "rPr") {
+            .Some(rpr) => {
+                let t: Toggles = Toggles {
+                    bold: on_off(styles.dom, rpr, "b") == .Some(true),
+                    italic: on_off(styles.dom, rpr, "i") == .Some(true),
+                    strike: on_off(styles.dom, rpr, "strike") == .Some(true)
+                        || on_off(styles.dom, rpr, "dstrike") == .Some(true),
+                }
+                parity = parity.xor(t)
+            },
+            .None => {},
+        }
+    }
+    .Ok(parity)
+}
+
+/// Heading level a paragraph style resolves to, from its name
+/// (`heading N`, `Title`) or an `outlineLvl`, inherited through
+/// `basedOn`. Tri-state: `Some(None)` when the nearest specification is
+/// the explicit off value (`outlineLvl` 9), which stops inheritance.
+pub fn Styles.heading_level(
+    styles: Styles,
+    id: str,
+) -> Result<Option<Option<u8>>, anydoc.error.ConvertError> {
+    let ids: Vec<u64> = styles.chains.walk(id)?
+    for sid in ids {
+        let name: str = match styles.dom.find(sid, anydoc.package.xml.NS_W, "name") {
+            .Some(e) => match styles.dom.attr(e, anydoc.package.xml.NS_W, "val") {
+                .Some(v) => std.text.ascii_lower_str(v),
+                .None => "",
+            },
+            .None => "",
+        }
+        if name.starts_with("heading ") {
+            let restv: view str = name[8u64..]
+            let rest: str = restv.to_owned()
+            let trimmed: str = rest.trim()
+            match anydoc.formats.docx.numbering.parse_u8_opt(trimmed) {
+                .Some(level) => return .Ok(.Some(.Some(level))),
+                .None => {},
+            }
+        }
+        if name == "title" {
+            return .Ok(.Some(.Some(1u8)))
+        }
+        match styles.dom.find(sid, anydoc.package.xml.NS_W, "pPr") {
+            .Some(ppr) => match styles.dom.find(ppr, anydoc.package.xml.NS_W, "outlineLvl") {
+                .Some(ol) => match styles.dom.attr(ol, anydoc.package.xml.NS_W, "val") {
+                    .Some(v) => match anydoc.formats.docx.numbering.parse_u8_opt(v) {
+                        .Some(level) => {
+                            if level < 9u8 {
+                                return .Ok(.Some(.Some(level + 1u8)))
+                            } else {
+                                return .Ok(.Some(.None))
+                            }
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    .Ok(.None)
+}
+
+/// The block container a paragraph style names, inherited through
+/// `basedOn` (Word's `Quote`, Pandoc's `Source Code`, ...).
+pub fn Styles.block_style(
+    styles: Styles,
+    id: str,
+) -> Result<Option<anydoc.shared.blockstyle.BlockStyle>, anydoc.error.ConvertError> {
+    let ids: Vec<u64> = styles.chains.walk(id)?
+    for sid in ids {
+        match styles.dom.find(sid, anydoc.package.xml.NS_W, "name") {
+            .Some(e) => match styles.dom.attr(e, anydoc.package.xml.NS_W, "val") {
+                .Some(name) => match anydoc.shared.blockstyle.from_style_name(name) {
+                    .Some(bs) => return .Ok(.Some(bs)),
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    .Ok(.None)
+}
+
+/// The `numId` a paragraph style contributes, inherited through
+/// `basedOn`. An `ilvl` inside a style's `numPr` is ignored per ECMA-376
+/// §17.3.1.19 - the effective level comes from the abstract levels'
+/// `w:pStyle` bindings.
+pub fn Styles.style_num_pr(
+    styles: Styles,
+    id: str,
+) -> Result<Option<u64>, anydoc.error.ConvertError> {
+    let ids: Vec<u64> = styles.chains.walk(id)?
+    for sid in ids {
+        match styles.dom.find(sid, anydoc.package.xml.NS_W, "pPr") {
+            .Some(ppr) => match styles.dom.find(ppr, anydoc.package.xml.NS_W, "numPr") {
+                .Some(numpr) => match styles.dom.find(numpr, anydoc.package.xml.NS_W, "numId") {
+                    .Some(numid) => match styles.dom.attr(numid, anydoc.package.xml.NS_W, "val") {
+                        .Some(v) => match anydoc.formats.docx.numbering.parse_u64_opt(v) {
+                            .Some(n) => return .Ok(.Some(n)),
+                            .None => {},
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    .Ok(.None)
+}
+
+/// The numbering level a paragraph style binds to: the first style along
+/// the `basedOn` chain (child first) that one of the instance's abstract
+/// levels references via `w:pStyle`.
+pub fn Styles.style_numbering_level(
+    styles: Styles,
+    id: str,
+    instance: anydoc.formats.docx.numbering.Instance,
+) -> Result<Option<u64>, anydoc.error.ConvertError> {
+    let ids: Vec<u64> = styles.chains.walk(id)?
+    for sid in ids {
+        match styles.dom.attr(sid, anydoc.package.xml.NS_W, "styleId") {
+            .Some(style_id) => match instance.style_level(style_id) {
+                .Some(lvl) => return .Ok(.Some(lvl)),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    .Ok(.None)
+}
+
+/// The `numId` referenced by a numbering style's own `numPr`
+/// (`numStyleLink` contract), without inheritance.
+pub fn Styles.direct_num_id(styles: Styles, id: str) -> Option<u64> {
+    let style: u64 = match styles.chains.definition(id) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let ppr: u64 = match styles.dom.find(style, anydoc.package.xml.NS_W, "pPr") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let numpr: u64 = match styles.dom.find(ppr, anydoc.package.xml.NS_W, "numPr") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let numid: u64 = match styles.dom.find(numpr, anydoc.package.xml.NS_W, "numId") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let val: str = match styles.dom.attr(numid, anydoc.package.xml.NS_W, "val") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    anydoc.formats.docx.numbering.parse_u64_opt(val)
+}
+
+/// A `w:rPr` element as a tri-state delta - used only for *direct* run
+/// formatting, where specifications are absolute on/off.
+pub fn rpr_delta(dom: anydoc.package.xml.Dom, rpr: u64) -> anydoc.shared.delta.StyleDelta {
+    let s: Option<bool> = on_off(dom, rpr, "strike")
+    let d: Option<bool> = on_off(dom, rpr, "dstrike")
+    let strike: Option<bool> = if s.is_some() || d.is_some() {
+        let sv: bool = match s {
+            .Some(v) => v,
+            .None => false,
+        }
+        let dv: bool = match d {
+            .Some(v) => v,
+            .None => false,
+        }
+        .Some(sv || dv)
+    } else {
+        .None
+    }
+    anydoc.shared.delta.StyleDelta {
+        bold: on_off(dom, rpr, "b"),
+        italic: on_off(dom, rpr, "i"),
+        strike,
+        code: .None,
+    }
+}
+
+/// ST_OnOff: `1`/`true`/`on` (or no value) are true; `0`/`false`/`off` are
+/// false; an absent element is unspecified.
+pub fn on_off(dom: anydoc.package.xml.Dom, parent: u64, name: str) -> Option<bool> {
+    let elem: u64 = match dom.find(parent, anydoc.package.xml.NS_W, name) {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    match dom.attr(elem, anydoc.package.xml.NS_W, "val") {
+        .Some(v) => {
+            if v == "0" || v == "false" || v == "off" || v == "none" {
+                .Some(false)
+            } else {
+                .Some(true)
+            }
+        },
+        .None => .Some(true),
+    }
+}
