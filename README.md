@@ -12,29 +12,39 @@ parsers. The Node.js, Python, and WebAssembly bindings are **not** ported, and
 there are no hosted OCR or network options (the Rust crate has none). A
 minimal CLI entry exists only to build and run differential tests.
 
-**Status: Phase 2 complete.** Phase 0 shipped the scaffold,
-error/model/render/package/detect, CSV, EPUB, and PDF (via the built-in
-`pkg/pdf` seam). Phase 1 added the modern ZIP+XML formats — DOCX/DOCM,
-ODT/ODS/ODP, PPTX/PPTM/PPSX/PPSM, and XLSX/XLSM. Phase 2 adds the legacy
-formats — binary Word 97-2003 (`.doc`), binary PowerPoint (`.ppt`/`.pps`/
-`.pot`), OLE/BIFF `.xls`, binary `.xlsb`, and RTF — plus the shared legacy
-layer they need: a pure-Blood OLE2/CFB compound-file reader (header,
-FAT/DIFAT, directory tree, mini stream), checked little-endian readers,
-OfficeArt blip extraction, and WHATWG/encoding_rs-compatible code-page
-tables shared by DOC, RTF, and XLS. Every format is wired into
+**Status: Phase 3 complete.** Phase 0 shipped the scaffold,
+error/model/render/package/detect, CSV, EPUB, and a PDF seam. Phase 1 added
+the modern ZIP+XML formats — DOCX/DOCM, ODT/ODS/ODP, PPTX/PPTM/PPSX/PPSM, and
+XLSX/XLSM. Phase 2 added the legacy formats — binary Word 97-2003 (`.doc`),
+binary PowerPoint (`.ppt`/`.pps`/`.pot`), OLE/BIFF `.xls`, binary `.xlsb`,
+and RTF — plus the shared legacy layer they need: a pure-Blood OLE2/CFB
+compound-file reader (header, FAT/DIFAT, directory tree, mini stream),
+checked little-endian readers, OfficeArt blip extraction, and
+WHATWG/encoding_rs-compatible code-page tables shared by DOC, RTF, and XLS.
+Phase 3 swaps the PDF seam to the pure-Blood **pdf-inspector** port
+(`bangedorrunt/bloody-pdf-inspector`, package `pdf_inspector`, Git dep pinned
+in `package.blood`/`package.lock`): PDF conversion now emits pdf-inspector
+Markdown (headings, tables, lists, reading order, bidi) instead of plain
+extracted text, and maps `/Encrypt` to `Encrypted`, scanned/image-only pages
+to `NeedsOcr` with page numbers, and malformed/unsupported inputs as the
+reference does. Every format is wired into
 `to_markdown`/`to_markdown_bytes`/`to_document` and format detection;
 snapshot tests cover every fixture, the gated differential harness compares
 them against the Rust reference binary, and `pkg/verify` models cover the
 CFB FAT/directory walk, the PPT record stream, the XLS BIFF record stream,
-and the RTF lexer/group state machine. The PDF seam remains `pkg/pdf` until
-the Blood pdf-inspector port lands.
+the RTF lexer/group state machine, and the PDF seam protocol.
 
 ## Requirements
 
 - Blood 0.0.19 (`export PATH="$HOME/.blood/bin:$PATH"`).
-- Built-in Blood packages resolved from the package registry: `zip`, `pdf`,
-  `csv`, and `verify` (declared in `package.blood`; cached under
-  `.blood/pkgs/`). No other runtime dependencies.
+- Built-in Blood packages resolved from the package registry: `zip`, `csv`,
+  `verify`, and `pdf` (transitive via `pdf_inspector`; declared in
+  `package.blood`/`package.lock`, cached under `.blood/pkgs/`).
+- Git dependency `pdf_inspector` from
+  `https://github.com/bangedorrunt/bloody-pdf-inspector.git`, pinned to
+  `e58a130f5e356e2eb8d1cc3644275e2035ea1976` (Blood pdf-inspector Phase 1 at
+  `49eba90` plus the extraction per-page OCR routing fix). It depends on
+  `pkg/pdf`; the anydoc seam grants it `.Fs` for its file entry points.
 - The Rust reference source is vendored under `reference/anydoc/` at the
   pinned commit (`reference/anydoc/PINNED_COMMIT`) for fixtures, snapshots,
   and differential comparison. It is not built by the Blood gates.
@@ -45,7 +55,7 @@ the Blood pdf-inspector port lands.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check              # type/ownership/effect check
-blood test               # 474 tests (unit, fixture snapshot, property, verify model)
+blood test               # 499 tests (unit, fixture snapshot, property, verify model)
 blood lint src cli/src   # 0 warnings (advice only)
 blood build              # builds ./anydoc
 ./anydoc reference/anydoc/tests/fixtures/csv/sheet.csv
@@ -57,15 +67,21 @@ Gated differential test against the Rust reference binary:
 # Build the reference example from a full firecrawl/anydoc checkout:
 #   cargo build --example convert
 ANYDOC_DIFF=1 ANYDOC_REF_BIN=/path/to/anydoc/target/debug/examples/convert \
-  blood test src/differential_tests.blood
+  scripts/diff.sh
 ```
 
-The differential test compares stdout and exit code for every CSV, EPUB,
-DOCX, ODT, ODS, ODP, PPTX, XLSX, DOC, PPT, XLS, XLSB, and RTF fixture, the
-malformed DOCX/ODT/DOC/PPT/RTF fixtures, the `deepnest--errors.ppt` abuse
-fixture (including stderr), and the `NeedsOcr` error text for the
-scanned/mixed PDF fixtures. `pdf/text.pdf` is checked for success and
-non-empty output only (see gaps).
+`scripts/diff.sh` builds `./anydoc` if needed and runs the 67-case
+differential test (`src/differential_tests.blood`). It compares stdout, exit
+code, and (on failure) stderr for every CSV, EPUB, DOCX, ODT, ODS, ODP,
+PPTX, XLSX, DOC, PPT, XLS, XLSB, and RTF fixture, the malformed
+DOCX/ODT/DOC/PPT/RTF fixtures, the `deepnest--errors.ppt` abuse fixture, and
+the `NeedsOcr` error text for the scanned/mixed PDF fixtures
+(`handmade-mixed.pdf` → `page 2 of 2 needs OCR`, `handmade-scanned.pdf` →
+`all 2 pages need OCR`). `pdf/text.pdf` must succeed for both converters and
+match the recorded Blood pdf-inspector snapshot
+(`tests/snapshots/pdf_text.md`); its bytes differ from the reference binary
+because the reference anydoc uses pdf-inspector 1.14.2 while the Blood port
+tracks pdf-inspector main (see gaps).
 
 ## Public API
 
@@ -141,7 +157,7 @@ exactly-once span invariant).
 | `src/formats/detect.blood` | `src/formats/detect.rs` | content-based format detection |
 | `src/formats/csv.blood` | `src/formats/csv.rs` | CSV/TSV/semicolon/pipe parser |
 | `src/formats/epub.blood` | `src/formats/epub/mod.rs` | EPUB spine parser |
-| `src/formats/pdf.blood` | `src/formats/pdf.rs` | PDF seam over `pkg/pdf` |
+| `src/formats/pdf.blood` | `src/formats/pdf.rs` | PDF seam over the Blood `pdf_inspector` port (Markdown, OCR routing, error mapping) |
 | `src/formats/docx/*.blood` | `src/formats/docx/*.rs` | DOCX/DOCM parser (styles, numbering, content) |
 | `src/formats/odf/*.blood` | `src/formats/odf/*.rs` | ODT/ODS/ODP parser (styles, tables, text) |
 | `src/formats/pptx/*.blood` | `src/formats/pptx/*.rs` | PPTX/PPTM/PPSX/PPSM parser and cascade |
@@ -160,7 +176,8 @@ exactly-once span invariant).
 | `src/verify/ppt_record_model.blood` | — | `pkg/verify` PPT record-stream model + conformance SUT over `walk_bounded` |
 | `src/verify/biff_model.blood` | — | `pkg/verify` XLS BIFF record-stream model + conformance SUT over `biff_walk_step` |
 | `src/verify/rtf_lexer_model.blood` | — | `pkg/verify` RTF lexer/group state model + conformance SUT over the real lexer |
-| `cli/src/main.blood` | `examples/convert.rs` | minimal CLI for tests/differential |
+| `src/verify/pdf_seam_model.blood` | — | `pkg/verify` PDF seam protocol model + conformance SUT over the real seam helpers |
+| `cli/src/main.blood` | `examples/convert.rs` | minimal CLI for tests/differential (`-f`, `-o`, `--assets`, help/version) |
 
 ## Verification
 
@@ -256,17 +273,46 @@ exactly-once span invariant).
   `ignore-unicode-fallback`, `wrong-delimiter`) caught; honest proof
   survives; three broken SUTs caught.
 
+- **PDF seam tests and property tests** (`src/pdf_tests.blood`): error
+  mapping for every `PdfError` variant, `PdfType` debug names, OCR decision
+  invariants, trailing-newline/empty-Markdown finalization, the `text.pdf`
+  Markdown snapshot (`tests/snapshots/pdf_text.md`), `NeedsOcr` page numbers
+  for `handmade-mixed.pdf`/`handmade-scanned.pdf`, malformed/encrypted
+  errors, `to_document` unsupported, path conversion, and format detection.
+- **`pkg/verify` PDF seam model** (`src/verify/pdf_seam_model.blood` +
+  `pdf_seam_model_tests.blood`): bounded process → optional extraction →
+  OCR decision → finalize protocol over 4 PDF types, 2 page counts, 4
+  Markdown shapes, and 5 PDF error kinds; conformance over the real
+  `map_error`/`ocr_decision`/`finalize_markdown` helpers; five planted bugs
+  (`skip-extraction`, `encrypted-to-malformed`, `drop-newline`,
+  `wrong-type-name`, `empty-as-ok`) caught by `verify.breaks`; honest proof
+  survives; five broken SUTs caught as `ConformDrift`.
+
 ## Documented gaps and divergences
 
-- **PDF backend**: the reference uses `pdf-inspector`, which emits Markdown
-  directly and decodes font encodings/ToUnicode. This port routes PDFs
-  through the built-in `pkg/pdf` package (`src/formats/pdf.blood` is the
-  seam): it extracts raw content-stream text (7-bit ASCII single-byte fonts),
-  detects empty pages as `NeedsOcr` using the form-feed page terminators, and
-  reports `/Encrypt` as `Encrypted`. It does not produce Markdown structure
-  and does not decode custom font encodings (so `pdf/text.pdf` output is raw
-  glyph bytes, not the reference Markdown). Switching to the Blood
-  pdf-inspector port is a one-module change.
+- **PDF backend and pdf-inspector version drift**: PDFs now go through the
+  pure-Blood `pdf_inspector` port (Git dep pinned to
+  `e58a130f5e356e2eb8d1cc3644275e2035ea1976`), which emits Markdown directly
+  and mirrors the reference `src/formats/pdf.rs` call sequence
+  (`process_pdf_mem`, then `extract_pages_markdown_mem` for flagged pages,
+  then `NeedsOcr`/`Unsupported`/`Encrypted`/`Malformed` mapping). The
+  reference anydoc binary uses pdf-inspector **1.14.2**, while the Blood port
+  tracks pdf-inspector **main** (`fb599f2`, Phase 1 at `49eba90` plus the
+  extraction OCR routing fix). On `pdf/text.pdf` the Markdown therefore
+  differs from the reference 1.14.2 snapshot in heading/table layout (the H2
+  overuse threshold is tipped by main's line grouping), endnote superscript
+  (`<sup>i</sup>` vs inline `i`), and bidi order (logical Persian
+  `میخواهم` vs 1.14.2 visual `مهاوخیم`); the Blood output matches the Rust
+  pdf-inspector main output and is recorded in
+  `tests/snapshots/pdf_text.md`. The OCR error cases match the reference
+  exactly. Remaining pdf-inspector Phase 1 gaps: structure-tree table
+  detection for `2013-app2` (deferred to pdf-inspector Phase 2), full
+  layout/table complexity, complete bidi/RTL, embedded TrueType glyph names,
+  region/table APIs, math, furniture stripping, and Symbol/ZapfDingbats
+  base-14 widths. pdf-inspector has no `ResourceLimit` error variant; its
+  parse/limit failures map through `Parse` to `Malformed`, matching the
+  reference `map_error`. OCR/vision (pdfium/ort/oar-ocr, hosted OCR) is out
+  of scope.
 - **Legacy format gaps**: all legacy parsers are ported with no stubs. The
   CFB reader implements the `cfb` crate's permissive mode (header, FAT/DIFAT,
   directory tree, mini stream, read cap); it is read-only and does not
@@ -290,15 +336,14 @@ exactly-once span invariant).
 - **XML encoding**: the lenient DOM parser handles UTF-8, UTF-16LE/BE BOMs,
   and a `windows-1252`/`latin1` declaration; other declared encodings fall
   back to lossy UTF-8 (the reference uses `encoding_rs`).
-- **Logging**: reference `log::debug`/`log::warn` calls are omitted; they do
-  not change conversion behavior.
 - **ZIP limits**: `pkg/zip` enforces a 1 GiB archive byte cap in addition to
   the reference limits (100,000 entries, 128 MiB per entry, 512 MiB total).
 - **API shape**: `to_markdown_bytes`/`to_document` take `Option<Format>`
   rather than `impl Into<Option<Format>>`; `Format::from_path` takes `str`.
 - **CLI**: minimal mirror of `examples/convert.rs` (`<file>`, `-f/--format`,
-  `-o/--output`, `--assets` accepted but ignored) plus `--version`/`-V` and
-  `--help`/`-h`; no stdin, no OCR options, no timing line on stderr.
+  `-o/--output`, `--assets <dir>` writing embedded assets with the reference
+  naming/extension/count message) plus `--version`/`-V` and `--help`/`-h`;
+  no stdin, no OCR options, no timing line on stderr.
 
 ## Reference
 

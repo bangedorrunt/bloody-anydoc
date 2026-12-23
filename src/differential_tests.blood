@@ -97,13 +97,21 @@ test "differential: every fixture matches Rust anydoc (ANYDOC_DIFF=1)" {
                     failures.push(msg)
                 }
             }
-            // text.pdf: pkg/pdf extracts raw text while pdf-inspector emits
-            // Markdown; both must succeed, bytes are a documented gap.
+            // text.pdf: the reference anydoc uses pdf-inspector 1.14.2 while
+            // the Blood port tracks pdf-inspector main (bidi, superscript,
+            // heading/layout changes), so the Markdown bytes differ; both must
+            // succeed and our output must match the recorded Blood
+            // pdf-inspector snapshot.
             let text_pdf: str = "reference/anydoc/tests/fixtures/pdf/text.pdf"
             let r: std.sys.Output = run_bin(ref_bin, [text_pdf.clone()])?
             let b: std.sys.Output = run_bin(our_bin, [text_pdf.clone()])?
             if exit_code(r) != 0i32 || exit_code(b) != 0i32 || b.stdout.is_empty() {
                 failures.push("pdf/text.pdf: expected both converters to succeed with non-empty output")
+            } else {
+                let want: str = std.sys.Fs.read_text("tests/snapshots/pdf_text.md")?
+                if b.stdout != want {
+                    failures.push("pdf/text.pdf: Blood output does not match tests/snapshots/pdf_text.md")
+                }
             }
             if !failures.is_empty() {
                 let msg: str = ""

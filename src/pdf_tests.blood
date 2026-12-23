@@ -1,0 +1,260 @@
+namespace anydoc.pdf_tests
+
+test "pdf seam: map_error mirrors the reference contract" {
+    let e1 = anydoc.formats.pdf.map_error(pdf_inspector.PdfError.Encrypted)
+    match e1 {
+        anydoc.error.ConvertError.Encrypted => {},
+        _ => assert false,
+    }
+    let e2 = anydoc.formats.pdf.map_error(pdf_inspector.PdfError.Io { message: "disk" })
+    match e2 {
+        anydoc.error.ConvertError.Io(m) => assert m == "disk",
+        _ => assert false,
+    }
+    let e3 = anydoc.formats.pdf.map_error(pdf_inspector.PdfError.NotAPdf { hint: "file is empty" })
+    match e3 {
+        anydoc.error.ConvertError.Malformed { part, detail } => {
+            assert part is .None
+            assert detail == "not a PDF: file is empty"
+        },
+        _ => assert false,
+    }
+    let e4 = anydoc.formats.pdf.map_error(pdf_inspector.PdfError.InvalidStructure)
+    match e4 {
+        anydoc.error.ConvertError.Malformed { part, detail } => {
+            assert part is .None
+            assert detail == "invalid PDF structure"
+        },
+        _ => assert false,
+    }
+    let e5 = anydoc.formats.pdf.map_error(pdf_inspector.PdfError.Parse { message: "bad xref" })
+    match e5 {
+        anydoc.error.ConvertError.Malformed { part, detail } => {
+            assert part is .None
+            assert detail == "bad xref"
+        },
+        _ => assert false,
+    }
+}
+
+test "pdf seam: pdf_type_debug matches Rust Debug names" {
+    assert anydoc.formats.pdf.pdf_type_debug(pdf_inspector.PdfType.TextBased) == "TextBased"
+    assert anydoc.formats.pdf.pdf_type_debug(pdf_inspector.PdfType.Scanned) == "Scanned"
+    assert anydoc.formats.pdf.pdf_type_debug(pdf_inspector.PdfType.ImageBased) == "ImageBased"
+    assert anydoc.formats.pdf.pdf_type_debug(pdf_inspector.PdfType.Mixed) == "Mixed"
+}
+
+test "pdf seam: ocr_decision only errors when extraction still flags pages" {
+    let none: Vec<u32> = []
+    let some: Vec<u32> = []
+    some.push(2u32)
+    assert anydoc.formats.pdf.ocr_decision(none.clone(), none.clone(), 2u32).is_ok()
+    assert anydoc.formats.pdf.ocr_decision(some.clone(), none.clone(), 2u32).is_ok()
+    let res = anydoc.formats.pdf.ocr_decision(some.clone(), some.clone(), 2u32)
+    match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.NeedsOcr { pages, page_count } => {
+                assert pages.len() == 1u64
+                assert pages[0] == 2u32
+                assert page_count == 2u32
+            },
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "pdf seam: finalize_markdown normalizes trailing newline and rejects empty" {
+    let ok1 = anydoc.formats.pdf.finalize_markdown(.Some("# Title"), pdf_inspector.PdfType.TextBased, 1u32)
+    match ok1 {
+        .Ok(md) => assert md == "# Title\n",
+        .Err(_) => assert false,
+    }
+    let ok2 = anydoc.formats.pdf.finalize_markdown(.Some("# Title\n"), pdf_inspector.PdfType.TextBased, 1u32)
+    match ok2 {
+        .Ok(md) => assert md == "# Title\n",
+        .Err(_) => assert false,
+    }
+    let ok3 = anydoc.formats.pdf.finalize_markdown(.Some("# Title\n\n"), pdf_inspector.PdfType.TextBased, 1u32)
+    match ok3 {
+        .Ok(md) => assert md == "# Title\n\n",
+        .Err(_) => assert false,
+    }
+    let empty = anydoc.formats.pdf.finalize_markdown(.Some("   \n"), pdf_inspector.PdfType.Mixed, 3u32)
+    match empty {
+        .Err(e) => {
+            assert e.code() == "unsupported"
+            assert e.message() == "unsupported input: PDF has no extractable text (Mixed, 3 pages)"
+        },
+        .Ok(_) => assert false,
+    }
+    let none = anydoc.formats.pdf.finalize_markdown(.None, pdf_inspector.PdfType.Scanned, 2u32)
+    match none {
+        .Err(e) => assert e.message() == "unsupported input: PDF has no extractable text (Scanned, 2 pages)",
+        .Ok(_) => assert false,
+    }
+}
+
+test "pdf seam property: finalize_markdown output always ends with one newline" {
+    let types: [pdf_inspector.PdfType; 4] = [pdf_inspector.PdfType.TextBased, pdf_inspector.PdfType.Scanned, pdf_inspector.PdfType.ImageBased, pdf_inspector.PdfType.Mixed]
+    let samples: [str; 4] = ["x", "x\n", "  x  ", "line1\nline2"]
+    for t in types {
+        for s in samples {
+            let r = anydoc.formats.pdf.finalize_markdown(.Some(s.clone()), t, 1u32)
+            match r {
+                .Ok(md) => {
+                    assert md.ends_with("\n")
+                    assert !md.ends_with("\n\n")
+                    assert md.trim() == s.trim()
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "pdf seam property: ocr_decision preserves extracted pages and page count" {
+    let flagged: Vec<u32> = []
+    flagged.push(0u32)
+    flagged.push(1u32)
+    let extracted: Vec<u32> = []
+    extracted.push(1u32)
+    extracted.push(2u32)
+    let r = anydoc.formats.pdf.ocr_decision(flagged, extracted, 5u32)
+    match r {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.NeedsOcr { pages, page_count } => {
+                assert pages.len() == 2u64
+                assert pages[0] == 1u32
+                assert pages[1] == 2u32
+                assert page_count == 5u32
+                assert e.message() == "pages 1-2 of 5 need OCR"
+            },
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "pdf: text fixture emits pdf-inspector Markdown snapshot" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/pdf/text.pdf")?
+        let md: str = anydoc.to_markdown_bytes(bytes, .Some(anydoc.Format.Pdf))?
+        let want: str = std.sys.Fs.read_text("tests/snapshots/pdf_text.md")?
+        assert md == want
+        assert md.contains("# Fixture Document")
+        assert md.contains("## Lists")
+        assert md.contains("**bold**")
+        assert md.contains("*italic*")
+        assert md.contains("<s>struck</s>")
+        assert md.contains("1.First numbered")
+        assert md.contains("•Bullet one")
+        assert md.contains("## Notes and special text")
+        assert md.contains("میخواهم")
+        assert md.contains("<sup>i</sup>")
+        assert md.contains("## Links and anchors")
+        assert md.contains("## Quote and code")
+        assert md.ends_with("\n")
+        assert !md.ends_with("\n\n")
+    }
+}
+
+test "pdf: scanned and mixed fixtures report NeedsOcr page numbers" {
+    provide { std.sys.SystemFs } {
+        let mixed: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/pdf/handmade-mixed.pdf")?
+        let r1: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(mixed, .Some(anydoc.Format.Pdf))
+        match r1 {
+            .Err(e) => {
+                assert e.code() == "needsOcr"
+                assert e.message() == "page 2 of 2 needs OCR"
+                match e {
+                    anydoc.error.ConvertError.NeedsOcr { pages, page_count } => {
+                        assert pages.len() == 1u64
+                        assert pages[0] == 2u32
+                        assert page_count == 2u32
+                    },
+                    _ => assert false,
+                }
+            },
+            .Ok(_) => assert false,
+        }
+        let scanned: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/pdf/handmade-scanned.pdf")?
+        let r2: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(scanned, .Some(anydoc.Format.Pdf))
+        match r2 {
+            .Err(e) => {
+                assert e.code() == "needsOcr"
+                assert e.message() == "all 2 pages need OCR"
+                match e {
+                    anydoc.error.ConvertError.NeedsOcr { pages, page_count } => {
+                        assert pages.len() == 2u64
+                        assert pages[0] == 1u32
+                        assert pages[1] == 2u32
+                        assert page_count == 2u32
+                    },
+                    _ => assert false,
+                }
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "pdf: malformed inputs map to Malformed" {
+    let bad: Vec<u8> = std.bytes.of_str("%PDF-1.7\nnot a pdf\n")
+    let r1: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bad, .Some(anydoc.Format.Pdf))
+    match r1 {
+        .Err(e) => {
+            assert e.code() == "malformed"
+            assert e.message() == "malformed document: invalid PDF structure"
+        },
+        .Ok(_) => assert false,
+    }
+    let empty: Vec<u8> = []
+    let r2: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(empty, .Some(anydoc.Format.Pdf))
+    match r2 {
+        .Err(e) => {
+            assert e.code() == "malformed"
+            assert e.message() == "malformed document: not a PDF: file is empty"
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "pdf: /Encrypt reports Encrypted" {
+    let bytes: Vec<u8> = std.bytes.of_str("%PDF-1.7\n1 0 obj << /Encrypt 2 0 R >> endobj\n")
+    let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(anydoc.Format.Pdf))
+    match res {
+        .Err(e) => {
+            assert e.code() == "encrypted"
+            assert e.message() == "document is encrypted"
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "pdf: to_document is unsupported" {
+    let bytes: Vec<u8> = std.bytes.of_str("%PDF-1.7\n")
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.to_document(bytes, .Some(anydoc.Format.Pdf))
+    match res {
+        .Err(e) => {
+            assert e.code() == "unsupported"
+            assert e.message() == "unsupported input: PDF converts directly to Markdown; use to_markdown or to_markdown_bytes"
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "pdf: to_markdown path reads and converts" {
+    provide { std.sys.SystemFs } {
+        let md: str = anydoc.to_markdown("reference/anydoc/tests/fixtures/pdf/text.pdf")?
+        assert md.contains("# Fixture Document")
+        assert md.ends_with("\n")
+    }
+}
+
+test "pdf: format detection and extension" {
+    let bytes: Vec<u8> = std.bytes.of_str("%PDF-1.7\n")
+    assert anydoc.Format.from_bytes(bytes) == .Some(anydoc.Format.Pdf)
+    assert anydoc.Format.from_extension("pdf") == .Some(anydoc.Format.Pdf)
+    assert anydoc.Format.from_extension("PDF") == .Some(anydoc.Format.Pdf)
+}
