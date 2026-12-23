@@ -1,0 +1,201 @@
+namespace anydoc.formats.rtf.lexer
+
+// Position-explicit RTF lexer. `\binN` consumes exactly N raw bytes, so
+// binary payloads can never corrupt group state; unbalanced groups are the
+// caller's to recover (deliberately, with a log).
+
+pub enum Token {
+    Open
+    Close
+    Word { name: str, param: Option<i32> }
+    Symbol(u8)
+    Hex(u8)
+    Byte(u8)
+    Bin(Vec<u8>)
+}
+
+pub struct Lexer {
+    pub bytes: Vec<u8>
+    pub pos: u64
+}
+
+pub fn Lexer.new(bytes: Vec<u8>) -> Lexer {
+    Lexer { bytes: bytes.clone(), pos: 0u64 }
+}
+
+fn is_ascii_alphabetic(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 97u8 + 10u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 65u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+pub fn Lexer.next_token(mut l: Lexer) -> Option<Token> {
+    while true {
+        if l.pos >= l.bytes.len() {
+            return .None
+        }
+        let b: u8 = l.bytes[l.pos]
+        l.pos = l.pos + 1u64
+        if b == 123u8 {
+            return .Some(Token.Open)
+        }
+        if b == 125u8 {
+            return .Some(Token.Close)
+        }
+        if b == 92u8 {
+            return control(mut l)
+        }
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            continue
+        }
+        return .Some(Token.Byte(b))
+    }
+    .None
+}
+
+fn control(mut l: Lexer) -> Option<Token> {
+    if l.pos >= l.bytes.len() {
+        return .None
+    }
+    let b: u8 = l.bytes[l.pos]
+    if !is_ascii_alphabetic(b) {
+        l.pos = l.pos + 1u64
+        // A reader treats `\` before CR or LF as a paragraph mark; the
+        // trailing LF of a CRLF pair is skipped as plain-text whitespace.
+        if b == 13u8 || b == 10u8 {
+            return .Some(Token.Word { name: "par", param: .None })
+        }
+        if b == 39u8 {
+            if l.pos + 2u64 > l.bytes.len() {
+                return .Some(Token.Byte(39u8))
+            }
+            let hi_b: u8 = l.bytes[l.pos]
+            let lo_b: u8 = l.bytes[l.pos + 1u64]
+            let hi: Option<u8> = hex_digit(hi_b)
+            let lo: Option<u8> = hex_digit(lo_b)
+            match (hi, lo) {
+                (.Some(h), .Some(lv)) => {
+                    l.pos = l.pos + 2u64
+                    return .Some(Token.Hex(h * 16u8 + lv))
+                },
+                _ => return .Some(Token.Byte(39u8)),
+            }
+        }
+        return .Some(Token.Symbol(b))
+    }
+    let start: u64 = l.pos
+    while l.pos < l.bytes.len() && is_ascii_alphabetic(l.bytes[l.pos]) {
+        l.pos = l.pos + 1u64
+    }
+    let name: str = std.text.from_utf8_slice(l.bytes.view_of()[start..l.pos]) ?? ""
+    let param: Option<i32> = .None
+    let negative: bool = false
+    if l.pos < l.bytes.len() && l.bytes[l.pos] == 45u8 {
+        negative = true
+        l.pos = l.pos + 1u64
+    }
+    let num_start: u64 = l.pos
+    while l.pos < l.bytes.len() && is_ascii_digit(l.bytes[l.pos]) {
+        l.pos = l.pos + 1u64
+    }
+    if l.pos > num_start {
+        let digits: str = std.text.from_utf8_slice(l.bytes.view_of()[num_start..l.pos]) ?? "0"
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(digits)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        match parsed {
+            .Some(n) => {
+                let signed: i64 = if negative { -n } else { n }
+                let clamped: i64 = if signed < -2147483648i64 {
+                    -2147483648i64
+                } else if signed > 2147483647i64 {
+                    2147483647i64
+                } else {
+                    signed
+                }
+                param = .Some(clamped.to_i32())
+            },
+            .None => {},
+        }
+    } else if negative {
+        l.pos = l.pos - 1u64
+    }
+    // One space after a control word is part of the control.
+    if l.pos < l.bytes.len() && l.bytes[l.pos] == 32u8 {
+        l.pos = l.pos + 1u64
+    }
+    if name == "bin" {
+        let n_i32: i32 = match param { .Some(p) => p, .None => 0i32 }
+        let n: u64 = if n_i32 > 0i32 { n_i32.to_u64() } else { 0u64 }
+        let end: u64 = if l.pos + n > l.bytes.len() { l.bytes.len() } else { l.pos + n }
+        let payload: Vec<u8> = l.bytes.view_of()[l.pos..end].to_vec()
+        l.pos = end
+        return .Some(Token.Bin(payload))
+    }
+    .Some(Token.Word { name, param })
+}
+
+/// Extract the balanced content of destination groups named `name`
+/// (`{\name ...}` or `{\*\name ...}`), bin-aware. Returns the byte ranges of
+/// the group bodies including the destination word.
+pub fn destination_groups(bytes: Vec<u8>, name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let lexer: Lexer = Lexer.new(bytes.clone())
+    let depth: u64 = 0u64
+    let expecting_word_at: Option<u64> = .None
+    let capture: Option<(u64, u64)> = .None
+    while true {
+        let before: u64 = lexer.pos
+        let tok_opt: Option<Token> = lexer.next_token()
+        let token: Token = match tok_opt {
+            .Some(t) => t,
+            .None => break,
+        }
+        match token {
+            Token.Open => {
+                depth = depth + 1u64
+                expecting_word_at = .Some(depth)
+            },
+            Token.Close => {
+                match capture {
+                    .Some((d, start)) => {
+                        if depth == d {
+                            out.push(bytes.view_of()[start..before].to_vec())
+                            capture = .None
+                        }
+                    },
+                    .None => {},
+                }
+                depth = if depth > 0u64 { depth - 1u64 } else { 0u64 }
+                expecting_word_at = .None
+            },
+            Token.Symbol(b) => {
+                if b == 42u8 && expecting_word_at == .Some(depth) {
+                    // `\*` before the destination word keeps expecting it.
+                } else {
+                    expecting_word_at = .None
+                }
+            },
+            Token.Word { name: w, .. } => {
+                if expecting_word_at == .Some(depth) && w == name && capture.is_none() {
+                    capture = .Some((depth, lexer.pos))
+                }
+                expecting_word_at = .None
+            },
+            _ => expecting_word_at = .None,
+        }
+    }
+    out
+}

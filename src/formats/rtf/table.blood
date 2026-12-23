@@ -1,0 +1,245 @@
+namespace anydoc.formats.rtf.table
+
+// RTF table assembly: cell properties captured at `\cellx` time, per-depth
+// row accumulation (nested tables live at `\itap` depth); the canonical
+// grid construction is the shared edge-based assembly (`shared::grid`).
+
+struct RowBuild {
+    cells: Vec<(Vec<anydoc.model.Block>, anydoc.shared.grid.CellProp)>
+    header: bool
+}
+
+fn RowBuild.default() -> RowBuild {
+    RowBuild { cells: [], header: false }
+}
+
+struct TableBuild {
+    rows: Vec<RowBuild>
+    /// Props declared by the current `\trowd ... \cellx` run.
+    row_props: Vec<anydoc.shared.grid.CellProp>
+    prop_cursor: u64
+    pending_prop: anydoc.shared.grid.CellProp
+    row: RowBuild
+    row_header: bool
+}
+
+fn TableBuild.default() -> TableBuild {
+    TableBuild {
+        rows: [],
+        row_props: [],
+        prop_cursor: 0u64,
+        pending_prop: anydoc.shared.grid.CellProp.default(),
+        row: RowBuild.default(),
+        row_header: false,
+    }
+}
+
+/// Table builders indexed by nesting depth - 1, plus the per-depth pending
+/// cell content.
+pub struct TableState {
+    tables: Vec<TableBuild>
+    cell_blocks: Vec<Vec<anydoc.model.Block>>
+    cell_runs: Vec<anydoc.shared.blockstyle.StyledRun>
+}
+
+pub fn TableState.new() -> TableState {
+    TableState {
+        tables: [],
+        cell_blocks: [[]],
+        cell_runs: [anydoc.shared.blockstyle.StyledRun.new()],
+    }
+}
+
+/// Deepest depth with a builder allocated.
+pub fn TableState.depth(s: TableState) -> u64 {
+    s.tables.len()
+}
+
+fn ensure_cell_depth(mut s: TableState, depth: u64) {
+    while s.cell_blocks.len() < depth {
+        s.cell_blocks.push([])
+    }
+    while s.cell_runs.len() < depth {
+        s.cell_runs.push(anydoc.shared.blockstyle.StyledRun.new())
+    }
+}
+
+fn ensure_table(mut s: TableState, depth: u64) {
+    while s.tables.len() < depth {
+        s.tables.push(TableBuild.default())
+    }
+    ensure_cell_depth(mut s, depth)
+}
+
+fn flush_cell_run(mut s: TableState, depth: u64) {
+    ensure_cell_depth(mut s, depth)
+    let blocks: Vec<anydoc.model.Block> = std.mem.take(mut s.cell_blocks[depth - 1u64])
+    let run: anydoc.shared.blockstyle.StyledRun = std.mem.replace(
+        mut s.cell_runs[depth - 1u64],
+        anydoc.shared.blockstyle.StyledRun.new(),
+    )
+    run.flush(mut blocks)
+    s.cell_blocks[depth - 1u64] = blocks
+    s.cell_runs[depth - 1u64] = run
+}
+
+/// `\trowd`: reset the row's declared properties.
+pub fn TableState.begin_row(mut s: TableState, depth: u64) {
+    ensure_table(mut s, depth)
+    s.tables[depth - 1u64].row_props.clear()
+    s.tables[depth - 1u64].prop_cursor = 0u64
+    s.tables[depth - 1u64].pending_prop = anydoc.shared.grid.CellProp.default()
+    s.tables[depth - 1u64].row_header = false
+}
+
+/// `\trhdr`: the row repeats as a header.
+pub fn TableState.mark_header_row(mut s: TableState, depth: u64) {
+    ensure_table(mut s, depth)
+    s.tables[depth - 1u64].row_header = true
+}
+
+/// The property slot the next `\cellx` will seal.
+pub fn TableState.pending_prop(mut s: TableState, depth: u64) -> anydoc.shared.grid.CellProp {
+    ensure_table(mut s, depth)
+    s.tables[depth - 1u64].pending_prop
+}
+
+pub fn TableState.set_pending_prop(
+    mut s: TableState,
+    depth: u64,
+    prop: anydoc.shared.grid.CellProp,
+) {
+    ensure_table(mut s, depth)
+    s.tables[depth - 1u64].pending_prop = prop
+}
+
+/// `\cellxN`: seal the pending properties with the right boundary.
+pub fn TableState.declare_cell(mut s: TableState, depth: u64, right: i64) {
+    ensure_table(mut s, depth)
+    let prop: anydoc.shared.grid.CellProp = s.tables[depth - 1u64].pending_prop
+    s.tables[depth - 1u64].pending_prop = anydoc.shared.grid.CellProp.default()
+    prop.right = right
+    s.tables[depth - 1u64].row_props.push(prop)
+}
+
+/// A paragraph ended inside a cell at `depth`.
+pub fn TableState.push_cell_paragraph(
+    mut s: TableState,
+    depth: u64,
+    style: Option<anydoc.shared.blockstyle.BlockStyle>,
+    move inlines: Vec<anydoc.model.Inline>,
+) {
+    ensure_cell_depth(mut s, depth)
+    let blocks: Vec<anydoc.model.Block> = std.mem.take(mut s.cell_blocks[depth - 1u64])
+    let run: anydoc.shared.blockstyle.StyledRun = std.mem.replace(
+        mut s.cell_runs[depth - 1u64],
+        anydoc.shared.blockstyle.StyledRun.new(),
+    )
+    match style {
+        .Some(st) => run.push(st, move inlines, mut blocks),
+        .None => {
+            run.flush(mut blocks)
+            if !anydoc.model.inlines_are_empty(inlines) {
+                blocks.push(anydoc.model.Block.Paragraph(inlines))
+            }
+        },
+    }
+    s.cell_blocks[depth - 1u64] = blocks
+    s.cell_runs[depth - 1u64] = run
+}
+
+/// Whether unfinished cell content is pending at `depth`.
+pub fn TableState.has_pending_cell(mut s: TableState, depth: u64) -> bool {
+    flush_cell_run(mut s, depth)
+    !s.cell_blocks[depth - 1u64].is_empty()
+}
+
+/// Whether a row at `depth` is partially built (pending cell content or
+/// already-closed cells awaiting their `\row`).
+pub fn TableState.has_partial_row(mut s: TableState, depth: u64) -> bool {
+    if TableState.has_pending_cell(mut s, depth) {
+        return true
+    }
+    if depth >= 1u64 && depth <= s.tables.len() {
+        return !s.tables[depth - 1u64].row.cells.is_empty()
+    }
+    false
+}
+
+/// `\cell` / `\nestcell`: close the cell, folding in any completed
+/// deeper table.
+pub fn TableState.end_cell(
+    mut s: TableState,
+    depth: u64,
+    style: Option<anydoc.shared.blockstyle.BlockStyle>,
+    move inlines: Vec<anydoc.model.Inline>,
+) -> Result<(), anydoc.error.ConvertError> {
+    TableState.push_cell_paragraph(mut s, depth, style, move inlines)
+    flush_cell_run(mut s, depth)
+    // A deeper completed table belongs inside this cell.
+    flush_into_cell(mut s, depth + 1u64, depth)?
+    let blocks: Vec<anydoc.model.Block> = std.mem.take(mut s.cell_blocks[depth - 1u64])
+    ensure_table(mut s, depth)
+    let prop: anydoc.shared.grid.CellProp = if s.tables[depth - 1u64].prop_cursor < s.tables[depth - 1u64].row_props.len() {
+        s.tables[depth - 1u64].row_props[s.tables[depth - 1u64].prop_cursor]
+    } else {
+        anydoc.shared.grid.CellProp.default()
+    }
+    s.tables[depth - 1u64].prop_cursor = s.tables[depth - 1u64].prop_cursor + 1u64
+    s.tables[depth - 1u64].row.cells.push((blocks, prop))
+    .Ok(())
+}
+
+/// `\row` / `\nestrow`: close the row (its last cell must already be
+/// closed by the caller).
+pub fn TableState.end_row(mut s: TableState, depth: u64) {
+    ensure_table(mut s, depth)
+    let row: RowBuild = std.mem.replace(mut s.tables[depth - 1u64].row, RowBuild.default())
+    row.header = s.tables[depth - 1u64].row_header
+    s.tables[depth - 1u64].prop_cursor = 0u64
+    if !row.cells.is_empty() {
+        s.tables[depth - 1u64].rows.push(row)
+    }
+}
+
+/// Take the finished table at `depth` as a block, if it has any rows.
+pub fn TableState.take_table(
+    mut s: TableState,
+    depth: u64,
+) -> Result<Option<anydoc.model.Block>, anydoc.error.ConvertError> {
+    if s.tables.len() < depth || s.tables[depth - 1u64].rows.is_empty() {
+        return .Ok(.None)
+    }
+    let t: TableBuild = std.mem.replace(mut s.tables[depth - 1u64], TableBuild.default())
+    let rows: Vec<anydoc.shared.grid.GridRow> = []
+    for r in move t.rows {
+        rows.push(anydoc.shared.grid.GridRow { cells: r.cells, header: r.header })
+    }
+    anydoc.shared.grid.build_edge_table(rows)
+}
+
+/// Build a finished table at `depth` into cell blocks one level up.
+fn flush_into_cell(
+    mut s: TableState,
+    depth: u64,
+    into: u64,
+) -> Result<(), anydoc.error.ConvertError> {
+    match TableState.take_table(mut s, depth)? {
+        .Some(block) => {
+            flush_cell_run(mut s, into)
+            s.cell_blocks[into - 1u64].push(block)
+        },
+        .None => {},
+    }
+    .Ok(())
+}
+
+/// Collapse any dangling nested tables outward into their parent cells.
+pub fn TableState.collapse_nested(mut s: TableState) -> Result<(), anydoc.error.ConvertError> {
+    let depth: u64 = s.tables.len()
+    while depth >= 2u64 {
+        flush_into_cell(mut s, depth, depth - 1u64)?
+        depth = depth - 1u64
+    }
+    .Ok(())
+}

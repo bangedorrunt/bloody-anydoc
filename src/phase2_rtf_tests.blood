@@ -1,0 +1,726 @@
+namespace anydoc.phase2_rtf_tests
+
+priv fn snapshot_body(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text(path)?
+    let lines: Vec<str> = text.lines()
+    let out: str = ""
+    let i: u64 = 4u64
+    while i < lines.len() {
+        if i > 4u64 {
+            out.push("\n")
+        }
+        out.push(lines[i].clone())
+        i = i + 1u64
+    }
+    out.push("\n")
+    out
+}
+
+priv fn check_fixture(dir: str, fixture: str, snap: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read("reference/anydoc/tests/fixtures/${dir}/${fixture}")? } catch { std.sys.IoError { .. } => return .Err("io error reading ${fixture}") }
+    let want: str = try { snapshot_body("reference/anydoc/tests/snapshots/${snap}")? } catch { _ => return .Err("io error reading ${snap}") }
+    let fmt: Option<anydoc.Format> = match anydoc.Format.from_bytes(bytes.clone()) {
+        .Some(f) => .Some(f),
+        .None => anydoc.Format.from_path("${dir}/${fixture}"),
+    }
+    let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, fmt)
+    let got: str = match res {
+        .Ok(md) => md,
+        .Err(e) => "ERROR: ${e.message()}",
+    }
+    let got_line: str = got.clone()
+    if !got_line.ends_with("\n") {
+        got_line.push("\n")
+    }
+    if got_line != want {
+        return .Err("snapshot mismatch for ${dir}/${fixture}\n--- want ---\n${want}\n--- got ---\n${got_line}\n")
+    }
+    .Ok(())
+}
+
+test "phase2 rtf snapshots: rtf fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 6] = [
+            ("handmade-bin.rtf", "snapshots__rtf__handmade-bin.rtf.snap"),
+            ("handmade-blockstyle.rtf", "snapshots__rtf__handmade-blockstyle.rtf.snap"),
+            ("handmade-cocoa.rtf", "snapshots__rtf__handmade-cocoa.rtf.snap"),
+            ("handmade-math.rtf", "snapshots__rtf__handmade-math.rtf.snap"),
+            ("handmade-merge.rtf", "snapshots__rtf__handmade-merge.rtf.snap"),
+            ("text.rtf", "snapshots__rtf__text.rtf.snap"),
+        ]
+        let failures: Vec<str> = []
+        for (fixture, snap) in cases {
+            match check_fixture("rtf", fixture, snap) {
+                .Ok(_) => {},
+                .Err(msg) => failures.push(msg),
+            }
+        }
+        if !failures.is_empty() {
+            let all: str = ""
+            for f in failures {
+                all.push(f)
+                all.push("\n")
+            }
+            let _ = dbg(all.clone())
+            assert false
+        }
+    }
+}
+
+test "phase2 rtf snapshots: malformed unbalanced fixture matches reference snapshot" {
+    provide { std.sys.SystemFs } {
+        match check_fixture("malformed", "unbalanced--recovers.rtf", "snapshots__malformed__unbalanced--recovers.rtf.snap") {
+            .Ok(_) => assert true,
+            .Err(msg) => {
+                let _ = dbg(msg.clone())
+                assert false
+            },
+        }
+    }
+}
+
+test "rtf: non-rtf input is malformed" {
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.formats.rtf.parse(std.bytes.of_str("hello"))
+    match res {
+        .Err(e) => {
+            assert e.message() == "malformed document: not an RTF file"
+            assert e.code() == "malformed"
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "rtf: inline picture is retained as an asset" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/rtf/text.rtf")?
+        let doc: anydoc.model.Document = anydoc.to_document(bytes, .Some(anydoc.Format.Rtf))?
+        let found: bool = false
+        for a in doc.assets {
+            if a.media_type == "image/png" {
+                assert a.bytes.len() >= 4u64
+                assert a.bytes[0] == 137u8 && a.bytes[1] == 80u8 && a.bytes[2] == 78u8 && a.bytes[3] == 71u8
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "rtf: missing list table keeps listtext marker" {
+    let doc: anydoc.model.Document = anydoc.formats.rtf.parse(std.bytes.of_str("{\\rtf1 \\pard{\\listtext 1.\\tab}\\ls5 one\\par \\pard{\\listtext 2.\\tab}\\ls5 two\\par}"))?
+    match doc.blocks[0].clone() {
+        anydoc.model.Block.List(list) => {
+            assert list.items.len() == 2u64
+            match list.items[0].marker_label.clone() {
+                .Some(l) => assert l == "1.",
+                .None => assert false,
+            }
+            match list.items[1].marker_label.clone() {
+                .Some(l) => assert l == "2.",
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "rtf: mid-paragraph page and column breaks keep the word boundary" {
+    let a: str = anydoc.to_markdown_bytes(std.bytes.of_str("{\\rtf1 Alfa\\page Beta\\par}"), .Some(anydoc.Format.Rtf))?
+    let b: str = anydoc.to_markdown_bytes(std.bytes.of_str("{\\rtf1 Alfa\\column Beta\\par}"), .Some(anydoc.Format.Rtf))?
+    assert a == "Alfa\\\nBeta\n"
+    assert b == "Alfa\\\nBeta\n"
+}
+
+test "rtf: backslash before a line break breaks the paragraph" {
+    let a: str = anydoc.to_markdown_bytes(std.bytes.of_str("{\\rtf1 Alpha\\\nBeta\\\nGamma\\\n}"), .Some(anydoc.Format.Rtf))?
+    let b: str = anydoc.to_markdown_bytes(std.bytes.of_str("{\\rtf1 Alpha\\\r\nBeta\\\rGamma\\\r\n}"), .Some(anydoc.Format.Rtf))?
+    assert a == "Alpha\n\nBeta\n\nGamma\n"
+    assert b == "Alpha\n\nBeta\n\nGamma\n"
+}
+
+test "rtf: body text before a table stays out of the first cell" {
+    let md: str = anydoc.to_markdown_bytes(std.bytes.of_str("{\\rtf1 Intro\\\n\\trowd\\cellx2000\\cellx4000 A\\cell B\\cell\\row}"), .Some(anydoc.Format.Rtf))?
+    assert md.starts_with("Intro\n\n|")
+}
+
+test "rtf: styled runs stop before tables and work inside cells" {
+    let src: str = "{\\rtf1\\ansi{\\stylesheet{\\s0 Normal;}{\\s1 Source Code;}}\\pard\\plain\\s1 before table\\par\\trowd\\cellx2000\\pard\\plain\\intbl\\s1 first\\par second\\cell\\row}"
+    let doc: anydoc.model.Document = anydoc.formats.rtf.parse(std.bytes.of_str(src))?
+    assert doc.blocks.len() == 2u64
+    match doc.blocks[0].clone() {
+        anydoc.model.Block.CodeBlock { text, .. } => assert text == "before table",
+        _ => assert false,
+    }
+    match doc.blocks[1].clone() {
+        anydoc.model.Block.Table(table) => {
+            match table.grid[0][0].clone() {
+                anydoc.model.CellSlot.Origin(cell) => {
+                    assert cell.blocks.len() == 1u64
+                    match cell.blocks[0].clone() {
+                        anydoc.model.Block.CodeBlock { text, .. } => assert text == "first\nsecond",
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "rtf: pict hex payload becomes an asset" {
+    let doc: anydoc.model.Document = anydoc.formats.rtf.parse(std.bytes.of_str("{\\rtf1 before {\\pict\\pngblip 89504e470d0a1a0a} after}"))?
+    assert doc.assets.len() == 1u64
+    assert doc.assets[0].media_type == "image/png"
+    assert doc.assets[0].bytes[0] == 137u8 && doc.assets[0].bytes[1] == 80u8 && doc.assets[0].bytes[2] == 78u8 && doc.assets[0].bytes[3] == 71u8
+}
+
+test "rtf: pict property subgroups do not contaminate the payload" {
+    let doc: anydoc.model.Document = anydoc.formats.rtf.parse(std.bytes.of_str("{\\rtf1 {\\pict{\\*\\picprop{\\sp{\\sn wzDescription}{\\sv abcdef}}}\\pngblip 89504e470d0a1a0a}}"))?
+    assert doc.assets.len() == 1u64
+    assert doc.assets[0].bytes[0] == 137u8 && doc.assets[0].bytes[1] == 80u8 && doc.assets[0].bytes[2] == 78u8 && doc.assets[0].bytes[3] == 71u8
+}
+
+test "rtf: nonshppict fallback is not extracted twice" {
+    let doc: anydoc.model.Document = anydoc.formats.rtf.parse(std.bytes.of_str("{\\rtf1 {\\*\\shppict{\\pict\\pngblip 89504e47}}{\\nonshppict{\\pict\\wmetafile8 0102}}}"))?
+    assert doc.assets.len() == 1u64
+    assert doc.assets[0].media_type == "image/png"
+}
+
+test "rtf: huge and negative bin parameters are bounded" {
+    let doc: anydoc.model.Document = anydoc.formats.rtf.parse(std.bytes.of_str("{\\rtf1 a\\bin999999999 }"))?
+    assert doc.blocks.len() == 1u64
+    let doc2: anydoc.model.Document = anydoc.formats.rtf.parse(std.bytes.of_str("{\\rtf1 a\\bin-5 b}"))?
+    assert doc2.blocks.len() == 1u64
+}
+
+test "rtf lexer: bin payload consumed raw" {
+    let src: Vec<u8> = std.bytes.of_str("{\\rtf1 a\\bin5 }}{\\\\x b}")
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(src)
+    let bin: Vec<u8> = []
+    let opens: u64 = 0u64
+    let closes: u64 = 0u64
+    while true {
+        let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+        let t: anydoc.formats.rtf.lexer.Token = match tok_opt {
+            .Some(x) => x,
+            .None => break,
+        }
+        match t {
+            anydoc.formats.rtf.lexer.Token.Bin(p) => {
+                for b in p {
+                    bin.push(b)
+                }
+            },
+            anydoc.formats.rtf.lexer.Token.Open => opens = opens + 1u64,
+            anydoc.formats.rtf.lexer.Token.Close => closes = closes + 1u64,
+            _ => {},
+        }
+    }
+    assert bin.len() == 5u64
+    assert bin[0] == 125u8 && bin[1] == 125u8 && bin[2] == 123u8 && bin[3] == 92u8 && bin[4] == 92u8
+    assert opens == 1u64 && closes == 1u64
+}
+
+test "rtf lexer: backslash before a line break is one paragraph mark" {
+    let sources: [str; 3] = ["{\\rtf1 a\\\nb}", "{\\rtf1 a\\\r\nb}", "{\\rtf1 a\\\rb}"]
+    for src in sources {
+        let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(std.bytes.of_str(src))
+        let pars: u64 = 0u64
+        let symbols: u64 = 0u64
+        while true {
+            let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+            let t: anydoc.formats.rtf.lexer.Token = match tok_opt {
+                .Some(x) => x,
+                .None => break,
+            }
+            match t {
+                anydoc.formats.rtf.lexer.Token.Word { name, param } => {
+                    if name == "par" && param == .None {
+                        pars = pars + 1u64
+                    }
+                },
+                anydoc.formats.rtf.lexer.Token.Symbol(_) => symbols = symbols + 1u64,
+                _ => {},
+            }
+        }
+        assert pars == 1u64 && symbols == 0u64
+    }
+}
+
+test "rtf lexer: destination extraction" {
+    let src: Vec<u8> = std.bytes.of_str("{\\rtf1{\\*\\listtable{\\list\\listid5}}{\\fonttbl{\\f0 Arial;}} body}")
+    let lists: Vec<Vec<u8>> = anydoc.formats.rtf.lexer.destination_groups(src.clone(), "listtable")
+    assert lists.len() == 1u64
+    let first: Vec<u8> = lists[0].clone()
+    assert first.len() >= 6u64
+    assert first[0] == 123u8 && first[1] == 92u8 && first[2] == 108u8 && first[3] == 105u8 && first[4] == 115u8 && first[5] == 116u8
+    let fonts: Vec<Vec<u8>> = anydoc.formats.rtf.lexer.destination_groups(src, "fonttbl")
+    assert fonts.len() == 1u64
+}
+
+test "rtf table: styled paragraphs are grouped within one cell" {
+    let state: anydoc.formats.rtf.table.TableState = anydoc.formats.rtf.table.TableState.new()
+    state.begin_row(1u64)
+    state.declare_cell(1u64, 1000i64)
+    state.push_cell_paragraph(1u64, .Some(anydoc.shared.blockstyle.BlockStyle.Code), [anydoc.model.Inline.plain("first")])
+    state.end_cell(1u64, .Some(anydoc.shared.blockstyle.BlockStyle.Code), [anydoc.model.Inline.plain("second")])?
+    state.end_row(1u64)
+    match state.take_table(1u64)? {
+        .Some(block) => {
+            match block {
+                anydoc.model.Block.Table(table) => {
+                    match table.grid[0][0].clone() {
+                        anydoc.model.CellSlot.Origin(cell) => {
+                            assert cell.blocks.len() == 1u64
+                            match cell.blocks[0].clone() {
+                                anydoc.model.Block.CodeBlock { text, .. } => assert text == "first\nsecond",
+                                _ => assert false,
+                            }
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}
+
+fn hex_digit_char(n: u8) -> str {
+    if n < 10u8 {
+        std.text.from_scalar(48u32 + n.to_u32())
+    } else {
+        std.text.from_scalar(87u32 + n.to_u32())
+    }
+}
+
+fn hex2(b: u8) -> str {
+    let out: str = "\\'"
+    out.push(hex_digit_char(b / 16u8))
+    out.push(hex_digit_char(b % 16u8))
+    out
+}
+
+test "property: rtf lexer tokenization round-trips generated input" {
+    verify.property(seed: 8101, trials: 200) { mut t =>
+        let src: str = "{\\rtf1 "
+        let exp_words: Vec<(str, Option<i32>)> = [("rtf", .Some(1i32))]
+        let exp_symbols: Vec<u8> = []
+        let exp_hex: Vec<u8> = []
+        let exp_bins: Vec<u64> = []
+        let exp_text: Vec<u8> = []
+        let exp_open: u64 = 1u64
+        let exp_close: u64 = 1u64
+        let items: u64 = t.uint_span(1u64, 8u64)
+        let k: u64 = 0u64
+        while k < items {
+            let kind: u64 = t.uint_span(0u64, 8u64)
+            if kind == 0u64 {
+                src.push("{")
+                exp_open = exp_open + 1u64
+            } else if kind == 1u64 {
+                src.push("}")
+                exp_close = exp_close + 1u64
+            } else if kind == 2u64 {
+                let names: [str; 4] = ["par", "u", "b", "ansicpg"]
+                let ni: u64 = t.uint_span(0u64, 3u64)
+                let name: str = names[ni].clone()
+                let pcode: u64 = t.uint_span(0u64, 3u64)
+                let mut_param: Option<i32> = .None
+                src.push("\\")
+                src.push(name.clone())
+                if pcode == 1u64 {
+                    src.push("0")
+                    mut_param = .Some(0i32)
+                } else if pcode == 2u64 {
+                    let p: u64 = t.uint_span(1u64, 9u64)
+                    src.push("${p}")
+                    mut_param = .Some(p.to_i32())
+                } else if pcode == 3u64 {
+                    let p: u64 = t.uint_span(1u64, 9u64)
+                    src.push("-${p}")
+                    mut_param = .Some(-p.to_i32())
+                }
+                src.push(" ")
+                exp_words.push((name, mut_param))
+            } else if kind == 3u64 {
+                let syms: [u8; 7] = [126u8, 45u8, 95u8, 123u8, 125u8, 42u8, 92u8]
+                let si: u64 = t.uint_span(0u64, 6u64)
+                let b: u8 = syms[si]
+                src.push("\\")
+                src.push(std.text.from_scalar(b.to_u32()))
+                exp_symbols.push(b)
+            } else if kind == 4u64 {
+                let b: u8 = t.uint_span(0u64, 255u64).to_u8()
+                src.push(hex2(b))
+                exp_hex.push(b)
+            } else if kind == 5u64 {
+                let n: u64 = t.uint_span(0u64, 4u64)
+                src.push("\\bin${n} ")
+                let payload: [u8; 5] = [125u8, 123u8, 92u8, 65u8, 32u8]
+                let j: u64 = 0u64
+                while j < n {
+                    let pi: u64 = t.uint_span(0u64, 4u64)
+                    src.push(std.text.from_scalar(payload[pi].to_u32()))
+                    j = j + 1u64
+                }
+                exp_bins.push(n)
+            } else if kind == 6u64 {
+                let b: u8 = (97u64 + t.uint_span(0u64, 25u64)).to_u8()
+                src.push(std.text.from_scalar(b.to_u32()))
+                exp_text.push(b)
+            } else if kind == 7u64 {
+                if t.uint_span(0u64, 1u64) == 0u64 {
+                    src.push("\r")
+                } else {
+                    src.push("\n")
+                }
+            } else {
+                src.push(" ")
+                exp_text.push(32u8)
+            }
+            k = k + 1u64
+        }
+        src.push("}")
+        let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(std.bytes.of_str(src))
+        let opens: u64 = 0u64
+        let closes: u64 = 0u64
+        let wi: u64 = 0u64
+        let si: u64 = 0u64
+        let hi: u64 = 0u64
+        let bi: u64 = 0u64
+        let ti: u64 = 0u64
+        let ok: bool = true
+        while true {
+            let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+            let tok: anydoc.formats.rtf.lexer.Token = match tok_opt {
+                .Some(x) => x,
+                .None => break,
+            }
+            match tok {
+                anydoc.formats.rtf.lexer.Token.Open => opens = opens + 1u64,
+                anydoc.formats.rtf.lexer.Token.Close => closes = closes + 1u64,
+                anydoc.formats.rtf.lexer.Token.Word { name, param } => {
+                    if wi >= exp_words.len() {
+                        ok = false
+                    } else {
+                        let ew: (str, Option<i32>) = exp_words[wi].clone()
+                        if ew.0 != name || ew.1 != param {
+                            ok = false
+                        }
+                    }
+                    wi = wi + 1u64
+                },
+                anydoc.formats.rtf.lexer.Token.Symbol(b) => {
+                    if si >= exp_symbols.len() || exp_symbols[si] != b {
+                        ok = false
+                    }
+                    si = si + 1u64
+                },
+                anydoc.formats.rtf.lexer.Token.Hex(b) => {
+                    if hi >= exp_hex.len() || exp_hex[hi] != b {
+                        ok = false
+                    }
+                    hi = hi + 1u64
+                },
+                anydoc.formats.rtf.lexer.Token.Bin(payload) => {
+                    if bi >= exp_bins.len() || payload.len() != exp_bins[bi] {
+                        ok = false
+                    }
+                    bi = bi + 1u64
+                },
+                anydoc.formats.rtf.lexer.Token.Byte(b) => {
+                    if ti >= exp_text.len() || exp_text[ti] != b {
+                        ok = false
+                    }
+                    ti = ti + 1u64
+                },
+            }
+        }
+        ok && opens == exp_open && closes == exp_close
+            && wi == exp_words.len() && si == exp_symbols.len()
+            && hi == exp_hex.len() && bi == exp_bins.len() && ti == exp_text.len()
+    }
+}
+
+test "property: rtf hex escapes decode every byte" {
+    verify.property(seed: 8102, trials: 200) { mut t =>
+        let b: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let src: str = hex2(b)
+        let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(std.bytes.of_str(src))
+        let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+        let ok: bool = match tok_opt {
+            .Some(anydoc.formats.rtf.lexer.Token.Hex(v)) => v == b,
+            _ => false,
+        }
+        let next: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+        ok && next.is_none()
+    }
+}
+
+test "property: rtf unicode control words parse signed parameters" {
+    verify.property(seed: 8103, trials: 200) { mut t =>
+        let cp: u32 = t.uint_span(32u64, 65535u64).to_u32()
+        if cp >= 55296u32 && cp <= 57343u32 {
+            true
+        } else {
+            let n: i32 = if cp >= 32768u32 { cp.to_i32() - 65536i32 } else { cp.to_i32() }
+            let src: str = "\\u${n} "
+            let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(std.bytes.of_str(src))
+            let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
+            match tok_opt {
+                .Some(anydoc.formats.rtf.lexer.Token.Word { name, param }) => name == "u" && param == .Some(n),
+                _ => false,
+            }
+        }
+    }
+}
+
+test "property: rtf unicode fallback character is skipped" {
+    verify.property(seed: 8104, trials: 100) { mut t =>
+        let cp: u32 = t.uint_span(65u64, 90u64).to_u32()
+        let src: str = "{\\rtf1 \\u${cp}?}"
+        let md: str = match anydoc.to_markdown_bytes(std.bytes.of_str(src), .Some(anydoc.Format.Rtf)) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let want: str = "${std.text.from_scalar(cp)}\n"
+        md == want
+    }
+}
+
+test "property: rtf codepages decode ASCII identically" {
+    verify.property(seed: 8105, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(0u64, 16u64)
+        let s: str = ""
+        let i: u64 = 0u64
+        while i < n {
+            let b: u8 = (32u64 + t.uint_span(0u64, 94u64)).to_u8()
+            s.push(std.text.from_scalar(b.to_u32()))
+            i = i + 1u64
+        }
+        let bytes: Vec<u8> = std.bytes.of_str(s.clone())
+        let encs: [anydoc.formats.rtf.encoding.Encoding; 14] = [
+            anydoc.formats.rtf.encoding.Encoding.Windows1252,
+            anydoc.formats.rtf.encoding.Encoding.Windows1250,
+            anydoc.formats.rtf.encoding.Encoding.Windows1251,
+            anydoc.formats.rtf.encoding.Encoding.Windows1253,
+            anydoc.formats.rtf.encoding.Encoding.Windows1254,
+            anydoc.formats.rtf.encoding.Encoding.Windows1255,
+            anydoc.formats.rtf.encoding.Encoding.Windows1256,
+            anydoc.formats.rtf.encoding.Encoding.Windows1257,
+            anydoc.formats.rtf.encoding.Encoding.Windows1258,
+            anydoc.formats.rtf.encoding.Encoding.Windows874,
+            anydoc.formats.rtf.encoding.Encoding.ShiftJis,
+            anydoc.formats.rtf.encoding.Encoding.Gbk,
+            anydoc.formats.rtf.encoding.Encoding.Big5,
+            anydoc.formats.rtf.encoding.Encoding.EucKr,
+        ]
+        let ok: bool = true
+        for enc in encs {
+            if anydoc.formats.rtf.encoding.decode(enc, bytes.view_of()) != s {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "rtf codepages: known mappings" {
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1251, [196u8, 224u8]) == "Да"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1252, [128u8]) == "€"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1250, [138u8]) == "Š"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1253, [193u8]) == "Α"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1254, [208u8]) == "Ğ"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1255, [224u8]) == "א"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1256, [199u8]) == "ا"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1257, [192u8]) == "Ą"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1258, [195u8]) == "Ă"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows874, [161u8]) == "ก"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.ShiftJis, [130u8, 160u8]) == "あ"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Gbk, [176u8, 161u8]) == "啊"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Big5, [164u8, 64u8]) == "一"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.EucKr, [176u8, 161u8]) == "가"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1252, [129u8]) == "\u{81}"
+    assert anydoc.formats.rtf.encoding.decode(anydoc.formats.rtf.encoding.Encoding.Windows1253, [170u8]) == "\u{fffd}"
+}
+
+test "rtf codepages: codepage and charset mapping" {
+    assert anydoc.formats.rtf.tables.codepage_encoding(932u32) == anydoc.formats.rtf.encoding.Encoding.ShiftJis
+    assert anydoc.formats.rtf.tables.codepage_encoding(936u32) == anydoc.formats.rtf.encoding.Encoding.Gbk
+    assert anydoc.formats.rtf.tables.codepage_encoding(949u32) == anydoc.formats.rtf.encoding.Encoding.EucKr
+    assert anydoc.formats.rtf.tables.codepage_encoding(950u32) == anydoc.formats.rtf.encoding.Encoding.Big5
+    assert anydoc.formats.rtf.tables.codepage_encoding(1251u32) == anydoc.formats.rtf.encoding.Encoding.Windows1251
+    assert anydoc.formats.rtf.tables.codepage_encoding(9999u32) == anydoc.formats.rtf.encoding.Encoding.Windows1252
+    assert anydoc.formats.rtf.tables.charset_encoding(204i32, anydoc.formats.rtf.encoding.Encoding.Windows1252) == anydoc.formats.rtf.encoding.Encoding.Windows1251
+    assert anydoc.formats.rtf.tables.charset_encoding(128i32, anydoc.formats.rtf.encoding.Encoding.Windows1252) == anydoc.formats.rtf.encoding.Encoding.ShiftJis
+    assert anydoc.formats.rtf.tables.charset_encoding(178i32, anydoc.formats.rtf.encoding.Encoding.Windows1252) == anydoc.formats.rtf.encoding.Encoding.Windows1256
+    assert anydoc.formats.rtf.tables.charset_encoding(0i32, anydoc.formats.rtf.encoding.Encoding.Windows1251) == anydoc.formats.rtf.encoding.Encoding.Windows1251
+    assert anydoc.formats.rtf.tables.charset_encoding(99i32, anydoc.formats.rtf.encoding.Encoding.Windows1251) == anydoc.formats.rtf.encoding.Encoding.Windows1251
+}
+
+test "property: rtf table edge assembly keeps spans backed" {
+    verify.property(seed: 8106, trials: 150) { mut t =>
+        let rows: Vec<anydoc.shared.grid.GridRow> = []
+        let nrows: u64 = t.uint_span(1u64, 3u64)
+        let r: u64 = 0u64
+        while r < nrows {
+            let cells: Vec<(Vec<anydoc.model.Block>, anydoc.shared.grid.CellProp)> = []
+            let ncells: u64 = t.uint_span(1u64, 3u64)
+            let c: u64 = 0u64
+            let right: i64 = 1000i64
+            while c < ncells {
+                right = right + t.uint_span(500u64, 2000u64).to_i64()
+                let prop: anydoc.shared.grid.CellProp = anydoc.shared.grid.CellProp {
+                    merge_first: t.uint_span(0u64, 1u64) == 1u64,
+                    merge_cont: t.uint_span(0u64, 1u64) == 1u64,
+                    vmerge_first: t.uint_span(0u64, 1u64) == 1u64,
+                    vmerge_cont: t.uint_span(0u64, 1u64) == 1u64,
+                    right,
+                }
+                cells.push(([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("x")])], prop))
+                c = c + 1u64
+            }
+            rows.push(anydoc.shared.grid.GridRow { cells, header: false })
+            r = r + 1u64
+        }
+        let res: Result<Option<anydoc.model.Block>, anydoc.error.ConvertError> = anydoc.shared.grid.build_edge_table(rows)
+        let ok: bool = match res {
+            .Ok(.Some(anydoc.model.Block.Table(table))) => {
+                let valid: bool = true
+                let rr: u64 = 0u64
+                while rr < table.grid.len() {
+                    let row: Vec<anydoc.model.CellSlot> = table.grid[rr].clone()
+                    let cc: u64 = 0u64
+                    while cc < row.len() {
+                        match row[cc].clone() {
+                            anydoc.model.CellSlot.Origin(cell) => {
+                                let dr: u64 = 0u64
+                                while dr < cell.row_span.to_u64() {
+                                    let dc: u64 = 0u64
+                                    while dc < cell.col_span.to_u64() {
+                                        if !(dr == 0u64 && dc == 0u64) {
+                                            let r2: u64 = rr + dr
+                                            let c2: u64 = cc + dc
+                                            if r2 >= table.grid.len() || c2 >= table.grid[r2].len() {
+                                                valid = false
+                                            } else {
+                                                match table.grid[r2][c2].clone() {
+                                                    anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+                                                        if origin_row != rr || origin_col != cc {
+                                                            valid = false
+                                                        }
+                                                    },
+                                                    _ => valid = false,
+                                                }
+                                            }
+                                        }
+                                        dc = dc + 1u64
+                                    }
+                                    dr = dr + 1u64
+                                }
+                            },
+                            anydoc.model.CellSlot.Covered { origin_row, origin_col } => {
+                                if origin_row >= table.grid.len() || origin_col >= table.grid[origin_row].len() {
+                                    valid = false
+                                } else {
+                                    match table.grid[origin_row][origin_col].clone() {
+                                        anydoc.model.CellSlot.Origin(cell) => {
+                                            if !(rr >= origin_row && rr < origin_row + cell.row_span.to_u64() && cc >= origin_col && cc < origin_col + cell.col_span.to_u64()) {
+                                                valid = false
+                                            }
+                                        },
+                                        _ => valid = false,
+                                    }
+                                }
+                            },
+                        }
+                        cc = cc + 1u64
+                    }
+                    rr = rr + 1u64
+                }
+                valid
+            },
+            _ => false,
+        }
+        ok
+    }
+}
+
+test "property: rtf list pattern parsing builds level placeholders" {
+    verify.property(seed: 8107, trials: 100) { mut t =>
+        let level: u8 = t.uint_span(0u64, 8u64).to_u8()
+        let nfc: i32 = t.uint_span(0u64, 4u64).to_i32()
+        let start: u64 = t.uint_span(1u64, 9u64)
+        let legal: bool = t.uint_span(0u64, 1u64) == 1u64
+        let prefix: str = ""
+        let suffix: str = ""
+        let plen: u64 = t.uint_span(0u64, 2u64)
+        let i: u64 = 0u64
+        while i < plen {
+            prefix.push(std.text.from_scalar((97u64 + t.uint_span(0u64, 25u64)).to_u32()))
+            i = i + 1u64
+        }
+        let slen: u64 = t.uint_span(0u64, 2u64)
+        let j: u64 = 0u64
+        while j < slen {
+            suffix.push(std.text.from_scalar((97u64 + t.uint_span(0u64, 25u64)).to_u32()))
+            j = j + 1u64
+        }
+        let count: u8 = (1u64 + plen + slen).to_u8()
+        let text_hex: str = ""
+        text_hex.push(hex2(count))
+        text_hex.push(hex2(level))
+        for ch in prefix.chars() {
+            text_hex.push(hex2(ch.to_u64().to_u8()))
+        }
+        for ch in suffix.chars() {
+            text_hex.push(hex2(ch.to_u64().to_u8()))
+        }
+        let legal_n: u64 = if legal { 1u64 } else { 0u64 }
+        let src: str = "{\\rtf1{\\*\\listtable{\\list\\listid1{\\listlevel\\levelnfc${nfc}\\levelstartat${start}\\levellegal${legal_n}{\\leveltext ${text_hex}}{\\levelnumbers \\'01}}}\\listid1}}{\\*\\listoverridetable{\\listoverride\\listid1\\listoverridecount0\\ls1}}}"
+        let prelude: anydoc.formats.rtf.tables.Prelude = anydoc.formats.rtf.tables.parse_prelude(std.bytes.of_str(src), anydoc.formats.rtf.encoding.Encoding.Windows1252)
+        match prelude.lists.lookup(1i32) {
+            .Some(list) => {
+                let def: anydoc.formats.rtf.tables.ListLevelDef = list.levels[0u64].clone()
+                let marker_ok: bool = match def.marker {
+                    .Some(m) => match nfc {
+                        0i32 => m == anydoc.model.MarkerKind.Decimal,
+                        1i32 => m == anydoc.model.MarkerKind.UpperRoman,
+                        2i32 => m == anydoc.model.MarkerKind.LowerRoman,
+                        3i32 => m == anydoc.model.MarkerKind.UpperAlpha,
+                        _ => m == anydoc.model.MarkerKind.LowerAlpha,
+                    },
+                    .None => false,
+                }
+                let want_literal: str = "${prefix}${suffix}"
+                let pat: Vec<anydoc.shared.numbering.NumberText> = def.pattern.text.clone()
+                let pat_ok: bool = pat.len() == if want_literal.is_empty() { 1u64 } else { 2u64 }
+                if pat_ok {
+                    match pat[0u64].clone() {
+                        anydoc.shared.numbering.NumberText.Level(l) => {
+                            if l != level {
+                                pat_ok = false
+                            }
+                        },
+                        _ => pat_ok = false,
+                    }
+                    if !want_literal.is_empty() {
+                        match pat[1u64].clone() {
+                            anydoc.shared.numbering.NumberText.Literal(s) => {
+                                if s != want_literal {
+                                    pat_ok = false
+                                }
+                            },
+                            _ => pat_ok = false,
+                        }
+                    }
+                }
+                marker_ok && pat_ok && def.start == start && def.pattern.legal == legal
+            },
+            .None => false,
+        }
+    }
+}
