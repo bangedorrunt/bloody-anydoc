@@ -1,0 +1,264 @@
+namespace anydoc.formats.ppt.styletext
+
+// `StyleTextPropAtom` and `TxMasterStyleAtom` parsing: paragraph and
+// character formatting runs keyed by text range, per MS-PPT's
+// TextPFException / TextCFException layouts. Parsing is defensive - a
+// malformed exception aborts styling for that atom (logged), never the text.
+// Ported from `src/formats/ppt/styletext.rs`.
+
+@derive(Copy)
+pub struct ParaProps {
+    pub count: u64
+    pub depth: u16
+    pub bullet: Option<bool>
+}
+
+/// Character-run exception: each property is tri-state - `None` inherits the
+/// master's per-level default.
+@derive(Copy)
+pub struct CharProps {
+    pub count: u64
+    pub bold: Option<bool>
+    pub italic: Option<bool>
+}
+
+/// One indent level's defaults from a `TxMasterStyleAtom`, tri-state.
+@derive(Copy)
+pub struct MasterLevel {
+    pub bullet: Option<bool>
+    pub bold: Option<bool>
+    pub italic: Option<bool>
+}
+
+pub struct StyleRuns {
+    pub paragraphs: Vec<ParaProps>
+    pub chars: Vec<CharProps>
+}
+
+pub fn StyleRuns.new() -> StyleRuns {
+    StyleRuns { paragraphs: [], chars: [] }
+}
+
+/// Tri-state character style bits from a TextCFException.
+@derive(Copy)
+struct CfStyle {
+    bold: Option<bool>
+    italic: Option<bool>
+}
+
+/// Parse a `StyleTextPropAtom` body for text of `text_len` characters.
+pub fn parse_style_text(body: [u8], text_len: u64) -> StyleRuns {
+    let runs: StyleRuns = StyleRuns.new()
+    let pos: u64 = 0u64
+    // Paragraph runs cover text_len + 1 (the implicit final paragraph mark).
+    let covered: u64 = 0u64
+    while covered <= text_len {
+        let count: u64 = match anydoc.shared.binary.get_u32(body, pos) {
+            .Some(v) => v.to_u64(),
+            .None => break,
+        }
+        let depth: u16 = match anydoc.shared.binary.get_u16(body, pos + 4u64) {
+            .Some(v) => v,
+            .None => break,
+        }
+        pos = pos + 6u64
+        let pf_res: Option<(Option<bool>, u64)> = parse_pf_exception(body, pos)
+        let (pf, next) = match pf_res {
+            .Some(v) => v,
+            .None => return runs,
+        }
+        pos = next
+        runs.paragraphs.push(ParaProps { count, depth, bullet: pf })
+        covered = covered + count
+        if count == 0u64 {
+            break
+        }
+    }
+    let covered_chars: u64 = 0u64
+    while covered_chars <= text_len {
+        let count: u64 = match anydoc.shared.binary.get_u32(body, pos) {
+            .Some(v) => v.to_u64(),
+            .None => break,
+        }
+        pos = pos + 4u64
+        let cf_res: Option<(CfStyle, u64)> = parse_cf_exception(body, pos)
+        let (cf, next) = match cf_res {
+            .Some(v) => v,
+            .None => break,
+        }
+        pos = next
+        runs.chars.push(CharProps { count, bold: cf.bold, italic: cf.italic })
+        covered_chars = covered_chars + count
+        if count == 0u64 {
+            break
+        }
+    }
+    runs
+}
+
+/// TextPFException: mask + fields in mask-bit order. Returns the bullet
+/// state (if the mask carried bulletFlags) and the next offset.
+fn parse_pf_exception(body: [u8], pos_in: u64) -> Option<(Option<bool>, u64)> {
+    let pos: u64 = pos_in
+    let mask: u32 = match anydoc.shared.binary.get_u32(body, pos) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    pos = pos + 4u64
+    let bullet: Option<bool> = .None
+    // masks.bulletFlags: any of hasBullet/bulletHasFont/bulletHasColor/
+    // bulletHasSize present -> a 16-bit bulletFlags field. The fHasBullet
+    // value is specified only when masks.hasBullet itself is set.
+    if (mask & 0x000Fu32) != 0u32 {
+        let flags: u16 = match anydoc.shared.binary.get_u16(body, pos) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if (mask & 0x0001u32) != 0u32 {
+            bullet = .Some((flags & 0x0001u16) != 0u16)
+        }
+        pos = pos + 2u64
+    }
+    if (mask & 0x0080u32) != 0u32 {
+        pos = pos + 2u64 // bulletChar
+    }
+    if (mask & 0x0010u32) != 0u32 {
+        pos = pos + 2u64 // bulletFontRef
+    }
+    if (mask & 0x0040u32) != 0u32 {
+        pos = pos + 2u64 // bulletSize
+    }
+    if (mask & 0x0020u32) != 0u32 {
+        pos = pos + 4u64 // bulletColor
+    }
+    if (mask & 0x0800u32) != 0u32 {
+        pos = pos + 2u64 // textAlignment
+    }
+    if (mask & 0x1000u32) != 0u32 {
+        pos = pos + 2u64 // lineSpacing
+    }
+    if (mask & 0x2000u32) != 0u32 {
+        pos = pos + 2u64 // spaceBefore
+    }
+    if (mask & 0x4000u32) != 0u32 {
+        pos = pos + 2u64 // spaceAfter
+    }
+    if (mask & 0x0100u32) != 0u32 {
+        pos = pos + 2u64 // leftMargin
+    }
+    if (mask & 0x0400u32) != 0u32 {
+        pos = pos + 2u64 // indent
+    }
+    if (mask & 0x8000u32) != 0u32 {
+        pos = pos + 2u64 // defaultTabSize
+    }
+    if (mask & 0x00100000u32) != 0u32 {
+        // tabStops: count-prefixed array of 4-byte stops.
+        let count: u16 = match anydoc.shared.binary.get_u16(body, pos) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        pos = pos + 2u64 + count.to_u64() * 4u64
+    }
+    if (mask & 0x00010000u32) != 0u32 {
+        pos = pos + 2u64 // fontAlign
+    }
+    // charWrap/wordWrap/overflow share one wrapFlags field.
+    if (mask & 0x000E0000u32) != 0u32 {
+        pos = pos + 2u64
+    }
+    if (mask & 0x00200000u32) != 0u32 {
+        pos = pos + 2u64 // textDirection
+    }
+    if pos > body.len() {
+        return .None
+    }
+    .Some((bullet, pos))
+}
+
+/// TextCFException: mask (+ optional style bitfield) + sized fields. Each
+/// style bit is specified only when its own mask bit is set (per-bit
+/// tri-state); strike-through is not in the 97-2003 style bits.
+fn parse_cf_exception(body: [u8], pos_in: u64) -> Option<(CfStyle, u64)> {
+    let pos: u64 = pos_in
+    let mask: u32 = match anydoc.shared.binary.get_u32(body, pos) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    pos = pos + 4u64
+    let bold: Option<bool> = .None
+    let italic: Option<bool> = .None
+    if (mask & 0xFFFFu32) != 0u32 {
+        let style: u16 = match anydoc.shared.binary.get_u16(body, pos) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if (mask & 0x0001u32) != 0u32 {
+            bold = .Some((style & 0x0001u16) != 0u16)
+        }
+        if (mask & 0x0002u32) != 0u32 {
+            italic = .Some((style & 0x0002u16) != 0u16)
+        }
+        pos = pos + 2u64
+    }
+    if (mask & 0x00010000u32) != 0u32 {
+        pos = pos + 2u64 // fontRef
+    }
+    if (mask & 0x00200000u32) != 0u32 {
+        pos = pos + 2u64 // oldEAFontRef
+    }
+    if (mask & 0x00400000u32) != 0u32 {
+        pos = pos + 2u64 // ansiFontRef
+    }
+    if (mask & 0x00800000u32) != 0u32 {
+        pos = pos + 2u64 // symbolFontRef
+    }
+    if (mask & 0x00020000u32) != 0u32 {
+        pos = pos + 2u64 // size
+    }
+    if (mask & 0x00040000u32) != 0u32 {
+        pos = pos + 4u64 // color
+    }
+    if (mask & 0x00080000u32) != 0u32 {
+        pos = pos + 2u64 // position
+    }
+    if pos > body.len() {
+        return .None
+    }
+    .Some((CfStyle { bold, italic }, pos))
+}
+
+/// A `TxMasterStyleAtom`: per-indent-level tri-state defaults
+/// (index = depth).
+pub fn parse_master_style(body: [u8], instance: u16) -> Vec<MasterLevel> {
+    let levels: u64 = match anydoc.shared.binary.get_u16(body, 0u64) {
+        .Some(v) => v.to_u64(),
+        .None => return [],
+    }
+    let pos: u64 = 2u64
+    let out: Vec<MasterLevel> = []
+    let limit: u64 = if levels < 10u64 { levels } else { 10u64 }
+    let i: u64 = 0u64
+    while i < limit {
+        // Levels for body-family text types carry a leading depth field in
+        // format version >= 9 atoms; instances >= 5 always do.
+        if instance >= 5u16 {
+            pos = pos + 2u64
+        }
+        let pf_res: Option<(Option<bool>, u64)> = parse_pf_exception(body, pos)
+        let (bullet, next) = match pf_res {
+            .Some(v) => v,
+            .None => break,
+        }
+        pos = next
+        let cf_res: Option<(CfStyle, u64)> = parse_cf_exception(body, pos)
+        let (cf, next2) = match cf_res {
+            .Some(v) => v,
+            .None => break,
+        }
+        pos = next2
+        out.push(MasterLevel { bullet, bold: cf.bold, italic: cf.italic })
+        i = i + 1u64
+    }
+    out
+}

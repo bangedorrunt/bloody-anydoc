@@ -1,0 +1,429 @@
+namespace anydoc.phase2_ppt_tests
+
+priv fn snapshot_body(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text(path)?
+    let lines: Vec<str> = text.lines()
+    let out: str = ""
+    let i: u64 = 4u64
+    while i < lines.len() {
+        if i > 4u64 {
+            out.push("\n")
+        }
+        out.push(lines[i].clone())
+        i = i + 1u64
+    }
+    out.push("\n")
+    out
+}
+
+priv fn check_fixture(dir: str, fixture: str, snap: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read("reference/anydoc/tests/fixtures/${dir}/${fixture}")? } catch { std.sys.IoError { .. } => return .Err("io error reading ${fixture}") }
+    let want: str = try { snapshot_body("reference/anydoc/tests/snapshots/${snap}")? } catch { _ => return .Err("io error reading ${snap}") }
+    let fmt: Option<anydoc.Format> = match anydoc.Format.from_bytes(bytes) {
+        .Some(f) => .Some(f),
+        .None => anydoc.Format.from_path("${dir}/${fixture}"),
+    }
+    let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, fmt)
+    let got: str = match res {
+        .Ok(md) => md,
+        .Err(e) => "ERROR: ${e.message()}",
+    }
+    let got_line: str = got.clone()
+    if !got_line.ends_with("\n") {
+        got_line.push("\n")
+    }
+    if got_line != want {
+        return .Err("snapshot mismatch for ${dir}/${fixture}\n--- want ---\n${want}\n--- got ---\n${got_line}\n")
+    }
+    .Ok(())
+}
+
+test "phase2 ppt snapshots: ppt fixtures match reference snapshots" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str); 3] = [
+            ("handmade-multimaster.ppt", "snapshots__ppt__handmade-multimaster.ppt.snap"),
+            ("handmade-sparsenotes.ppt", "snapshots__ppt__handmade-sparsenotes.ppt.snap"),
+            ("pres.ppt", "snapshots__ppt__pres.ppt.snap"),
+        ]
+        let failures: Vec<str> = []
+        for (fixture, snap) in cases {
+            match check_fixture("ppt", fixture, snap) {
+                .Ok(_) => {},
+                .Err(msg) => failures.push(msg),
+            }
+        }
+        if !failures.is_empty() {
+            let all: str = ""
+            for f in failures {
+                all.push(f)
+                all.push("\n")
+            }
+            let _ = dbg(all.clone())
+            assert false
+        }
+    }
+}
+
+test "phase2 ppt snapshots: malformed brokenpersist recovers to reference snapshot" {
+    provide { std.sys.SystemFs } {
+        match check_fixture("malformed", "brokenpersist--recovers.ppt", "snapshots__malformed__brokenpersist--recovers.ppt.snap") {
+            .Ok(_) => assert true,
+            .Err(msg) => {
+                let _ = dbg(msg.clone())
+                assert false
+            },
+        }
+    }
+}
+
+test "phase2 ppt abuse: deepnest returns ResourceLimit" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/abuse/deepnest--errors.ppt")?
+        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(anydoc.Format.Ppt))
+        match res {
+            .Err(anydoc.error.ConvertError.ResourceLimit { limit, detail }) => {
+                assert limit == "max_record_depth"
+                assert detail == "record nesting exceeds 64"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push((v >> 8u8).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u8) & 255u32).to_u8())
+    out.push(((v >> 16u8) & 255u32).to_u8())
+    out.push(((v >> 24u8) & 255u32).to_u8())
+}
+
+priv fn record_bytes(ver_inst: u16, rec_type: u16, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16_le(mut out, ver_inst)
+    push_u16_le(mut out, rec_type)
+    push_u32_le(mut out, body.len().to_u32())
+    for b in body {
+        out.push(b)
+    }
+    out
+}
+
+priv fn append_bytes(mut out: Vec<u8>, more: Vec<u8>) {
+    for b in more {
+        out.push(b)
+    }
+}
+
+test "ppt unit: record_at parses header and rejects truncated bodies" {
+    let body: Vec<u8> = [65u8, 66u8, 67u8]
+    let rec: Vec<u8> = record_bytes(0x0012u16, 0x0FA0u16, body)
+    match anydoc.shared.officeart.record_at(rec.view_of(), 0u64) {
+        .Some(r) => {
+            assert r.ver_inst == 0x0012u16
+            assert r.rec_type == 0x0FA0u16
+            assert r.body_start == 8u64
+            assert r.body_len == 3u64
+        },
+        .None => assert false,
+    }
+    let short: Vec<u8> = rec[0..rec.len() - 1u64].to_vec()
+    match anydoc.shared.officeart.record_at(short.view_of(), 0u64) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+    match anydoc.shared.officeart.record_at(rec.view_of(), 1u64) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+}
+
+test "ppt unit: walk_bounded visits flat atoms and stops at truncated record" {
+    let stream: Vec<u8> = []
+    append_bytes(mut stream, record_bytes(0u16, 0x0FA0u16, [65u8, 0u8]))
+    append_bytes(mut stream, record_bytes(0u16, 0x0FA0u16, [66u8, 0u8]))
+    let out: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(stream.view_of(), 4u64, 16u64, false)
+    assert out.visited == 2u64
+    assert out.max_depth == 1u64
+    assert out.error == anydoc.formats.ppt.WalkError.NoError
+
+    let trunc: Vec<u8> = []
+    push_u16_le(mut trunc, 0u16)
+    push_u16_le(mut trunc, 0x0FA0u16)
+    push_u32_le(mut trunc, 2u32)
+    trunc.push(65u8)
+    let out2: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(trunc.view_of(), 4u64, 16u64, false)
+    assert out2.visited == 0u64
+    assert out2.error == anydoc.formats.ppt.WalkError.NoError
+}
+
+test "ppt unit: walk_bounded descends containers and enforces depth and record limits" {
+    let child: Vec<u8> = record_bytes(0u16, 0x0FA0u16, [65u8, 0u8])
+    let container: Vec<u8> = record_bytes(15u16, 0x0001u16, child)
+    let out: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(container.view_of(), 4u64, 16u64, false)
+    assert out.visited == 2u64
+    assert out.max_depth == 2u64
+    assert out.error == anydoc.formats.ppt.WalkError.NoError
+
+    let nested: Vec<u8> = record_bytes(15u16, 0x0001u16, container)
+    let out2: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(nested.view_of(), 2u64, 16u64, false)
+    assert out2.visited == 2u64
+    assert out2.max_depth == 2u64
+    assert out2.error == anydoc.formats.ppt.WalkError.MaxRecordDepth
+
+    let many: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 5u64 {
+        append_bytes(mut many, record_bytes(0u16, 0x0FA0u16, []))
+        i = i + 1u64
+    }
+    let out3: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(many.view_of(), 4u64, 3u64, false)
+    assert out3.visited == 4u64
+    assert out3.error == anydoc.formats.ppt.WalkError.MaxRecords
+}
+
+test "ppt unit: walk_bounded skips special containers and marks encrypted" {
+    let child: Vec<u8> = record_bytes(0u16, 0x0FA0u16, [65u8, 0u8])
+    let notes: Vec<u8> = record_bytes(15u16, 0x03F8u16, child)
+    let out: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(notes.view_of(), 4u64, 16u64, false)
+    assert out.visited == 1u64
+    assert out.max_depth == 1u64
+
+    let list_inst1: Vec<u8> = record_bytes(31u16, 0x0FF0u16, child)
+    let out2: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(list_inst1.view_of(), 4u64, 16u64, false)
+    assert out2.visited == 1u64
+    assert out2.max_depth == 1u64
+
+    let list_inst0: Vec<u8> = record_bytes(15u16, 0x0FF0u16, child)
+    let out3: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(list_inst0.view_of(), 4u64, 16u64, false)
+    assert out3.visited == 2u64
+    assert out3.max_depth == 2u64
+
+    let enc: Vec<u8> = record_bytes(15u16, 0x2F14u16, child)
+    let out4: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(enc.view_of(), 4u64, 16u64, false)
+    assert out4.visited == 1u64
+    assert out4.events.len() == 1u64
+    assert out4.events[0].kind == 2u8
+
+    let notes_rec: Vec<u8> = record_bytes(15u16, 0x03F0u16, child)
+    let out5: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(notes_rec.view_of(), 4u64, 16u64, true)
+    assert out5.visited == 1u64
+    assert out5.events.len() == 1u64
+    assert out5.events[0].kind == 3u8
+}
+
+test "ppt unit: styletext parses paragraph and character runs" {
+    let body: Vec<u8> = []
+    push_u32_le(mut body, 3u32)
+    push_u16_le(mut body, 1u16)
+    push_u32_le(mut body, 1u32)
+    push_u16_le(mut body, 1u16)
+    push_u32_le(mut body, 3u32)
+    push_u32_le(mut body, 3u32)
+    push_u16_le(mut body, 3u16)
+    let runs: anydoc.formats.ppt.styletext.StyleRuns = anydoc.formats.ppt.styletext.parse_style_text(body.view_of(), 2u64)
+    assert runs.paragraphs.len() == 1u64
+    assert runs.paragraphs[0].count == 3u64
+    assert runs.paragraphs[0].depth == 1u16
+    assert runs.paragraphs[0].bullet == .Some(true)
+    assert runs.chars.len() == 1u64
+    assert runs.chars[0].count == 3u64
+    assert runs.chars[0].bold == .Some(true)
+    assert runs.chars[0].italic == .Some(true)
+}
+
+test "ppt unit: styletext parses master style levels" {
+    let body: Vec<u8> = []
+    push_u16_le(mut body, 2u16)
+    let i: u64 = 0u64
+    while i < 2u64 {
+        push_u16_le(mut body, 0u16)
+        push_u32_le(mut body, 0u32)
+        push_u32_le(mut body, 0u32)
+        i = i + 1u64
+    }
+    let levels: Vec<anydoc.formats.ppt.styletext.MasterLevel> = anydoc.formats.ppt.styletext.parse_master_style(body.view_of(), 5u16)
+    assert levels.len() == 2u64
+    assert levels[0].bullet == .None
+    assert levels[0].bold == .None
+    assert levels[0].italic == .None
+}
+
+test "ppt unit: parse rejects non-OLE input as malformed" {
+    let res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.formats.ppt.parse([1u8, 2u8, 3u8])
+    match res {
+        .Err(anydoc.error.ConvertError.Malformed { part, detail }) => {
+            assert part == .None
+            assert detail.starts_with("not an OLE2 compound file: ")
+        },
+        _ => assert false,
+    }
+}
+
+test "ppt property: record_at accepts a complete header and rejects a short body" {
+    verify.property(seed: 8101, trials: 200) { mut t =>
+        let ver_inst: u16 = t.uint_span(0u64, 65535u64).to_u16()
+        let rec_type: u16 = t.uint_span(0u64, 65535u64).to_u16()
+        let body_len: u64 = t.uint_span(0u64, 8u64)
+        let body: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < body_len {
+            body.push(65u8)
+            i = i + 1u64
+        }
+        let rec: Vec<u8> = record_bytes(ver_inst, rec_type, body)
+        let ok: bool = match anydoc.shared.officeart.record_at(rec.view_of(), 0u64) {
+            .Some(r) => r.ver_inst == ver_inst && r.rec_type == rec_type && r.body_start == 8u64 && r.body_len == body_len,
+            .None => false,
+        }
+        let short: Vec<u8> = rec[0..rec.len() - 1u64].to_vec()
+        let rejected: bool = match anydoc.shared.officeart.record_at(short.view_of(), 0u64) {
+            .Some(_) => false,
+            .None => true,
+        }
+        ok && rejected
+    }
+}
+
+test "ppt property: walk_bounded classifies containers by ver_inst low nibble" {
+    verify.property(seed: 8102, trials: 200) { mut t =>
+        let ver_inst: u16 = t.uint_span(0u64, 65535u64).to_u16()
+        let rec: Vec<u8> = record_bytes(ver_inst, 0x0001u16, [])
+        let out: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(rec.view_of(), 4u64, 16u64, false)
+        let is_container: bool = (ver_inst & 15u16) == 15u16
+        let want_depth: u64 = if is_container { 2u64 } else { 1u64 }
+        out.visited == 1u64 && out.max_depth == want_depth && out.error == anydoc.formats.ppt.WalkError.NoError
+    }
+}
+
+test "ppt property: walk_bounded visits every atom in a flat stream" {
+    verify.property(seed: 8103, trials: 200) { mut t =>
+        let n: u64 = t.uint_span(0u64, 8u64)
+        let stream: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < n {
+            let bl: u64 = t.uint_span(0u64, 2u64)
+            let body: Vec<u8> = []
+            let j: u64 = 0u64
+            while j < bl {
+                body.push(65u8)
+                j = j + 1u64
+            }
+            append_bytes(mut stream, record_bytes(0u16, 0x0FA0u16, body))
+            i = i + 1u64
+        }
+        let out: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(stream.view_of(), 4u64, 16u64, false)
+        out.visited == n && out.max_depth == 1u64 && out.error == anydoc.formats.ppt.WalkError.NoError
+    }
+}
+
+test "ppt property: walk_bounded enforces the depth limit on nested containers" {
+    verify.property(seed: 8104, trials: 100) { mut t =>
+        let depth: u64 = t.uint_span(1u64, 4u64)
+        let stream: Vec<u8> = record_bytes(0u16, 0x0FA0u16, [65u8, 0u8])
+        let i: u64 = 0u64
+        while i < depth {
+            stream = record_bytes(15u16, 0x0001u16, stream)
+            i = i + 1u64
+        }
+        let out: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(stream.view_of(), 3u64, 100u64, false)
+        if depth <= 2u64 {
+            out.error == anydoc.formats.ppt.WalkError.NoError && out.max_depth == depth + 1u64
+        } else {
+            out.error == anydoc.formats.ppt.WalkError.MaxRecordDepth && out.max_depth == 3u64
+        }
+    }
+}
+
+test "ppt property: walk_bounded enforces the record budget" {
+    verify.property(seed: 8105, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(0u64, 8u64)
+        let stream: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < n {
+            append_bytes(mut stream, record_bytes(0u16, 0x0FA0u16, []))
+            i = i + 1u64
+        }
+        let out: anydoc.formats.ppt.WalkOutcome = anydoc.formats.ppt.walk_bounded(stream.view_of(), 4u64, 4u64, false)
+        if n <= 4u64 {
+            out.error == anydoc.formats.ppt.WalkError.NoError && out.visited == n
+        } else {
+            out.error == anydoc.formats.ppt.WalkError.MaxRecords && out.visited == 5u64
+        }
+    }
+}
+
+test "ppt property: styletext parses generated paragraph and character runs" {
+    verify.property(seed: 8106, trials: 200) { mut t =>
+        let p: u64 = t.uint_span(1u64, 5u64)
+        let depth: u64 = t.uint_span(0u64, 3u64)
+        let bullet: u64 = t.uint_span(0u64, 1u64)
+        let bold: u64 = t.uint_span(0u64, 1u64)
+        let italic: u64 = t.uint_span(0u64, 1u64)
+        let body: Vec<u8> = []
+        push_u32_le(mut body, p.to_u32())
+        push_u16_le(mut body, depth.to_u16())
+        push_u32_le(mut body, 1u32)
+        push_u16_le(mut body, bullet.to_u16())
+        push_u32_le(mut body, p.to_u32())
+        push_u32_le(mut body, 3u32)
+        let style: u16 = (bold.to_u16()) | (italic.to_u16() << 1u8)
+        push_u16_le(mut body, style)
+        let runs: anydoc.formats.ppt.styletext.StyleRuns = anydoc.formats.ppt.styletext.parse_style_text(body.view_of(), p - 1u64)
+        runs.paragraphs.len() == 1u64
+            && runs.paragraphs[0].count == p
+            && runs.paragraphs[0].depth == depth.to_u16()
+            && runs.paragraphs[0].bullet == .Some(bullet == 1u64)
+            && runs.chars.len() == 1u64
+            && runs.chars[0].count == p
+            && runs.chars[0].bold == .Some(bold == 1u64)
+            && runs.chars[0].italic == .Some(italic == 1u64)
+    }
+}
+
+test "ppt property: styletext parses generated master style level counts" {
+    verify.property(seed: 8107, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(0u64, 12u64)
+        let instance: u64 = t.uint_span(0u64, 6u64)
+        let body: Vec<u8> = []
+        push_u16_le(mut body, n.to_u16())
+        let i: u64 = 0u64
+        while i < n {
+            if instance >= 5u64 {
+                push_u16_le(mut body, 0u16)
+            }
+            push_u32_le(mut body, 0u32)
+            push_u32_le(mut body, 0u32)
+            i = i + 1u64
+        }
+        let levels: Vec<anydoc.formats.ppt.styletext.MasterLevel> = anydoc.formats.ppt.styletext.parse_master_style(body.view_of(), instance.to_u16())
+        let want: u64 = if n < 10u64 { n } else { 10u64 }
+        levels.len() == want
+    }
+}
+
+test "ppt unit: styletext aborts on malformed paragraph exception" {
+    let body: Vec<u8> = []
+    push_u32_le(mut body, 1u32)
+    push_u16_le(mut body, 0u16)
+    push_u32_le(mut body, 1u32)
+    let runs: anydoc.formats.ppt.styletext.StyleRuns = anydoc.formats.ppt.styletext.parse_style_text(body.view_of(), 0u64)
+    assert runs.paragraphs.len() == 0u64
+    assert runs.chars.len() == 0u64
+}
+
+test "ppt unit: styletext drops remaining char styling on malformed exception" {
+    let body: Vec<u8> = []
+    push_u32_le(mut body, 1u32)
+    push_u16_le(mut body, 0u16)
+    push_u32_le(mut body, 0u32)
+    push_u32_le(mut body, 1u32)
+    push_u32_le(mut body, 0xFFFFu32)
+    let runs: anydoc.formats.ppt.styletext.StyleRuns = anydoc.formats.ppt.styletext.parse_style_text(body.view_of(), 0u64)
+    assert runs.paragraphs.len() == 1u64
+    assert runs.chars.len() == 0u64
+}

@@ -1,0 +1,99 @@
+namespace anydoc.verify.ppt_record_model
+
+test "ppt record model: exhaustive exploration and conformance over real walk_bounded" {
+    let model = PptModel { bug: 0 }
+    let sp = verify.spec<PptModel, PptState, PptAct>(model)
+    let found = sp.try_explore(.{ name: "ppt_record_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "ppt_record_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "ppt record model: planted ignore-depth-limit bug is caught" {
+    let mutant = verify.spec<PptModel, PptState, PptAct>(PptModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "ppt_record_model_mutant_depth" }).verdict
+    let verdict = verify.breaks("ignore-depth-limit", proof, op: .Some("depth-bounded"), kind: .Some(verify.FailureKind.Custom("depth-overflow")))
+    verdict.assert_caught()
+}
+
+test "ppt record model: planted ignore-record-budget bug is caught" {
+    let mutant = verify.spec<PptModel, PptState, PptAct>(PptModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "ppt_record_model_mutant_records" }).verdict
+    let verdict = verify.breaks("ignore-record-budget", proof, op: .Some("records-bounded"), kind: .Some(verify.FailureKind.Custom("record-overflow")))
+    verdict.assert_caught()
+}
+
+test "ppt record model: planted skip-container-descent bug is caught" {
+    let mutant = verify.spec<PptModel, PptState, PptAct>(PptModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "ppt_record_model_mutant_descent" }).verdict
+    let verdict = verify.breaks("skip-container-descent", proof, op: .Some("descent-complete"), kind: .Some(verify.FailureKind.Custom("missing-record")))
+    verdict.assert_caught()
+}
+
+test "ppt record model: planted accept-truncated-body bug is caught" {
+    let mutant = verify.spec<PptModel, PptState, PptAct>(PptModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "ppt_record_model_mutant_truncated" }).verdict
+    let verdict = verify.breaks("accept-truncated-body", proof, op: .Some("truncation-stops"), kind: .Some(verify.FailureKind.Custom("accepted-truncated")))
+    verdict.assert_caught()
+}
+
+test "ppt record model: planted wrong-header-size bug is caught" {
+    let mutant = verify.spec<PptModel, PptState, PptAct>(PptModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "ppt_record_model_mutant_header" }).verdict
+    let verdict = verify.breaks("wrong-header-size", proof, op: .Some("header-aligned"), kind: .Some(verify.FailureKind.Custom("misaligned-header")))
+    verdict.assert_caught()
+}
+
+test "ppt record model: honest proof survives the mutation gate" {
+    let honest = verify.spec<PptModel, PptState, PptAct>(PptModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "ppt_record_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "ppt record model: conformance catches a broken SUT that ignores the depth limit" {
+    let sp = verify.spec<PptModel, PptState, PptAct>(PptModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "ppt_record_model_sut_depth" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "ppt_record_model_sut_depth" })
+    let verdict = verify.breaks("sut-ignore-depth", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "ppt record model: conformance catches a broken SUT that ignores the record budget" {
+    let sp = verify.spec<PptModel, PptState, PptAct>(PptModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "ppt_record_model_sut_records" })
+    let broken = new_sut()
+    broken.bug = 2u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "ppt_record_model_sut_records" })
+    let verdict = verify.breaks("sut-ignore-records", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "ppt record model: conformance catches a broken SUT that accepts truncated bodies" {
+    let sp = verify.spec<PptModel, PptState, PptAct>(PptModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "ppt_record_model_sut_truncated" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "ppt_record_model_sut_truncated" })
+    let verdict = verify.breaks("sut-accept-truncated", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+
+
+
+
