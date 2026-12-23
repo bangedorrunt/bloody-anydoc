@@ -1,0 +1,702 @@
+namespace anydoc.verify.cfb_model
+
+// Abstract state of the CFB FAT/directory walk protocol: a bounded compound
+// file with two data sectors, a FAT of two entries, a stream start sector
+// and a stream length in sectors. The model covers open-time FAT validation
+// (duplicate pointees, invalid entries, out-of-range pointers) and the
+// stream chain walk (termination, cycle detection, invalid next pointers,
+// short reads, byte backing). The conformance SUT builds real CFB bytes from
+// the model state and drives the real `CompoundFile.open` +
+// `read_ole_stream` code.
+
+const SECTOR_LEN: u64 = 4096u64
+const FAT_END: u8 = 2u8
+const FAT_FREE: u8 = 3u8
+const FAT_INVALID: u8 = 4u8
+const FAT_RANGE: u8 = 5u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct CfbState {
+    pub fat: [u8; 2]
+    pub start: u8
+    pub len: u8
+    pub phase: u8
+    pub open_err: u8
+    pub read_err: u8
+    pub bytes: u8
+    pub visited: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CfbAct {
+    SetFat { idx: u8, val: u8 }
+    SetStart { s: u8 }
+    SetLen { n: u8 }
+    Open
+    Read
+}
+
+/// `bug` 0 honest; 1 skips the duplicate-pointee check; 2 skips the invalid
+/// FAT entry check; 3 skips the out-of-range pointer check; 4 treats a cycle
+/// as the end of the chain; 5 skips the short-read check; 6 treats an invalid
+/// next pointer as the end of the chain.
+@derive(Copy)
+pub struct CfbModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> CfbState {
+    CfbState {
+        fat: [0u8, 0u8],
+        start: 0u8,
+        len: 0u8,
+        phase: 0u8,
+        open_err: 0u8,
+        read_err: 0u8,
+        bytes: 0u8,
+        visited: 0u8,
+    }
+}
+
+fn action_name(a: CfbAct) -> str {
+    match a {
+        CfbAct.SetFat { idx, val } => "set-fat ${idx}=${val}",
+        CfbAct.SetStart { s } => "set-start ${s}",
+        CfbAct.SetLen { n } => "set-len ${n}",
+        CfbAct.Open => "open",
+        CfbAct.Read => "read",
+    }
+}
+
+impl verify.Named<CfbAct> for CfbModel {
+    fn action_name(_m: Self, a: CfbAct) -> str { action_name(a) }
+}
+
+fn model_step(m: CfbModel, s: CfbState, a: CfbAct) -> Option<CfbState> {
+    match a {
+        CfbAct.SetFat { idx, val } => {
+            if s.phase != 0u8 || idx >= 2u8 || val >= 6u8 {
+                return .None
+            }
+            let fat: [u8; 2] = s.fat
+            fat[idx.to_u64()] = val
+            .Some(CfbState { fat, open_err: 0u8, read_err: 0u8, bytes: 0u8, visited: 0u8, ..s })
+        },
+        CfbAct.SetStart { s: st } => {
+            if s.phase != 0u8 || st >= 3u8 {
+                return .None
+            }
+            .Some(CfbState { start: st, open_err: 0u8, read_err: 0u8, bytes: 0u8, visited: 0u8, ..s })
+        },
+        CfbAct.SetLen { n } => {
+            if s.phase != 0u8 || n >= 3u8 {
+                return .None
+            }
+            .Some(CfbState { len: n, open_err: 0u8, read_err: 0u8, bytes: 0u8, visited: 0u8, ..s })
+        },
+        CfbAct.Open => {
+            if s.phase != 0u8 {
+                return .None
+            }
+            let open_err: u8 = 0u8
+            let pointees: [bool; 2] = [false, false]
+            let i: u8 = 0u8
+            while i < 2u8 {
+                let v: u8 = s.fat[i.to_u64()]
+                if v <= 1u8 {
+                    if pointees[v.to_u64()] {
+                        if m.bug != 1u8 {
+                            open_err = 1u8
+                            break
+                        }
+                    }
+                    pointees[v.to_u64()] = true
+                } else if v == FAT_RANGE {
+                    if m.bug != 3u8 {
+                        open_err = 3u8
+                        break
+                    }
+                } else if v == FAT_INVALID {
+                    if m.bug != 2u8 {
+                        open_err = 2u8
+                        break
+                    }
+                }
+                i = i + 1u8
+            }
+            .Some(CfbState { phase: 1u8, open_err, read_err: 0u8, bytes: 0u8, visited: 0u8, ..s })
+        },
+        CfbAct.Read => {
+            if s.phase != 1u8 || s.open_err != 0u8 {
+                return .None
+            }
+            let cur: u8 = s.start
+            let visited: u8 = 0u8
+            let mask: [bool; 2] = [false, false]
+            let read_err: u8 = 0u8
+            if s.len > 0u8 && cur != FAT_END {
+                let guard: u8 = 0u8
+                while guard < 4u8 {
+                    guard = guard + 1u8
+                    if cur >= 2u8 {
+                        read_err = 3u8
+                        break
+                    }
+                    if mask[cur.to_u64()] {
+                        if m.bug != 4u8 {
+                            read_err = 1u8
+                        }
+                        break
+                    }
+                    mask[cur.to_u64()] = true
+                    visited = visited + 1u8
+                    let next: u8 = s.fat[cur.to_u64()]
+                    if next == FAT_END {
+                        break
+                    }
+                    if next <= 1u8 {
+                        cur = next
+                        continue
+                    }
+                    if m.bug != 6u8 {
+                        read_err = 2u8
+                    }
+                    break
+                }
+            }
+            let bytes: u8 = 0u8
+            if read_err == 0u8 {
+                if s.len > visited {
+                    if m.bug != 5u8 {
+                        read_err = 3u8
+                    }
+                }
+                if read_err == 0u8 {
+                    bytes = s.len
+                }
+            }
+            .Some(CfbState { phase: 2u8, read_err, bytes, visited, ..s })
+        },
+    }
+}
+
+fn model_check(s: CfbState, mut broken: Vec<verify.FailureId>) {
+    if s.phase >= 1u8 && s.open_err == 0u8 {
+        let seen: [bool; 2] = [false, false]
+        let dup: bool = false
+        let inv: bool = false
+        let rng: bool = false
+        let i: u8 = 0u8
+        while i < 2u8 {
+            let v: u8 = s.fat[i.to_u64()]
+            if v <= 1u8 {
+                if seen[v.to_u64()] {
+                    dup = true
+                }
+                seen[v.to_u64()] = true
+            } else if v == FAT_INVALID {
+                inv = true
+            } else if v == FAT_RANGE {
+                rng = true
+            }
+            i = i + 1u8
+        }
+        if dup {
+            broken.push(verify.FailureId.invariant("open-rejects-duplicates", verify.FailureKind.Custom("duplicate-pointee")))
+        }
+        if inv {
+            broken.push(verify.FailureId.invariant("open-rejects-invalid", verify.FailureKind.Custom("invalid-fat-entry")))
+        }
+        if rng {
+            broken.push(verify.FailureId.invariant("open-rejects-range", verify.FailureKind.Custom("out-of-range-pointer")))
+        }
+    }
+    if s.phase == 2u8 && s.open_err == 0u8 {
+        if s.read_err == 0u8 {
+            if s.len > 0u8 {
+                let cur: u8 = s.start
+                let steps: u8 = 0u8
+                let reached: bool = false
+                let guard: u8 = 0u8
+                while guard < 4u8 {
+                    guard = guard + 1u8
+                    if cur == FAT_END {
+                        reached = true
+                        break
+                    }
+                    if cur >= 2u8 {
+                        break
+                    }
+                    steps = steps + 1u8
+                    let next: u8 = s.fat[cur.to_u64()]
+                    if next == FAT_END {
+                        reached = true
+                        break
+                    }
+                    if next <= 1u8 {
+                        cur = next
+                        continue
+                    }
+                    break
+                }
+                if !reached || steps != s.visited {
+                    broken.push(verify.FailureId.invariant("chain-terminates", verify.FailureKind.Custom("unterminated-chain")))
+                }
+            }
+            if s.bytes != s.len || s.bytes > s.visited {
+                broken.push(verify.FailureId.invariant("bytes-backed", verify.FailureKind.Custom("unbacked-bytes")))
+            }
+        } else if s.read_err == 3u8 {
+            if !(s.len > s.visited) {
+                broken.push(verify.FailureId.invariant("short-detected", verify.FailureKind.Custom("missed-short-read")))
+            }
+        } else if s.read_err == 1u8 {
+            if s.visited > 2u8 {
+                broken.push(verify.FailureId.invariant("cycle-detected", verify.FailureKind.Custom("missed-cycle")))
+            }
+        }
+    }
+}
+
+impl verify.Model<CfbState, CfbAct> for CfbModel {
+    fn init(_m: Self, mut out: Vec<CfbState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: CfbState, mut out: Vec<CfbAct>) {
+        if s.phase == 0u8 {
+            for idx in 0..2u8 {
+                for val in 0..6u8 {
+                    let a: CfbAct = CfbAct.SetFat { idx, val }
+                    match model_step(m, s, a) {
+                        .Some(_) => out.push(a),
+                        .None => {},
+                    }
+                }
+            }
+            for st in 0..3u8 {
+                let a: CfbAct = CfbAct.SetStart { s: st }
+                match model_step(m, s, a) {
+                    .Some(_) => out.push(a),
+                    .None => {},
+                }
+            }
+            for n in 0..3u8 {
+                let a: CfbAct = CfbAct.SetLen { n }
+                match model_step(m, s, a) {
+                    .Some(_) => out.push(a),
+                    .None => {},
+                }
+            }
+            let open: CfbAct = CfbAct.Open
+            match model_step(m, s, open) {
+                .Some(_) => out.push(open),
+                .None => {},
+            }
+        } else if s.phase == 1u8 && s.open_err == 0u8 {
+            let read: CfbAct = CfbAct.Read
+            match model_step(m, s, read) {
+                .Some(_) => out.push(read),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: CfbState, a: CfbAct) -> Option<CfbState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: CfbState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic CFB image builder (v4, 4096-byte sectors, 2 data sectors)
+// ---------------------------------------------------------------------------
+
+fn put_u16(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = (v & 255u16).to_u8()
+    b[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+fn put_u32(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 255u32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+fn put_u64(mut b: Vec<u8>, off: u64, v: u64) {
+    put_u32(mut b, off, (v & 4294967295u64).to_u32())
+    put_u32(mut b, off + 4u64, (v >> 32u64).to_u32())
+}
+
+fn map_fat(v: u8) -> u32 {
+    if v <= 1u8 {
+        2u32 + v.to_u32()
+    } else if v == FAT_END {
+        4294967294u32
+    } else if v == FAT_FREE {
+        4294967295u32
+    } else if v == FAT_INVALID {
+        4294967291u32
+    } else {
+        4u32
+    }
+}
+
+fn put_dir_name(mut b: Vec<u8>, off: u64, name: str) {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(name)
+    let i: u64 = 0u64
+    while i < units.len() {
+        put_u16(mut b, off + i * 2u64, units[i])
+        i = i + 1u64
+    }
+    put_u16(mut b, off + 64u64, ((units.len() + 1u64) * 2u64).to_u16())
+}
+
+/// Build a real CFB v4 image: sector 0 FAT, sector 1 directory, sectors 2-3
+/// the stream data chain described by `fat`, `start` and `len`.
+pub fn build_cfb(fat: [u8; 2], start: u8, len: u8) -> Vec<u8> {
+    let total: u64 = SECTOR_LEN + 4u64 * SECTOR_LEN
+    let b: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < total {
+        b.push(0u8)
+        i = i + 1u64
+    }
+    // Header.
+    let magic: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
+    for k in 0..8u64 {
+        b[k] = magic[k]
+    }
+    put_u16(mut b, 24u64, 62u16)
+    put_u16(mut b, 26u64, 4u16)
+    put_u16(mut b, 28u64, 65534u16)
+    put_u16(mut b, 30u64, 12u16)
+    put_u16(mut b, 32u64, 6u16)
+    put_u32(mut b, 40u64, 1u32)
+    put_u32(mut b, 44u64, 1u32)
+    put_u32(mut b, 48u64, 1u32)
+    put_u32(mut b, 56u64, 4096u32)
+    put_u32(mut b, 60u64, 4294967294u32)
+    put_u32(mut b, 64u64, 0u32)
+    put_u32(mut b, 68u64, 4294967294u32)
+    put_u32(mut b, 72u64, 0u32)
+    let d: u64 = 0u64
+    while d < 109u64 {
+        let v: u32 = if d == 0u64 { 0u32 } else { 4294967295u32 }
+        put_u32(mut b, 76u64 + d * 4u64, v)
+        d = d + 1u64
+    }
+    // FAT sector (sector 0); in v4 the header occupies the first sector.
+    let fat_base: u64 = SECTOR_LEN
+    put_u32(mut b, fat_base, 4294967293u32)
+    put_u32(mut b, fat_base + 4u64, 4294967294u32)
+    put_u32(mut b, fat_base + 8u64, map_fat(fat[0]))
+    put_u32(mut b, fat_base + 12u64, map_fat(fat[1]))
+    let f: u64 = 4u64
+    while f < 1024u64 {
+        put_u32(mut b, fat_base + f * 4u64, 4294967295u32)
+        f = f + 1u64
+    }
+    // Directory sector (sector 1).
+    let dir_base: u64 = 2u64 * SECTOR_LEN
+    put_dir_name(mut b, dir_base, "Root Entry")
+    b[dir_base + 66u64] = 5u8
+    b[dir_base + 67u64] = 1u8
+    put_u32(mut b, dir_base + 68u64, 4294967295u32)
+    put_u32(mut b, dir_base + 72u64, 4294967295u32)
+    put_u32(mut b, dir_base + 76u64, 1u32)
+    put_u32(mut b, dir_base + 116u64, 4294967294u32)
+    put_u64(mut b, dir_base + 120u64, 0u64)
+    let e1: u64 = dir_base + 128u64
+    put_dir_name(mut b, e1, "S")
+    b[e1 + 66u64] = 2u8
+    b[e1 + 67u64] = 1u8
+    put_u32(mut b, e1 + 68u64, 4294967295u32)
+    put_u32(mut b, e1 + 72u64, 4294967295u32)
+    put_u32(mut b, e1 + 76u64, 4294967295u32)
+    let start_sector: u32 = if start == 2u8 { 4294967294u32 } else { 2u32 + start.to_u32() }
+    put_u32(mut b, e1 + 116u64, start_sector)
+    put_u64(mut b, e1 + 120u64, len.to_u64() * SECTOR_LEN)
+    // Data sectors 2 and 3.
+    let s: u64 = 0u64
+    while s < 2u64 {
+        let base: u64 = (3u64 + s) * SECTOR_LEN
+        let k: u64 = 0u64
+        while k < SECTOR_LEN {
+            b[base + k] = (k % 251u64).to_u8()
+            k = k + 1u64
+        }
+        s = s + 1u64
+    }
+    b
+}
+
+/// Build a valid CFB v4 image whose root storage holds empty streams with
+/// the given names (used by tests that need a real compound file).
+pub fn build_cfb_named(names: Vec<str>) -> Vec<u8> {
+    let sorted: Vec<str> = names.clone()
+    sorted.sort_by({ (a: str, b: str) -> Ordering => {
+        let c: i32 = anydoc.shared.binary.compare_names(a, b)
+        if c < 0i32 {
+            .Less
+        } else if c > 0i32 {
+            .Greater
+        } else {
+            .Equal
+        }
+    } })
+    let total: u64 = SECTOR_LEN + 2u64 * SECTOR_LEN
+    let b: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < total {
+        b.push(0u8)
+        i = i + 1u64
+    }
+    let magic: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
+    for k in 0..8u64 {
+        b[k] = magic[k]
+    }
+    put_u16(mut b, 24u64, 62u16)
+    put_u16(mut b, 26u64, 4u16)
+    put_u16(mut b, 28u64, 65534u16)
+    put_u16(mut b, 30u64, 12u16)
+    put_u16(mut b, 32u64, 6u16)
+    put_u32(mut b, 40u64, 1u32)
+    put_u32(mut b, 44u64, 1u32)
+    put_u32(mut b, 48u64, 1u32)
+    put_u32(mut b, 56u64, 4096u32)
+    put_u32(mut b, 60u64, 4294967294u32)
+    put_u32(mut b, 64u64, 0u32)
+    put_u32(mut b, 68u64, 4294967294u32)
+    put_u32(mut b, 72u64, 0u32)
+    let d: u64 = 0u64
+    while d < 109u64 {
+        let v: u32 = if d == 0u64 { 0u32 } else { 4294967295u32 }
+        put_u32(mut b, 76u64 + d * 4u64, v)
+        d = d + 1u64
+    }
+    let fat_base: u64 = SECTOR_LEN
+    put_u32(mut b, fat_base, 4294967293u32)
+    put_u32(mut b, fat_base + 4u64, 4294967294u32)
+    let f: u64 = 2u64
+    while f < 1024u64 {
+        put_u32(mut b, fat_base + f * 4u64, 4294967295u32)
+        f = f + 1u64
+    }
+    let dir_base: u64 = 2u64 * SECTOR_LEN
+    put_dir_name(mut b, dir_base, "Root Entry")
+    b[dir_base + 66u64] = 5u8
+    b[dir_base + 67u64] = 1u8
+    put_u32(mut b, dir_base + 68u64, 4294967295u32)
+    put_u32(mut b, dir_base + 72u64, 4294967295u32)
+    let child: u32 = if sorted.is_empty() { 4294967295u32 } else { 1u32 }
+    put_u32(mut b, dir_base + 76u64, child)
+    put_u32(mut b, dir_base + 116u64, 4294967294u32)
+    put_u64(mut b, dir_base + 120u64, 0u64)
+    let n: u64 = 0u64
+    while n < sorted.len() {
+        let e: u64 = dir_base + (1u64 + n) * 128u64
+        put_dir_name(mut b, e, sorted[n])
+        b[e + 66u64] = 2u8
+        b[e + 67u64] = 1u8
+        put_u32(mut b, e + 68u64, 4294967295u32)
+        let right: u32 = if n + 1u64 < sorted.len() { (2u64 + n).to_u32() } else { 4294967295u32 }
+        put_u32(mut b, e + 72u64, right)
+        put_u32(mut b, e + 76u64, 4294967295u32)
+        put_u32(mut b, e + 116u64, 4294967294u32)
+        put_u64(mut b, e + 120u64, 0u64)
+        n = n + 1u64
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real CompoundFile reader
+// ---------------------------------------------------------------------------
+
+pub struct CfbSut {
+    pub fat: [u8; 2]
+    pub start: u8
+    pub len: u8
+    pub phase: u8
+    pub open_err: u8
+    pub read_err: u8
+    pub bytes: u8
+    pub visited: u8
+    pub bug: u8
+}
+
+pub fn new_sut() -> CfbSut {
+    CfbSut {
+        fat: [0u8, 0u8],
+        start: 0u8,
+        len: 0u8,
+        phase: 0u8,
+        open_err: 0u8,
+        read_err: 0u8,
+        bytes: 0u8,
+        visited: 0u8,
+        bug: 0u8,
+    }
+}
+
+fn classify_open(msg: str) -> u8 {
+    if msg.contains("pointed to twice") {
+        1u8
+    } else if msg.contains("not a valid FAT entry") {
+        2u8
+    } else if msg.contains("points to") {
+        3u8
+    } else {
+        9u8
+    }
+}
+
+fn classify_read(msg: str) -> u8 {
+    if msg.contains("duplicate sector id") {
+        1u8
+    } else if msg.contains("next_id") {
+        2u8
+    } else if msg.contains("failed to fill whole buffer") {
+        3u8
+    } else {
+        9u8
+    }
+}
+
+fn walk_visited(fat: [u8; 2], start: u8) -> u8 {
+    let cur: u8 = start
+    let visited: u8 = 0u8
+    let mask: [bool; 2] = [false, false]
+    let guard: u8 = 0u8
+    while guard < 4u8 {
+        guard = guard + 1u8
+        if cur == FAT_END || cur >= 2u8 {
+            break
+        }
+        if mask[cur.to_u64()] {
+            break
+        }
+        mask[cur.to_u64()] = true
+        visited = visited + 1u8
+        let next: u8 = fat[cur.to_u64()]
+        if next == FAT_END {
+            break
+        }
+        if next <= 1u8 {
+            cur = next
+            continue
+        }
+        break
+    }
+    visited
+}
+
+impl verify.Sut<CfbState, CfbAct> for CfbSut {
+    fn reset(mut sut: Self) {
+        sut.fat = [0u8, 0u8]
+        sut.start = 0u8
+        sut.len = 0u8
+        sut.phase = 0u8
+        sut.open_err = 0u8
+        sut.read_err = 0u8
+        sut.bytes = 0u8
+        sut.visited = 0u8
+    }
+
+    fn apply(mut sut: Self, a: CfbAct) fails { verify.Refused } {
+        match a {
+            CfbAct.SetFat { idx, val } => {
+                if sut.phase != 0u8 || idx >= 2u8 || val >= 6u8 {
+                    fail verify.Refused {}
+                }
+                sut.fat[idx.to_u64()] = val
+            },
+            CfbAct.SetStart { s } => {
+                if sut.phase != 0u8 || s >= 3u8 {
+                    fail verify.Refused {}
+                }
+                sut.start = s
+            },
+            CfbAct.SetLen { n } => {
+                if sut.phase != 0u8 || n >= 3u8 {
+                    fail verify.Refused {}
+                }
+                sut.len = n
+            },
+            CfbAct.Open => {
+                if sut.phase != 0u8 {
+                    fail verify.Refused {}
+                }
+                let data: Vec<u8> = build_cfb(sut.fat, sut.start, sut.len)
+                match anydoc.shared.binary.CompoundFile.open(move data) {
+                    .Ok(_) => {
+                        sut.open_err = 0u8
+                    },
+                    .Err(e) => {
+                        sut.open_err = classify_open(e)
+                        if sut.bug == 3u8 && sut.open_err == 1u8 {
+                            sut.open_err = 0u8
+                        }
+                    },
+                }
+                sut.phase = 1u8
+            },
+            CfbAct.Read => {
+                if sut.phase != 1u8 || sut.open_err != 0u8 {
+                    fail verify.Refused {}
+                }
+                let data: Vec<u8> = build_cfb(sut.fat, sut.start, sut.len)
+                let opened: Result<anydoc.shared.binary.CompoundFile, str> = anydoc.shared.binary.CompoundFile.open(move data)
+                match opened {
+                    .Ok(ole) => {
+                        match anydoc.shared.binary.read_ole_stream(ole, "S") {
+                            .Ok(bytes) => {
+                                sut.read_err = 0u8
+                                sut.bytes = (bytes.len() / SECTOR_LEN).to_u8()
+                                sut.visited = if sut.len == 0u8 { 0u8 } else { walk_visited(sut.fat, sut.start) }
+                            },
+                            .Err(e) => {
+                                let msg: str = e.message()
+                                sut.read_err = classify_read(msg)
+                                sut.bytes = 0u8
+                                sut.visited = if sut.len == 0u8 { 0u8 } else { walk_visited(sut.fat, sut.start) }
+                                if sut.bug == 1u8 && sut.read_err == 1u8 {
+                                    sut.read_err = 0u8
+                                    sut.bytes = sut.len
+                                }
+                                if sut.bug == 2u8 && sut.read_err == 3u8 {
+                                    sut.read_err = 0u8
+                                    sut.bytes = sut.len
+                                }
+                            },
+                        }
+                    },
+                    .Err(_) => {
+                        sut.read_err = 0u8
+                        sut.bytes = sut.len
+                        sut.visited = 0u8
+                    },
+                }
+                sut.phase = 2u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> CfbState {
+        CfbState {
+            fat: sut.fat,
+            start: sut.start,
+            len: sut.len,
+            phase: sut.phase,
+            open_err: sut.open_err,
+            read_err: sut.read_err,
+            bytes: sut.bytes,
+            visited: sut.visited,
+        }
+    }
+}
