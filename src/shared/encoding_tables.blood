@@ -1,4 +1,4 @@
-namespace anydoc.formats.doc.encoding_tables
+namespace anydoc.shared.encoding_tables
 
 // Generated from encoding_rs 0.8.35 WHATWG tables: single-byte code pages
 // (4 hex digits per byte) and double-byte pair maps (9 hex digits per

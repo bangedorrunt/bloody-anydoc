@@ -415,30 +415,30 @@ test "property: doc UTF-16 CP indexing round-trips" {
 test "property: doc lid_encoding maps primary languages and Chinese regions" {
     verify.property(seed: 803, trials: 300) { mut t =>
         let lid: u16 = t.uint_span(0u64, 65535u64).to_u16()
-        let enc: anydoc.formats.doc.encoding.Encoding = anydoc.formats.doc.encoding.lid_encoding(lid)
+        let enc: anydoc.shared.encoding.Encoding = anydoc.shared.encoding.lid_encoding(lid)
         let primary: u16 = lid & 0x03FFu16
         let ok: bool = if primary == 0x11u16 {
-            enc == anydoc.formats.doc.encoding.Encoding.ShiftJis
+            enc == anydoc.shared.encoding.Encoding.ShiftJis
         } else if primary == 0x12u16 {
-            enc == anydoc.formats.doc.encoding.Encoding.EucKr
+            enc == anydoc.shared.encoding.Encoding.EucKr
         } else if primary == 0x04u16 {
             if lid == 0x0404u16 || lid == 0x0C04u16 || lid == 0x1404u16 || lid == 0x7C04u16 {
-                enc == anydoc.formats.doc.encoding.Encoding.Big5
+                enc == anydoc.shared.encoding.Encoding.Big5
             } else {
-                enc == anydoc.formats.doc.encoding.Encoding.Gbk
+                enc == anydoc.shared.encoding.Encoding.Gbk
             }
         } else if primary == 0x02u16 || primary == 0x19u16 || primary == 0x22u16 || primary == 0x23u16 {
-            enc == anydoc.formats.doc.encoding.Encoding.Windows1251
+            enc == anydoc.shared.encoding.Encoding.Windows1251
         } else if primary == 0x08u16 {
-            enc == anydoc.formats.doc.encoding.Encoding.Windows1253
+            enc == anydoc.shared.encoding.Encoding.Windows1253
         } else if primary == 0x0Du16 {
-            enc == anydoc.formats.doc.encoding.Encoding.Windows1255
+            enc == anydoc.shared.encoding.Encoding.Windows1255
         } else if primary == 0x1Eu16 {
-            enc == anydoc.formats.doc.encoding.Encoding.Windows874
+            enc == anydoc.shared.encoding.Encoding.Windows874
         } else if primary == 0x2Au16 {
-            enc == anydoc.formats.doc.encoding.Encoding.Windows1258
+            enc == anydoc.shared.encoding.Encoding.Windows1258
         } else if primary == 0x2Bu16 {
-            enc == anydoc.formats.doc.encoding.Encoding.Windows1252
+            enc == anydoc.shared.encoding.Encoding.Windows1252
         } else {
             true
         }
@@ -449,26 +449,26 @@ test "property: doc lid_encoding maps primary languages and Chinese regions" {
 test "property: doc encoding ASCII identity and valid scalars" {
     verify.property(seed: 804, trials: 300) { mut t =>
         let enc_idx: u64 = t.uint_span(0u64, 13u64)
-        let enc: anydoc.formats.doc.encoding.Encoding = match enc_idx {
-            0u64 => anydoc.formats.doc.encoding.Encoding.ShiftJis,
-            1u64 => anydoc.formats.doc.encoding.Encoding.EucKr,
-            2u64 => anydoc.formats.doc.encoding.Encoding.Gbk,
-            3u64 => anydoc.formats.doc.encoding.Encoding.Big5,
-            4u64 => anydoc.formats.doc.encoding.Encoding.Windows1250,
-            5u64 => anydoc.formats.doc.encoding.Encoding.Windows1251,
-            6u64 => anydoc.formats.doc.encoding.Encoding.Windows1252,
-            7u64 => anydoc.formats.doc.encoding.Encoding.Windows1253,
-            8u64 => anydoc.formats.doc.encoding.Encoding.Windows1254,
-            9u64 => anydoc.formats.doc.encoding.Encoding.Windows1255,
-            10u64 => anydoc.formats.doc.encoding.Encoding.Windows1256,
-            11u64 => anydoc.formats.doc.encoding.Encoding.Windows1257,
-            12u64 => anydoc.formats.doc.encoding.Encoding.Windows1258,
-            _ => anydoc.formats.doc.encoding.Encoding.Windows874,
+        let enc: anydoc.shared.encoding.Encoding = match enc_idx {
+            0u64 => anydoc.shared.encoding.Encoding.ShiftJis,
+            1u64 => anydoc.shared.encoding.Encoding.EucKr,
+            2u64 => anydoc.shared.encoding.Encoding.Gbk,
+            3u64 => anydoc.shared.encoding.Encoding.Big5,
+            4u64 => anydoc.shared.encoding.Encoding.Windows1250,
+            5u64 => anydoc.shared.encoding.Encoding.Windows1251,
+            6u64 => anydoc.shared.encoding.Encoding.Windows1252,
+            7u64 => anydoc.shared.encoding.Encoding.Windows1253,
+            8u64 => anydoc.shared.encoding.Encoding.Windows1254,
+            9u64 => anydoc.shared.encoding.Encoding.Windows1255,
+            10u64 => anydoc.shared.encoding.Encoding.Windows1256,
+            11u64 => anydoc.shared.encoding.Encoding.Windows1257,
+            12u64 => anydoc.shared.encoding.Encoding.Windows1258,
+            _ => anydoc.shared.encoding.Encoding.Windows874,
         }
         let ascii: u8 = t.uint_span(0u64, 127u64).to_u8()
         let b: u8 = t.uint_span(0u64, 255u64).to_u8()
-        let ascii_ok: bool = anydoc.formats.doc.encoding.single_scalar(enc, ascii) == ascii.to_u32()
-        let scalar: u32 = anydoc.formats.doc.encoding.single_scalar(enc, b)
+        let ascii_ok: bool = anydoc.shared.encoding.single_scalar(enc, ascii) == ascii.to_u32()
+        let scalar: u32 = anydoc.shared.encoding.single_scalar(enc, b)
         let scalar_ok: bool = scalar <= 0x10FFFFu32 && !(scalar >= 0xD800u32 && scalar <= 0xDFFFu32)
         ascii_ok && scalar_ok
     }

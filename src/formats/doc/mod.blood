@@ -64,7 +64,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.Conve
     } else {
         anydoc.shared.binary.get_u16(word_doc.view_of(), 0x06u64)
     }
-    let encoding: anydoc.formats.doc.encoding.Encoding = anydoc.formats.doc.encoding.lid_encoding(lid ?? 0u16)
+    let encoding: anydoc.shared.encoding.Encoding = anydoc.shared.encoding.lid_encoding(lid ?? 0u16)
     let text: TextStream = extract_text(word_doc.view_of(), pieces, total_cp, encoding)
 
     let data: Vec<u8> = match anydoc.shared.binary.read_ole_stream(ole, "Data") {
@@ -350,7 +350,7 @@ fn extract_text(
     word_doc: [u8],
     pieces: Vec<Piece>,
     total_cp: u64,
-    encoding: anydoc.formats.doc.encoding.Encoding,
+    encoding: anydoc.shared.encoding.Encoding,
 ) -> TextStream {
     let chars: Vec<u32> = []
     let fcs: Vec<u32> = []
@@ -377,8 +377,8 @@ fn extract_text(
             // the lead byte's.
             let i: u64 = 0u64
             while i < bytes.len() {
-                let seq: u64 = if anydoc.formats.doc.encoding.is_lead_byte(encoding, bytes[i]) && i + 1u64 < bytes.len() { 2u64 } else { 1u64 }
-                let scalars: Vec<u32> = anydoc.formats.doc.encoding.decode_sequence(encoding, bytes, i, seq)
+                let seq: u64 = if anydoc.shared.encoding.is_lead_byte(encoding, bytes[i]) && i + 1u64 < bytes.len() { 2u64 } else { 1u64 }
+                let scalars: Vec<u32> = anydoc.shared.encoding.decode_sequence(encoding, bytes, i, seq)
                 for c in scalars {
                     chars.push(c)
                     fcs.push(((piece.fc + i) & 0xFFFFFFFFu64).to_u32())
