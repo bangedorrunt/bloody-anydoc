@@ -1889,4 +1889,10 @@ test "xls: codepage decoding matches encoding_rs single-byte tables" {
     assert b == "Š"
     let c: str = anydoc.formats.sheet.xls.decode_codepage(932u16, [0x41u8, 0xB1u8])
     assert c == "A\u{ff71}"
+    // Double-byte East Asian pages decode their pairs, not U+FFFD.
+    assert anydoc.formats.sheet.xls.decode_codepage(932u16, [0x82u8, 0xA0u8]) == "あ"
+    assert anydoc.formats.sheet.xls.decode_codepage(936u16, [0xD6u8, 0xD0u8]) == "中"
+    assert anydoc.formats.sheet.xls.decode_codepage(949u16, [0xB0u8, 0xA1u8]) == "가"
+    assert anydoc.formats.sheet.xls.decode_codepage(950u16, [0xA4u8, 0x40u8]) == "一"
+    assert anydoc.formats.sheet.xls.decode_codepage(932u16, [0x82u8]) == "\u{fffd}"
 }

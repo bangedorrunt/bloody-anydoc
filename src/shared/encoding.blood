@@ -1,4 +1,4 @@
-namespace anydoc.formats.doc.encoding
+namespace anydoc.shared.encoding
 
 // ANSI code-page decoding for compressed (8-bit) DOC piece text, matching
 // encoding_rs 0.8.35 (WHATWG) behavior for the code pages `lid_encoding`
@@ -76,39 +76,39 @@ fn parse_hex(s: str, off: u64, digits: u64) -> u32 {
 
 fn single_table(enc: Encoding) -> str {
     match enc {
-        Encoding.ShiftJis => anydoc.formats.doc.encoding_tables.single_sjis(),
-        Encoding.EucKr => anydoc.formats.doc.encoding_tables.single_euckr(),
-        Encoding.Gbk => anydoc.formats.doc.encoding_tables.single_gbk(),
-        Encoding.Big5 => anydoc.formats.doc.encoding_tables.single_big5(),
-        Encoding.Windows1250 => anydoc.formats.doc.encoding_tables.single_1250(),
-        Encoding.Windows1251 => anydoc.formats.doc.encoding_tables.single_1251(),
-        Encoding.Windows1252 => anydoc.formats.doc.encoding_tables.single_1252(),
-        Encoding.Windows1253 => anydoc.formats.doc.encoding_tables.single_1253(),
-        Encoding.Windows1254 => anydoc.formats.doc.encoding_tables.single_1254(),
-        Encoding.Windows1255 => anydoc.formats.doc.encoding_tables.single_1255(),
-        Encoding.Windows1256 => anydoc.formats.doc.encoding_tables.single_1256(),
-        Encoding.Windows1257 => anydoc.formats.doc.encoding_tables.single_1257(),
-        Encoding.Windows1258 => anydoc.formats.doc.encoding_tables.single_1258(),
-        Encoding.Windows874 => anydoc.formats.doc.encoding_tables.single_874(),
+        Encoding.ShiftJis => anydoc.shared.encoding_tables.single_sjis(),
+        Encoding.EucKr => anydoc.shared.encoding_tables.single_euckr(),
+        Encoding.Gbk => anydoc.shared.encoding_tables.single_gbk(),
+        Encoding.Big5 => anydoc.shared.encoding_tables.single_big5(),
+        Encoding.Windows1250 => anydoc.shared.encoding_tables.single_1250(),
+        Encoding.Windows1251 => anydoc.shared.encoding_tables.single_1251(),
+        Encoding.Windows1252 => anydoc.shared.encoding_tables.single_1252(),
+        Encoding.Windows1253 => anydoc.shared.encoding_tables.single_1253(),
+        Encoding.Windows1254 => anydoc.shared.encoding_tables.single_1254(),
+        Encoding.Windows1255 => anydoc.shared.encoding_tables.single_1255(),
+        Encoding.Windows1256 => anydoc.shared.encoding_tables.single_1256(),
+        Encoding.Windows1257 => anydoc.shared.encoding_tables.single_1257(),
+        Encoding.Windows1258 => anydoc.shared.encoding_tables.single_1258(),
+        Encoding.Windows874 => anydoc.shared.encoding_tables.single_874(),
     }
 }
 
 fn pairs_table(enc: Encoding) -> str {
     match enc {
-        Encoding.ShiftJis => anydoc.formats.doc.encoding_tables.pairs_sjis(),
-        Encoding.EucKr => anydoc.formats.doc.encoding_tables.pairs_euckr(),
-        Encoding.Gbk => anydoc.formats.doc.encoding_tables.pairs_gbk(),
-        Encoding.Big5 => anydoc.formats.doc.encoding_tables.pairs_big5(),
+        Encoding.ShiftJis => anydoc.shared.encoding_tables.pairs_sjis(),
+        Encoding.EucKr => anydoc.shared.encoding_tables.pairs_euckr(),
+        Encoding.Gbk => anydoc.shared.encoding_tables.pairs_gbk(),
+        Encoding.Big5 => anydoc.shared.encoding_tables.pairs_big5(),
         _ => "",
     }
 }
 
 fn reconsume_table(enc: Encoding) -> str {
     match enc {
-        Encoding.ShiftJis => anydoc.formats.doc.encoding_tables.reconsume_sjis(),
-        Encoding.EucKr => anydoc.formats.doc.encoding_tables.reconsume_euckr(),
-        Encoding.Gbk => anydoc.formats.doc.encoding_tables.reconsume_gbk(),
-        Encoding.Big5 => anydoc.formats.doc.encoding_tables.reconsume_big5(),
+        Encoding.ShiftJis => anydoc.shared.encoding_tables.reconsume_sjis(),
+        Encoding.EucKr => anydoc.shared.encoding_tables.reconsume_euckr(),
+        Encoding.Gbk => anydoc.shared.encoding_tables.reconsume_gbk(),
+        Encoding.Big5 => anydoc.shared.encoding_tables.reconsume_big5(),
         _ => "",
     }
 }
