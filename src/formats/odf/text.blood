@@ -1,0 +1,684 @@
+namespace anydoc.formats.odf.text
+
+// Block and inline walking for ODF text content.
+
+pub struct Ctx {
+    styles: anydoc.formats.odf.styles.OdfStyles
+    pkg: anydoc.package.archive.Package
+    pub assets: anydoc.shared.assets.AssetSink
+    pub notes: Vec<anydoc.model.Note>
+    list_counters: Map<str, u64>
+    list_ids: Map<str, u64>
+    heading_values: Vec<u64>
+    heading_started: Vec<bool>
+}
+
+pub fn Ctx.new(
+    move styles: anydoc.formats.odf.styles.OdfStyles,
+    move pkg: anydoc.package.archive.Package,
+    move assets: anydoc.shared.assets.AssetSink,
+) -> Ctx {
+    let values: Vec<u64> = []
+    let started: Vec<bool> = []
+    for _ in 0..anydoc.formats.odf.styles.LIST_LEVELS {
+        values.push(0u64)
+        started.push(false)
+    }
+    Ctx {
+        styles,
+        pkg,
+        assets,
+        notes: [],
+        list_counters: Map.new<str, u64>(),
+        list_ids: Map.new<str, u64>(),
+        heading_values: values,
+        heading_started: started,
+    }
+}
+
+pub fn parse_container(
+    dom: anydoc.package.xml.Dom,
+    parent: u64,
+    mut ctx: Ctx,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let blocks: Vec<anydoc.model.Block> = []
+    let run: anydoc.shared.blockstyle.StyledRun = anydoc.shared.blockstyle.StyledRun.new()
+    for child in dom.child_elems(parent) {
+        parse_block_elem(dom, child, mut ctx, mut blocks, mut run)?
+    }
+    run.flush(mut blocks)
+    .Ok(blocks)
+}
+
+fn parse_block_elem(
+    dom: anydoc.package.xml.Dom,
+    elem: u64,
+    mut ctx: Ctx,
+    mut blocks: Vec<anydoc.model.Block>,
+    mut run: anydoc.shared.blockstyle.StyledRun,
+) -> Result<(), anydoc.error.ConvertError> {
+    let in_text: bool = match dom.elems[elem].ns.clone() {
+        .Some(n) => n == anydoc.package.xml.NS_TEXT,
+        .None => false,
+    }
+    if in_text {
+        // Only a run of same-styled paragraphs continues a container.
+        if !dom.is(elem, anydoc.package.xml.NS_TEXT, "p") {
+            run.flush(mut blocks)
+        }
+        let local: str = dom.elems[elem].local.clone()
+        match local {
+            "h" => {
+                let level_opt: Option<u64> = match dom.attr(elem, anydoc.package.xml.NS_TEXT, "outline-level") {
+                    .Some(v) => try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None },
+                    .None => .None,
+                }
+                let level: u8 = match level_opt {
+                    .Some(n) => if n <= 255u64 { n.to_u8() } else { 1u8 },
+                    .None => 1u8,
+                }
+                let (inlines, boxes) = parse_inline_content(dom, elem, mut ctx)?
+                if !anydoc.model.inlines_are_empty(inlines) {
+                    let content: Vec<anydoc.model.Inline> = inlines
+                    let base: anydoc.model.Style = paragraph_base(dom, elem, mut ctx)?.resolve()
+                    anydoc.shared.delta.rebase_emphasis(mut content, base)
+                    // ODF outline links target headings by their text; carry
+                    // it as the heading's anchor id (without the number).
+                    let anchor: Option<str> = .Some(anydoc.model.inlines_to_plain_text(content))
+                    match heading_label(dom, elem, level, mut ctx) {
+                        .Some(label) => {
+                            let prefixed: Vec<anydoc.model.Inline> = [anydoc.model.Inline.Text { text: label, style: anydoc.model.Style.plain() }]
+                            prefixed.append_move(move content)
+                            content = prefixed
+                        },
+                        .None => {},
+                    }
+                    blocks.push(anydoc.model.Block.Heading { level, anchor, content })
+                }
+                blocks.append_move(move boxes)
+                return .Ok(())
+            },
+            "p" => {
+                let (inlines, boxes) = parse_inline_content(dom, elem, mut ctx)?
+                let style: Option<anydoc.shared.blockstyle.BlockStyle> = match dom.attr(elem, anydoc.package.xml.NS_TEXT, "style-name") {
+                    .Some(n) => ctx.styles.block_style(n),
+                    .None => .None,
+                }
+                match style {
+                    .Some(st) => run.push(st, move inlines, mut blocks),
+                    .None => {
+                        run.flush(mut blocks)
+                        blocks.push(anydoc.model.Block.Paragraph(inlines))
+                    },
+                }
+                if !boxes.is_empty() {
+                    // A frame is not part of the container's text.
+                    run.flush(mut blocks)
+                    blocks.append_move(move boxes)
+                }
+                return .Ok(())
+            },
+            "list" => {
+                let more: Vec<anydoc.model.Block> = parse_list(dom, elem, mut ctx, 0u64, .None, [])?
+                blocks.append_move(move more)
+                return .Ok(())
+            },
+            "section" | "index-body" | "index-title" => {
+                let more: Vec<anydoc.model.Block> = parse_container(dom, elem, mut ctx)?
+                blocks.append_move(move more)
+                return .Ok(())
+            },
+            "table-of-content" | "alphabetical-index" | "bibliography" | "illustration-index" => {
+                // The stored index body is real document text (the generated
+                // entries are written into `text:index-body`).
+                let more: Vec<anydoc.model.Block> = parse_container(dom, elem, mut ctx)?
+                blocks.append_move(move more)
+                return .Ok(())
+            },
+            _ => return .Ok(()),
+        }
+    }
+    if dom.is(elem, anydoc.package.xml.NS_TABLE, "table") {
+        run.flush(mut blocks)
+        let more: Vec<anydoc.model.Block> = anydoc.formats.odf.table.parse_table(dom, elem, mut ctx)?
+        blocks.append_move(move more)
+    }
+    .Ok(())
+}
+
+fn flush_list_run(
+    mut current: anydoc.model.List,
+    mut out: Vec<anydoc.model.Block>,
+    start: u64,
+) {
+    let done: anydoc.model.List = anydoc.model.List {
+        marker: current.marker,
+        start: current.start,
+        items: current.items.clone(),
+    }
+    current.start = start
+    current.items = []
+    if !done.items.is_empty() {
+        out.push(anydoc.model.Block.List(done))
+    }
+}
+
+/// One `text:list` -> blocks: list headers render without markers (as
+/// plain blocks alongside the list), and every `text:start-value` restart
+/// after the first item splits the run into a new list with that start.
+/// `ancestors` carries the enclosing levels' current numbers so composite
+/// labels (`text:display-levels` > 1) render the full chain.
+fn parse_list(
+    dom: anydoc.package.xml.Dom,
+    elem: u64,
+    mut ctx: Ctx,
+    depth: u64,
+    inherited_style: Option<str>,
+    ancestors: Vec<u64>,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let style_name: Option<str> = match dom.attr(elem, anydoc.package.xml.NS_TEXT, "style-name") {
+        .Some(s) => .Some(s),
+        .None => inherited_style.clone(),
+    }
+    let style_key: str = match style_name.clone() {
+        .Some(s) => s,
+        .None => "",
+    }
+    let level: anydoc.formats.odf.styles.ListLevel = ctx.styles.list_level(style_key, depth)
+    let ordered: bool = level.marker.ordered()
+
+    let counter_key: str = style_key.clone()
+    counter_key.push("\u{0}")
+    counter_key.push("${depth}")
+    let start: u64 = level.start
+    if ordered {
+        // Continuation identity: an explicit target list (`continue-list`
+        // by xml:id) wins over the style-scoped `continue-numbering`.
+        match dom.attr(elem, anydoc.package.xml.NS_TEXT, "continue-list") {
+            .Some(target) => {
+                match ctx.list_ids.lookup(target) {
+                    .Some(resume) => start = resume,
+                    .None => {},
+                }
+            },
+            .None => {
+                let cont: bool = match dom.attr(elem, anydoc.package.xml.NS_TEXT, "continue-numbering") {
+                    .Some(v) => v == "true",
+                    .None => false,
+                }
+                if cont {
+                    match ctx.list_counters.lookup(counter_key) {
+                        .Some(resume) => start = resume,
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+
+    let out: Vec<anydoc.model.Block> = []
+    let current: anydoc.model.List = anydoc.model.List { marker: level.marker, start, items: [] }
+    let next: u64 = start
+    let first_item: bool = true
+    for item in dom.child_elems(elem) {
+        let header: bool = dom.is(item, anydoc.package.xml.NS_TEXT, "list-header")
+        if !(header || dom.is(item, anydoc.package.xml.NS_TEXT, "list-item")) {
+            continue
+        }
+        // Establish this item's number before walking children: nested
+        // lists render composite labels against the ancestor chain.
+        if !header && ordered {
+            let sv_opt: Option<u64> = match dom.attr(item, anydoc.package.xml.NS_TEXT, "start-value") {
+                .Some(v) => anydoc.formats.odf.styles.parse_start(v),
+                .None => .None,
+            }
+            match sv_opt {
+                .Some(sv) => {
+                    if first_item {
+                        current.start = sv
+                    } else {
+                        flush_list_run(mut current, mut out, sv)
+                    }
+                },
+                .None => {},
+            }
+        }
+        let number: u64 = std.u64.saturating_add(current.start, current.items.len())
+        let chain: Vec<u64> = ancestors.clone()
+        chain.push(number)
+        let item_blocks: Vec<anydoc.model.Block> = []
+        let item_run: anydoc.shared.blockstyle.StyledRun = anydoc.shared.blockstyle.StyledRun.new()
+        for child in dom.child_elems(item) {
+            if dom.is(child, anydoc.package.xml.NS_TEXT, "list") {
+                item_run.flush(mut item_blocks)
+                let sub: Vec<anydoc.model.Block> = parse_list(dom, child, mut ctx, depth + 1u64, style_name, chain)?
+                item_blocks.append_move(move sub)
+            } else {
+                parse_block_elem(dom, child, mut ctx, mut item_blocks, mut item_run)?
+            }
+        }
+        item_run.flush(mut item_blocks)
+        if header {
+            // A list header has no marker: its blocks sit next to the list
+            // and do not consume a number.
+            flush_list_run(mut current, mut out, next)
+            out.append_move(move item_blocks)
+            continue
+        }
+        first_item = false
+        let label: Option<str> = item_label(ctx.styles, style_name, depth, chain)
+        current.items.push(anydoc.model.ListItem { blocks: item_blocks, marker_label: label })
+        next = std.u64.saturating_add(current.start, current.items.len())
+    }
+    flush_list_run(mut current, mut out, next)
+    if ordered && !out.is_empty() {
+        ctx.list_counters.insert(counter_key, next)
+        match dom.attr_qualified(elem, anydoc.package.xml.NS_XML, "id") {
+            .Some(id) => ctx.list_ids.insert(id, next),
+            .None => {},
+        }
+    }
+    .Ok(out)
+}
+
+/// A list item's composite marker label (`num-prefix`/`num-suffix`/
+/// `display-levels`); `None` when the default `n.` label is faithful.
+fn item_label(
+    styles: anydoc.formats.odf.styles.OdfStyles,
+    style_name: Option<str>,
+    depth: u64,
+    chain: Vec<u64>,
+) -> Option<str> {
+    let levels: Vec<anydoc.formats.odf.styles.ListLevel> = match style_name {
+        .Some(s) => match styles.list_levels(s) {
+            .Some(l) => l,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let d: u64 = if depth < 9u64 { depth } else { 9u64 }
+    let lvl: anydoc.formats.odf.styles.ListLevel = levels[d].clone()
+    if !lvl.marker.ordered() {
+        return .None
+    }
+    let own_value: u64 = match chain.get_cloned(chain.len() - 1u64) {
+        .Some(v) => v,
+        .None => 1u64,
+    }
+    let pattern: anydoc.shared.numbering.NumberPattern = lvl.pattern(d)
+    anydoc.shared.numbering.composite_label(
+        pattern,
+        lvl.marker,
+        own_value,
+        { l => levels[if l < 9u64 { l } else { 9u64 }].marker },
+        { l => {
+            let li: u64 = if l < 9u64 { l } else { 9u64 }
+            match chain.get_cloned(l) {
+                .Some(v) => v,
+                .None => levels[li].start,
+            }
+        } },
+    )
+}
+
+/// ODF heading numbering: the `text:outline-style` level formats with the
+/// heading's `restart-numbering`/`start-value`/`is-list-header` controls.
+/// Advances the outline sequence; `None` for unnumbered headings.
+fn heading_label(
+    dom: anydoc.package.xml.Dom,
+    elem: u64,
+    level: u8,
+    mut ctx: Ctx,
+) -> Option<str> {
+    let levels: Vec<anydoc.formats.odf.styles.ListLevel> = match ctx.styles.outline_levels() {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let lv: u64 = if level < 1u8 { 1u64 } else { level.to_u64() }
+    let idx: u64 = if lv - 1u64 < 9u64 { lv - 1u64 } else { 9u64 }
+    let lvl: anydoc.formats.odf.styles.ListLevel = levels[idx].clone()
+    if !lvl.marker.ordered() {
+        return .None
+    }
+    // An unnumbered heading displays no number and consumes none.
+    let is_header: bool = match dom.attr(elem, anydoc.package.xml.NS_TEXT, "is-list-header") {
+        .Some(v) => v == "true",
+        .None => false,
+    }
+    if is_header {
+        return .None
+    }
+    let restart: bool = match dom.attr(elem, anydoc.package.xml.NS_TEXT, "restart-numbering") {
+        .Some(v) => v == "true",
+        .None => false,
+    }
+    let explicit: Option<u64> = match dom.attr(elem, anydoc.package.xml.NS_TEXT, "start-value") {
+        .Some(v) => anydoc.formats.odf.styles.parse_start(v),
+        .None => .None,
+    }
+    let value: u64 = match explicit {
+        .Some(v) => v,
+        .None => {
+            if ctx.heading_started[idx] && !restart {
+                std.u64.saturating_add(ctx.heading_values[idx], 1u64)
+            } else {
+                lvl.start
+            }
+        },
+    }
+    ctx.heading_values[idx] = value
+    ctx.heading_started[idx] = true
+    let deeper: u64 = idx + 1u64
+    while deeper < anydoc.formats.odf.styles.LIST_LEVELS {
+        ctx.heading_started[deeper] = false
+        deeper = deeper + 1u64
+    }
+    let started: Vec<bool> = ctx.heading_started.clone()
+    let values: Vec<u64> = ctx.heading_values.clone()
+    let pattern: anydoc.shared.numbering.NumberPattern = lvl.pattern(idx)
+    let label: Option<str> = anydoc.shared.numbering.composite_label(
+        pattern,
+        lvl.marker,
+        value,
+        { l => levels[if l < 9u64 { l } else { 9u64 }].marker },
+        { l => {
+            let li: u64 = if l < 9u64 { l } else { 9u64 }
+            if started[li] { values[li] } else { levels[li].start }
+        } },
+    )
+    // Headings have no native numbering in the output, so the default label
+    // is rendered too.
+    let shown: str = match label {
+        .Some(s) => s,
+        .None => lvl.marker.label(value),
+    }
+    .Some("${shown} ")
+}
+
+/// Inline content of a paragraph plus block attachments (text boxes) that
+/// were anchored in it.
+fn parse_inline_content(
+    dom: anydoc.package.xml.Dom,
+    elem: u64,
+    mut ctx: Ctx,
+) -> Result<(Vec<anydoc.model.Inline>, Vec<anydoc.model.Block>), anydoc.error.ConvertError> {
+    let base: anydoc.shared.delta.StyleDelta = paragraph_base(dom, elem, mut ctx)?
+    let out: Vec<anydoc.model.Inline> = []
+    let boxes: Vec<anydoc.model.Block> = []
+    walk_inlines(dom, elem, mut ctx, base, mut out, mut boxes)?
+    .Ok((out, boxes))
+}
+
+/// The style a paragraph's runs cascade from. An unstyled paragraph still sits
+/// on the family's default style.
+fn paragraph_base(
+    dom: anydoc.package.xml.Dom,
+    elem: u64,
+    mut ctx: Ctx,
+) -> Result<anydoc.shared.delta.StyleDelta, anydoc.error.ConvertError> {
+    let name: str = dom.attr(elem, anydoc.package.xml.NS_TEXT, "style-name") ?? ""
+    ctx.styles.delta("paragraph", name)
+}
+
+fn walk_inlines(
+    dom: anydoc.package.xml.Dom,
+    elem: u64,
+    mut ctx: Ctx,
+    delta: anydoc.shared.delta.StyleDelta,
+    mut out: Vec<anydoc.model.Inline>,
+    mut boxes: Vec<anydoc.model.Block>,
+) -> Result<(), anydoc.error.ConvertError> {
+    let style: anydoc.model.Style = delta.resolve()
+    for node in dom.elems[elem].children.clone() {
+        match node {
+            anydoc.package.xml.Child.Text(t) => {
+                let text: str = anydoc.shared.text.collapse_ws(anydoc.shared.text.clean_text(t))
+                if !text.is_empty() {
+                    out.push(anydoc.model.Inline.Text { text, style })
+                }
+            },
+            anydoc.package.xml.Child.Elem(child) => {
+                let in_text: bool = match dom.elems[child].ns.clone() {
+                    .Some(n) => n == anydoc.package.xml.NS_TEXT,
+                    .None => false,
+                }
+                if in_text {
+                    let local: str = dom.elems[child].local.clone()
+                    match local {
+                        "span" => {
+                            let merged: anydoc.shared.delta.StyleDelta = match dom.attr(child, anydoc.package.xml.NS_TEXT, "style-name") {
+                                .Some(name) => delta.merge(ctx.styles.delta("text", name)?),
+                                .None => delta,
+                            }
+                            walk_inlines(dom, child, mut ctx, merged, mut out, mut boxes)?
+                            continue
+                        },
+                        "a" => {
+                            let href: str = dom.attr(child, anydoc.package.xml.NS_XLINK, "href") ?? ""
+                            let content: Vec<anydoc.model.Inline> = []
+                            walk_inlines(dom, child, mut ctx, delta, mut content, mut boxes)?
+                            match classify_href(href) {
+                                .Some(target) => {
+                                    if !anydoc.model.inlines_are_empty(content) {
+                                        out.push(anydoc.model.Inline.Link { content, target })
+                                    } else {
+                                        out.append_move(move content)
+                                    }
+                                },
+                                .None => out.append_move(move content),
+                            }
+                            continue
+                        },
+                        "s" => {
+                            let n: u64 = match dom.attr(child, anydoc.package.xml.NS_TEXT, "c") {
+                                .Some(v) => try { std.num.parse_u64(v)? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 },
+                                .None => 1u64,
+                            }
+                            let capped: u64 = if n < 20u64 { n } else { 20u64 }
+                            out.push(anydoc.model.Inline.Text { text: std.text.repeat(" ", capped), style: anydoc.model.Style.plain() })
+                            continue
+                        },
+                        "tab" => {
+                            out.push(anydoc.model.Inline.Text { text: " ", style: anydoc.model.Style.plain() })
+                            continue
+                        },
+                        "line-break" => {
+                            out.push(anydoc.model.Inline.LineBreak)
+                            continue
+                        },
+                        "bookmark" | "bookmark-start" => {
+                            match dom.attr(child, anydoc.package.xml.NS_TEXT, "name") {
+                                .Some(name) => out.push(anydoc.model.Inline.Anchor(name)),
+                                .None => {},
+                            }
+                            continue
+                        },
+                        "note" => {
+                            let idx: u64 = ctx.notes.len()
+                            let id: str = match dom.attr(child, anydoc.package.xml.NS_TEXT, "id") {
+                                .Some(v) => v,
+                                .None => "odt${idx}",
+                            }
+                            let kind: anydoc.model.NoteKind = match dom.attr(child, anydoc.package.xml.NS_TEXT, "note-class") {
+                                .Some(c) => if c == "endnote" { anydoc.model.NoteKind.Endnote } else { anydoc.model.NoteKind.Footnote },
+                                .None => anydoc.model.NoteKind.Footnote,
+                            }
+                            let note_blocks: Vec<anydoc.model.Block> = match dom.find(child, anydoc.package.xml.NS_TEXT, "note-body") {
+                                .Some(b) => parse_container(dom, b, mut ctx)?,
+                                .None => [],
+                            }
+                            ctx.notes.push(anydoc.model.Note { id: id.clone(), kind, blocks: note_blocks })
+                            out.push(anydoc.model.Inline.NoteRef(id))
+                            continue
+                        },
+                        "annotation" | "tracked-changes" | "soft-page-break" => continue,
+                        _ => {},
+                    }
+                }
+                if dom.is(child, anydoc.package.xml.NS_DRAW, "frame") {
+                    walk_frame(dom, child, mut ctx, mut out, mut boxes)?
+                    continue
+                }
+                walk_inlines(dom, child, mut ctx, delta, mut out, mut boxes)?
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// A draw:frame inline in text: an image (resolved into the asset store) or
+/// a text box (attached as blocks after the paragraph).
+pub fn walk_frame(
+    dom: anydoc.package.xml.Dom,
+    frame: u64,
+    mut ctx: Ctx,
+    mut out: Vec<anydoc.model.Inline>,
+    mut boxes: Vec<anydoc.model.Block>,
+) -> Result<(), anydoc.error.ConvertError> {
+    match dom.find(frame, anydoc.package.xml.NS_DRAW, "text-box") {
+        .Some(text_box) => {
+            let more: Vec<anydoc.model.Block> = parse_container(dom, text_box, mut ctx)?
+            boxes.append_move(move more)
+            return .Ok(())
+        },
+        .None => {},
+    }
+    match dom.find(frame, anydoc.package.xml.NS_DRAW, "object") {
+        .Some(object) => {
+            match formula_tex(dom, mut ctx, object)? {
+                .Some(tex) => {
+                    out.push(anydoc.model.Inline.Math(tex))
+                    return .Ok(())
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let alt_raw: str = match dom.first_descendant(frame, anydoc.package.xml.NS_SVG_COMPAT, "title") {
+        .Some(t) => dom.text(t),
+        .None => match dom.first_descendant(frame, anydoc.package.xml.NS_SVG_COMPAT, "desc") {
+            .Some(d) => dom.text(d),
+            .None => "",
+        },
+    }
+    let alt: str = anydoc.shared.text.clean_text(alt_raw.trim())
+    match dom.first_descendant(frame, anydoc.package.xml.NS_DRAW, "image") {
+        .Some(image) => {
+            let href: str = dom.attr(image, anydoc.package.xml.NS_XLINK, "href") ?? ""
+            let source: Option<anydoc.model.ImageSource> = load_image(mut ctx, href)?
+            match source {
+                .Some(s) => out.push(anydoc.model.Inline.Image { alt, source: s }),
+                .None => {
+                    if !alt.is_empty() {
+                        out.push(anydoc.model.Inline.Image { alt, source: anydoc.model.ImageSource.Unavailable })
+                    }
+                },
+            }
+            return .Ok(())
+        },
+        .None => {},
+    }
+    if !alt.is_empty() {
+        out.push(anydoc.model.Inline.Image { alt, source: anydoc.model.ImageSource.Unavailable })
+    }
+    .Ok(())
+}
+
+/// The LaTeX of a `draw:object` holding a formula: MathML inline in the
+/// object, or in the `content.xml` of the object directory it links to.
+/// `None` for any other embedded object.
+pub fn formula_tex(
+    dom: anydoc.package.xml.Dom,
+    mut ctx: Ctx,
+    object: u64,
+) -> Result<Option<str>, anydoc.error.ConvertError> {
+    match dom.find(object, anydoc.package.xml.NS_MATHML, "math") {
+        .Some(math) => {
+            let tex: str = anydoc.shared.math.mathml.mathml_to_tex(dom, math)
+            if !tex.is_empty() {
+                return .Ok(.Some(tex))
+            }
+            return .Ok(.None)
+        },
+        .None => {},
+    }
+    let href: str = dom.attr(object, anydoc.package.xml.NS_XLINK, "href") ?? ""
+    if href.is_empty() || anydoc.shared.uri.is_absolute_uri(href) {
+        return .Ok(.None)
+    }
+    let ref_path: str = "${href}/content.xml"
+    let target: anydoc.package.path.Target = match anydoc.package.path.resolve("content.xml", ref_path) {
+        .Ok(t) => t,
+        .Err(_) => return .Ok(.None),
+    }
+    let tree_opt: Option<anydoc.package.xml.Dom> = ctx.pkg.optional_xml_part(target.path)?
+    let tree: anydoc.package.xml.Dom = match tree_opt {
+        .Some(t) => t,
+        .None => return .Ok(.None),
+    }
+    let math: u64 = match tree.first_descendant(0u64, anydoc.package.xml.NS_MATHML, "math") {
+        .Some(m) => m,
+        .None => return .Ok(.None),
+    }
+    let tex: str = anydoc.shared.math.mathml.mathml_to_tex(tree, math)
+    if !tex.is_empty() {
+        .Ok(.Some(tex))
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Failures degrade (log + `None`) per the unified policy; resource-limit
+/// errors always propagate.
+fn load_image(
+    mut ctx: Ctx,
+    href: str,
+) -> Result<Option<anydoc.model.ImageSource>, anydoc.error.ConvertError> {
+    if href.is_empty() {
+        return .Ok(.None)
+    }
+    if anydoc.shared.uri.is_absolute_uri(href) {
+        return .Ok(.Some(anydoc.model.ImageSource.External(href.clone())))
+    }
+    let target: anydoc.package.path.Target = match anydoc.package.path.resolve("content.xml", href) {
+        .Ok(t) => t,
+        .Err(_) => return .Ok(.None),
+    }
+    match ctx.pkg.optional_part(target.path)? {
+        .Some(bytes) => {
+            let media: str = anydoc.shared.assets.media_type_for(target.path)
+            let id: anydoc.model.AssetId = ctx.assets.add(media, target.path, bytes.view_of())?
+            .Ok(.Some(anydoc.model.ImageSource.Asset(id)))
+        },
+        .None => .Ok(.None),
+    }
+}
+
+/// ODF hrefs: external URLs, package-relative paths, or `#target` internal
+/// references (with `|outline`-style suffixes on generated links).
+fn classify_href(href: str) -> Option<anydoc.model.LinkTarget> {
+    if href.is_empty() {
+        return .None
+    }
+    if href.starts_with("#") {
+        let fragv: view str = href[1u64..]
+        let cut: Option<u64> = try { .Some(fragv.find("|")?) } catch { NotFound => .None }
+        let target: str = match cut {
+            .Some(i) => {
+                let tv: view str = fragv[0u64..i]
+                tv.to_owned()
+            },
+            .None => fragv.to_owned(),
+        }
+        if target.is_empty() {
+            return .None
+        }
+        return .Some(anydoc.model.LinkTarget.Anchor(anydoc.package.path.decode_fragment(target)))
+    }
+    if anydoc.shared.uri.is_absolute_uri(href) {
+        .Some(anydoc.model.LinkTarget.External(href.clone()))
+    } else {
+        .Some(anydoc.model.LinkTarget.Relative(href.clone()))
+    }
+}
