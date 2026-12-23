@@ -1,0 +1,176 @@
+namespace anydoc.shared.officeart
+
+// OfficeArt (MS-ODRAW) blip extraction shared by the legacy binary formats:
+// DOC picture data (`PICF` + OfficeArt records in the Data stream) and the
+// PPT `Pictures` stream (a sequence of BStore file blocks). Only the picture
+// payloads are extracted; drawing geometry is out of scope.
+
+/// One OfficeArt record header and its body range within the source bytes.
+@derive(Copy)
+pub struct Record {
+    pub ver_inst: u16
+    pub rec_type: u16
+    pub body_start: u64
+    pub body_len: u64
+}
+
+/// An extracted picture payload.
+pub struct Blip {
+    pub media_type: str
+    pub extension: str
+    pub bytes: Vec<u8>
+}
+
+/// (verAndInstance, recType, body) of the OfficeArt record at `off` — the
+/// same 8-byte header the PPT record stream uses.
+pub fn record_at(data: [u8], off: u64) -> Option<Record> {
+    if off >= data.len() || data.len() - off < 8u64 {
+        return .None
+    }
+    let ver_inst: u16 = anydoc.shared.binary.get_u16(data, off) ?? 0u16
+    let rec_type: u16 = anydoc.shared.binary.get_u16(data, off + 2u64) ?? 0u16
+    let len: u32 = anydoc.shared.binary.get_u32(data, off + 4u64) ?? 0u32
+    let body_start: u64 = off + 8u64
+    if len.to_u64() > data.len() - body_start {
+        return .None
+    }
+    .Some(Record { ver_inst, rec_type, body_start, body_len: len.to_u64() })
+}
+
+fn inflate_deflate(data: [u8], limit: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let res: Result<std.compress.deflate.InflatePrefix, std.compress.deflate.Error> = try {
+        .Ok(std.compress.deflate.inflate_prefix_into(
+            data,
+            std.compress.deflate.Options { max_out: limit, max_blocks: 1000000u64, size_hint: limit },
+            std.compress.deflate.WINDOW,
+            mut out,
+        )?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(.Complete { .. }) => .Some(out),
+        .Ok(.PrefixReached { .. }) => .Some(out),
+        _ => .None,
+    }
+}
+
+/// Decode one blip record (`recType` 0xF01A–0xF01F). Metafile blips may be
+/// deflate-compressed; the output is bounded by the declared uncompressed
+/// size, capped at `max_bytes`.
+pub fn decode_blip(ver_inst: u16, rec_type: u16, body: [u8], max_bytes: u64) -> Option<Blip> {
+    let instance: u16 = ver_inst >> 4u16
+    if rec_type == 61469u16 || rec_type == 61470u16 {
+        // Bitmap blips: rgbUid1 (16), + rgbUid2 (16) for the doubled
+        // instance, then the picture bytes, with one tag byte first.
+        let doubled: bool = instance == 1131u16 || instance == 1763u16 || instance == 1761u16
+        let start: u64 = if doubled { 33u64 } else { 17u64 }
+        if start > body.len() {
+            return .None
+        }
+        let bytes: Vec<u8> = body[start..].to_vec()
+        let media_type: str = if rec_type == 61469u16 { "image/jpeg" } else { "image/png" }
+        let extension: str = if rec_type == 61469u16 { "jpg" } else { "png" }
+        return .Some(Blip { media_type, extension, bytes })
+    }
+    if rec_type == 61466u16 || rec_type == 61467u16 {
+        // Metafile blips: rgbUid (16/32), then a 34-byte metafile header
+        // (cbSize, bounds, ptSize, cbSave, compression, filter).
+        let doubled: bool = instance == 981u16 || instance == 535u16
+        let header: u64 = if doubled { 32u64 } else { 16u64 }
+        if header > body.len() {
+            return .None
+        }
+        let hd: [u8] = body[header..]
+        if hd.len() < 34u64 {
+            return .None
+        }
+        let cb_size: u32 = anydoc.shared.binary.get_u32(hd, 0u64) ?? 0u32
+        let compression: u8 = hd[32u64]
+        let data: [u8] = hd[34u64..]
+        let media_type: str = if rec_type == 61466u16 { "image/emf" } else { "image/wmf" }
+        let extension: str = if rec_type == 61466u16 { "emf" } else { "wmf" }
+        let bytes: Vec<u8> = if compression == 0u8 {
+            let limit: u64 = if cb_size.to_u64() < max_bytes { cb_size.to_u64() } else { max_bytes }
+            match inflate_deflate(data, limit) {
+                .Some(out) => out,
+                .None => return .None,
+            }
+        } else {
+            data.to_vec()
+        }
+        return .Some(Blip { media_type, extension, bytes })
+    }
+    .None
+}
+
+/// Offset of the embedded blip record inside an FBSE (0xF007) body: the
+/// 36-byte header plus the entry's name.
+fn fbse_blip_offset(body: [u8]) -> Option<u64> {
+    if body.len() <= 33u64 {
+        return .None
+    }
+    let cb_name: u64 = body[33u64].to_u64()
+    .Some(36u64 + cb_name)
+}
+
+/// Find and decode the first blip in a run of OfficeArt records (a
+/// `Pictures` stream block sequence, or an inline shape container),
+/// descending into containers. Bounded traversal: record counts and
+/// nesting beyond any real drawing abort the search.
+pub fn first_blip(data: [u8], max_bytes: u64) -> Option<Blip> {
+    let stack: Vec<(u64, u64)> = [(0u64, data.len())]
+    let visited: u64 = 0u64
+    while !stack.is_empty() {
+        let top: (u64, u64) = stack[stack.len() - 1u64]
+        let cursor: u64 = top.0
+        let end: u64 = top.1
+        if cursor >= end {
+            let _ = stack.pop() ?? (0u64, 0u64)
+            continue
+        }
+        let rec_opt: Option<Record> = record_at(data[0..end], cursor)
+        let rec: Record = match rec_opt {
+            .Some(r) => r,
+            .None => {
+                let _ = stack.pop() ?? (0u64, 0u64)
+                continue
+            },
+        }
+        let body_start: u64 = cursor + 8u64
+        let body_end: u64 = body_start + rec.body_len
+        stack[stack.len() - 1u64] = (body_end, end)
+        visited = visited + 1u64
+        if visited > 10000u64 || stack.len() > 16u64 {
+            return .None
+        }
+        let body: [u8] = data[body_start..body_end]
+        match decode_blip(rec.ver_inst, rec.rec_type, body, max_bytes) {
+            .Some(blip) => return .Some(blip),
+            .None => {},
+        }
+        if rec.rec_type == 61447u16 {
+            let off: u64 = match fbse_blip_offset(body) {
+                .Some(o) => o,
+                .None => rec.body_len,
+            }
+            let inner_start: u64 = body_start + off
+            if inner_start < body_end {
+                stack.push((inner_start, body_end))
+            }
+            continue
+        }
+        if (rec.ver_inst & 15u16) == 15u16 {
+            stack.push((body_start, body_end))
+        }
+    }
+    .None
+}
+
+/// Decode the blip embedded in an FBSE (0xF007) record body, if present.
+pub fn fbse_blip(body: [u8], max_bytes: u64) -> Option<Blip> {
+    let offset: u64 = fbse_blip_offset(body)?
+    let rec: Record = record_at(body, offset)?
+    decode_blip(rec.ver_inst, rec.rec_type, body[rec.body_start..rec.body_start + rec.body_len], max_bytes)
+}

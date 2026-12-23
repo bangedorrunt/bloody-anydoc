@@ -55,100 +55,24 @@ pub fn from_bytes(bytes: Vec<u8>) -> Option<anydoc.Format> {
     .None
 }
 
-/// Classify an OLE compound file by its mandated content stream.
+/// Classify an OLE compound file by its mandated content stream. Encrypted
+/// OOXML packages (`EncryptedPackage`) stay `None`: the inner format is
+/// unknowable, and the frontend reports `Encrypted` precisely.
 fn detect_ole(bytes: Vec<u8>) -> Option<anydoc.Format> {
-    if bytes.len() < 512u64 {
-        return .None
+    let ole: anydoc.shared.binary.CompoundFile = match anydoc.shared.binary.CompoundFile.open(bytes.clone()) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
     }
-    let shift: u16 = read_u16_le(bytes, 30u64)
-    if shift < 7u16 || shift > 12u16 {
-        return .None
-    }
-    let sector_size: u64 = 1u64 << shift.to_u64()
-    let dir_first: u32 = read_u32_le(bytes, 48u64)
-    // Collect FAT sector numbers from the header DIFAT and DIFAT chain.
-    let fat_sectors: Vec<u32> = []
-    let i: u64 = 0u64
-    while i < 109u64 {
-        let s: u32 = read_u32_le(bytes, 76u64 + i * 4u64)
-        if s < 4294967290u32 {
-            fat_sectors.push(s)
+    let names: Vec<str> = ole.root_children()
+    for name in names {
+        let lower: str = std.text.ascii_lower_str(name)
+        if lower == "worddocument" {
+            return .Some(anydoc.Format.Doc)
+        } else if lower == "powerpoint document" {
+            return .Some(anydoc.Format.Ppt)
+        } else if lower == "workbook" || lower == "book" {
+            return .Some(anydoc.Format.Excel)
         }
-        i = i + 1u64
-    }
-    let difat_sec: u32 = read_u32_le(bytes, 68u64)
-    let difat_count: u32 = read_u32_le(bytes, 72u64)
-    let d: u32 = 0u32
-    while d < difat_count && difat_sec < 4294967290u32 {
-        let base: u64 = (difat_sec.to_u64() + 1u64) * sector_size
-        if base + sector_size > bytes.len() {
-            break
-        }
-        let k: u64 = 0u64
-        while k + 4u64 <= sector_size {
-            let s: u32 = read_u32_le(bytes, base + k)
-            if s < 4294967290u32 {
-                fat_sectors.push(s)
-            }
-            k = k + 4u64
-        }
-        difat_sec = read_u32_le(bytes, base + sector_size - 4u64)
-        d = d + 1u32
-    }
-    let fat: Vec<u32> = []
-    for fs in fat_sectors {
-        let base: u64 = (fs.to_u64() + 1u64) * sector_size
-        if base + sector_size > bytes.len() {
-            continue
-        }
-        let k: u64 = 0u64
-        while k + 4u64 <= sector_size {
-            fat.push(read_u32_le(bytes, base + k))
-            k = k + 4u64
-        }
-    }
-    // Walk the directory chain and inspect entry names.
-    let sec: u32 = dir_first
-    let visited: u64 = 0u64
-    while sec < 4294967290u32 && visited < 100000u64 {
-        let base: u64 = (sec.to_u64() + 1u64) * sector_size
-        if base + sector_size > bytes.len() {
-            break
-        }
-        let entries: u64 = sector_size / 128u64
-        let e: u64 = 0u64
-        while e < entries {
-            let off: u64 = base + e * 128u64
-            let name_len: u16 = read_u16_le(bytes, off + 64u64)
-            let etype: u8 = bytes[off + 66u64]
-            if etype == 2u8 && name_len >= 2u16 {
-                let nbytes: u64 = name_len.to_u64() - 2u64
-                if nbytes > 62u64 {
-                    nbytes = 62u64
-                }
-                let units: Vec<u16> = []
-                let p: u64 = 0u64
-                while p + 1u64 < nbytes {
-                    units.push(read_u16_le(bytes, off + p))
-                    p = p + 2u64
-                }
-                let name: str = std.utf16.utf16_to_utf8_lossy(units.view_of())
-                let lower: str = std.text.ascii_lower_str(name)
-                if lower == "worddocument" {
-                    return .Some(anydoc.Format.Doc)
-                } else if lower == "powerpoint document" {
-                    return .Some(anydoc.Format.Ppt)
-                } else if lower == "workbook" || lower == "book" {
-                    return .Some(anydoc.Format.Excel)
-                }
-            }
-            e = e + 1u64
-        }
-        if sec.to_u64() >= fat.len() {
-            break
-        }
-        sec = fat[sec.to_u64()]
-        visited = visited + 1u64
     }
     .None
 }

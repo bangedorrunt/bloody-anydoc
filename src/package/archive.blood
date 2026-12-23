@@ -217,16 +217,13 @@ pub fn probe_ole(bytes: Vec<u8>) -> Option<anydoc.error.ConvertError> {
             return .None
         }
     }
-    // Encrypted OOXML stores UTF-16LE stream names EncryptionInfo/EncryptedPackage.
-    let units: Vec<u16> = []
-    let i: u64 = 0u64
-    while i + 1u64 < bytes.len() {
-        units.push(bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u8))
-        i = i + 2u64
-    }
-    let probe: str = std.utf16.utf16_to_utf8_lossy(units.view_of())
-    if probe.contains("EncryptionInfo") || probe.contains("EncryptedPackage") {
-        return .Some(anydoc.error.ConvertError.Encrypted)
+    match anydoc.shared.binary.CompoundFile.open(bytes.clone()) {
+        .Ok(ole) => {
+            if ole.exists("EncryptionInfo") || ole.exists("EncryptedPackage") {
+                return .Some(anydoc.error.ConvertError.Encrypted)
+            }
+        },
+        .Err(_) => {},
     }
     .Some(anydoc.error.malformed("OLE compound document where an OOXML package was expected (legacy binary format?)"))
 }
