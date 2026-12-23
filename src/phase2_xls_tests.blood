@@ -1881,3 +1881,12 @@ test "property: xls and xlsx render the same numbers and text" {
         a == b && ta == tb
     }
 }
+
+test "xls: codepage decoding matches encoding_rs single-byte tables" {
+    let a: str = anydoc.formats.sheet.xls.decode_codepage(1252u16, [0x80u8, 0x81u8, 0xE9u8])
+    assert a == "€\u{81}é"
+    let b: str = anydoc.formats.sheet.xls.decode_codepage(1250u16, [0x8Au8])
+    assert b == "Š"
+    let c: str = anydoc.formats.sheet.xls.decode_codepage(932u16, [0x41u8, 0xB1u8])
+    assert c == "A\u{ff71}"
+}
