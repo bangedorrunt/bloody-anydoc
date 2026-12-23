@@ -1,0 +1,433 @@
+namespace anydoc.formats.docx.numbering
+
+// WordprocessingML numbering: `numId -> w:num` (with level overrides) `->
+// abstractNum` (with `numStyleLink` indirection) `-> level`, plus the
+// document-order counters that produce each paragraph's effective number.
+
+pub const LEVELS: u64 = 9u64
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+pub fn parse_u8_opt(s: str) -> Option<u8> {
+    match parse_u64_opt(s) {
+        .Some(n) => if n <= 255u64 { .Some(n.to_u8()) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn parse_u32_opt(s: str) -> Option<u32> {
+    match parse_u64_opt(s) {
+        .Some(n) => if n <= 4294967295u64 { .Some(n.to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+pub struct LevelDef {
+    pub marker: Option<anydoc.model.MarkerKind>
+    pub start: u64
+    pub restart: Option<u32>
+    pub pattern: anydoc.shared.numbering.NumberPattern
+}
+
+pub fn LevelDef.default() -> LevelDef {
+    LevelDef {
+        marker: .Some(anydoc.model.MarkerKind.Bullet),
+        start: 1u64,
+        restart: .None,
+        pattern: anydoc.shared.numbering.NumberPattern { text: [], legal: false },
+    }
+}
+
+struct AbstractNum {
+    levels: Vec<LevelDef>
+    pstyles: Vec<Option<str>>
+    num_style_link: Option<str>
+}
+
+pub struct Instance {
+    pub levels: Vec<LevelDef>
+    pstyles: Vec<Option<str>>
+}
+
+pub fn Instance.style_level(inst: Instance, style_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < inst.pstyles.len() {
+        match inst.pstyles[i].clone() {
+            .Some(p) => {
+                if p == style_id {
+                    return .Some(i)
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub struct Numbering {
+    instances: Map<u64, Instance>
+}
+
+pub fn Numbering.empty() -> Numbering {
+    Numbering { instances: Map.new<u64, Instance>() }
+}
+
+pub fn Numbering.instance(n: Numbering, num_id: u64) -> Option<Instance> {
+    match n.instances.lookup(num_id) {
+        .Some(inst) => .Some(inst.clone()),
+        .None => .None,
+    }
+}
+
+fn default_levels() -> Vec<LevelDef> {
+    let out: Vec<LevelDef> = []
+    let i: u64 = 0u64
+    while i < LEVELS {
+        out.push(LevelDef.default())
+        i = i + 1u64
+    }
+    out
+}
+
+fn empty_pstyles() -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let i: u64 = 0u64
+    while i < LEVELS {
+        out.push(.None)
+        i = i + 1u64
+    }
+    out
+}
+
+/// `style_num_id` maps a numbering style id to the `numId` its own `numPr`
+/// references (the `numStyleLink`/`styleLink` indirection contract).
+pub fn parse(
+    dom: anydoc.package.xml.Dom,
+    root: u64,
+    style_num_id: str -> Option<u64>,
+) -> Result<Numbering, anydoc.error.ConvertError> {
+    let abstracts: Map<str, AbstractNum> = Map.new<str, AbstractNum>()
+    for abs in dom.find_all(root, anydoc.package.xml.NS_W, "abstractNum") {
+        let id: str = match dom.attr(abs, anydoc.package.xml.NS_W, "abstractNumId") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let levels: Vec<LevelDef> = default_levels()
+        let pstyles: Vec<Option<str>> = empty_pstyles()
+        for lvl in dom.find_all(abs, anydoc.package.xml.NS_W, "lvl") {
+            let ilvl: u64 = match dom.attr(lvl, anydoc.package.xml.NS_W, "ilvl") {
+                .Some(v) => parse_u64_opt(v) ?? 0u64,
+                .None => 0u64,
+            }
+            if ilvl < LEVELS {
+                levels[ilvl] = parse_level(dom, lvl)
+                pstyles[ilvl] = level_pstyle(dom, lvl)
+            }
+        }
+        let num_style_link: Option<str> = match dom.find(abs, anydoc.package.xml.NS_W, "numStyleLink") {
+            .Some(e) => dom.attr(e, anydoc.package.xml.NS_W, "val"),
+            .None => .None,
+        }
+        abstracts.insert(id, AbstractNum { levels, pstyles, num_style_link })
+    }
+
+    // First pass: direct abstract references per numId.
+    let direct: Map<u64, (str, u64)> = Map.new<u64, (str, u64)>()
+    for num in dom.find_all(root, anydoc.package.xml.NS_W, "num") {
+        let num_id_opt: Option<u64> = match dom.attr(num, anydoc.package.xml.NS_W, "numId") {
+            .Some(v) => parse_u64_opt(v),
+            .None => .None,
+        }
+        let abs_id_opt: Option<str> = match dom.find(num, anydoc.package.xml.NS_W, "abstractNumId") {
+            .Some(e) => dom.attr(e, anydoc.package.xml.NS_W, "val"),
+            .None => .None,
+        }
+        match num_id_opt {
+            .Some(num_id) => match abs_id_opt {
+                .Some(abs_id) => direct.insert(num_id, (abs_id, num)),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+
+    let numbering: Numbering = Numbering.empty()
+    let entries: Vec<(u64, (str, u64))> = direct.clone().into_entries()
+    for (num_id, pair) in entries {
+        let abs_id: str = pair.0.clone()
+        let num_elem: u64 = pair.1
+        let abs_opt: Option<AbstractNum> = resolve_abstract(abs_id, abstracts, direct, style_num_id)?
+        let abs: AbstractNum = match abs_opt {
+            .Some(a) => a,
+            .None => continue,
+        }
+        let levels: Vec<LevelDef> = abs.levels.clone()
+        let pstyles: Vec<Option<str>> = abs.pstyles.clone()
+        for over in dom.find_all(num_elem, anydoc.package.xml.NS_W, "lvlOverride") {
+            let ilvl: u64 = match dom.attr(over, anydoc.package.xml.NS_W, "ilvl") {
+                .Some(v) => parse_u64_opt(v) ?? 0u64,
+                .None => 0u64,
+            }
+            if ilvl >= LEVELS {
+                continue
+            }
+            // A nested w:lvl replaces the level wholesale; startOverride is
+            // applied last so it survives the replacement.
+            match dom.find(over, anydoc.package.xml.NS_W, "lvl") {
+                .Some(lvl) => {
+                    levels[ilvl] = parse_level(dom, lvl)
+                    pstyles[ilvl] = level_pstyle(dom, lvl)
+                },
+                .None => {},
+            }
+            match dom.find(over, anydoc.package.xml.NS_W, "startOverride") {
+                .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+                    .Some(v) => match parse_start(v) {
+                        .Some(start) => levels[ilvl].start = start,
+                        .None => {},
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        numbering.instances.insert(num_id, Instance { levels, pstyles })
+    }
+    .Ok(numbering)
+}
+
+/// Resolve an abstract definition, following `numStyleLink` indirection:
+/// abstract -> numbering style -> that style's `numId` -> its abstract.
+fn resolve_abstract(
+    abs_id: str,
+    abstracts: Map<str, AbstractNum>,
+    direct: Map<u64, (str, u64)>,
+    style_num_id: str -> Option<u64>,
+) -> Result<Option<AbstractNum>, anydoc.error.ConvertError> {
+    let seen: Vec<str> = []
+    let current: str = abs_id.clone()
+    let result: Result<Option<AbstractNum>, anydoc.error.ConvertError> = .Ok(.None)
+    while true {
+        if seen.contains(current) {
+            result = .Err(anydoc.error.malformed("numbering indirection cycle at abstract \"${current}\""))
+            break
+        }
+        seen.push(current.clone())
+        let abs: AbstractNum = match abstracts.lookup(current) {
+            .Some(a) => a,
+            .None => {
+                result = .Ok(.None)
+                break
+            },
+        }
+        let style_id: str = match abs.num_style_link {
+            .Some(s) => s,
+            .None => {
+                result = .Ok(.Some(abs))
+                break
+            },
+        }
+        let linked: Option<str> = match style_num_id(style_id) {
+            .Some(num_id) => match direct.lookup(num_id) {
+                .Some(pair) => .Some(pair.0.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        match linked {
+            .Some(next) => current = next,
+            .None => {
+                result = .Ok(.Some(abs))
+                break
+            },
+        }
+    }
+    result
+}
+
+/// The paragraph style a `w:lvl` binds to (`w:pStyle`).
+fn level_pstyle(dom: anydoc.package.xml.Dom, lvl: u64) -> Option<str> {
+    match dom.find(lvl, anydoc.package.xml.NS_W, "pStyle") {
+        .Some(e) => dom.attr(e, anydoc.package.xml.NS_W, "val"),
+        .None => .None,
+    }
+}
+
+/// `ST_DecimalNumber` is `xsd:int`; values are clamped to the non-negative
+/// range so untrusted starting values can never overflow counters.
+fn parse_start(v: str) -> Option<u64> {
+    match parse_i64_opt(v) {
+        .Some(n) => {
+            let lo: i64 = 0i64
+            let hi: i64 = 2147483647i64
+            let c: i64 = if n < lo { lo } else if n > hi { hi } else { n }
+            .Some(c.to_u64())
+        },
+        .None => .None,
+    }
+}
+
+fn parse_level(dom: anydoc.package.xml.Dom, lvl: u64) -> LevelDef {
+    let fmt: str = match dom.find(lvl, anydoc.package.xml.NS_W, "numFmt") {
+        .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+            .Some(v) => v,
+            .None => "bullet",
+        },
+        .None => "bullet",
+    }
+    let marker: Option<anydoc.model.MarkerKind> = match fmt {
+        "none" => .None,
+        "bullet" => .Some(anydoc.model.MarkerKind.Bullet),
+        "lowerLetter" => .Some(anydoc.model.MarkerKind.LowerAlpha),
+        "upperLetter" => .Some(anydoc.model.MarkerKind.UpperAlpha),
+        "lowerRoman" => .Some(anydoc.model.MarkerKind.LowerRoman),
+        "upperRoman" => .Some(anydoc.model.MarkerKind.UpperRoman),
+        _ => .Some(anydoc.model.MarkerKind.Decimal),
+    }
+    let start: u64 = match dom.find(lvl, anydoc.package.xml.NS_W, "start") {
+        .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+            .Some(v) => parse_start(v) ?? 1u64,
+            .None => 1u64,
+        },
+        .None => 1u64,
+    }
+    let restart: Option<u32> = match dom.find(lvl, anydoc.package.xml.NS_W, "lvlRestart") {
+        .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+            .Some(v) => parse_u32_opt(v),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    // The number text pattern applies to ordered levels; bullet lvlText is
+    // the glyph itself, not a pattern.
+    let text: Vec<anydoc.shared.numbering.NumberText> = match marker {
+        .Some(m) => {
+            if m.ordered() {
+                match dom.find(lvl, anydoc.package.xml.NS_W, "lvlText") {
+                    .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+                        .Some(v) => anydoc.shared.numbering.parse_percent_pattern(v),
+                        .None => [],
+                    },
+                    .None => [],
+                }
+            } else {
+                []
+            }
+        },
+        .None => [],
+    }
+    let legal: bool = match anydoc.formats.docx.styles.on_off(dom, lvl, "isLgl") {
+        .Some(v) => v,
+        .None => false,
+    }
+    LevelDef {
+        marker,
+        start,
+        restart,
+        pattern: anydoc.shared.numbering.NumberPattern { text, legal },
+    }
+}
+
+/// Document-order numbering state: one counter array per instance, shared
+/// across interruptions so continuation works, with `lvlRestart` semantics.
+pub struct Counters {
+    state: Map<u64, InstanceState>
+}
+
+struct InstanceState {
+    value: Vec<u64>
+    initialized: Vec<bool>
+    restart_pending: Vec<bool>
+}
+
+fn InstanceState.default() -> InstanceState {
+    let value: Vec<u64> = []
+    let initialized: Vec<bool> = []
+    let restart_pending: Vec<bool> = []
+    let i: u64 = 0u64
+    while i < LEVELS {
+        value.push(0u64)
+        initialized.push(false)
+        restart_pending.push(false)
+        i = i + 1u64
+    }
+    InstanceState { value, initialized, restart_pending }
+}
+
+pub fn Counters.new() -> Counters {
+    Counters { state: Map.new<u64, InstanceState>() }
+}
+
+pub fn Counters.next(
+    mut c: Counters,
+    num_id: u64,
+    ilvl: u64,
+    instance: Instance,
+) -> (u64, Option<str>) {
+    let lvl: u64 = if ilvl < LEVELS { ilvl } else { LEVELS - 1u64 }
+    let state: InstanceState = match c.state.lookup(num_id) {
+        .Some(s) => s.clone(),
+        .None => InstanceState.default(),
+    }
+    let def: LevelDef = instance.levels[lvl].clone()
+    if !state.initialized[lvl] || state.restart_pending[lvl] {
+        state.value[lvl] = def.start
+        state.initialized[lvl] = true
+        state.restart_pending[lvl] = false
+    } else {
+        state.value[lvl] = std.u64.saturating_add(state.value[lvl], 1u64)
+    }
+    // Using level `lvl` schedules restarts for deeper levels according to
+    // their lvlRestart settings.
+    let deeper: u64 = lvl + 1u64
+    while deeper < LEVELS {
+        let level_def: LevelDef = instance.levels[deeper].clone()
+        let triggered: bool = match level_def.restart {
+            .None => true,
+            .Some(n) => {
+                if n == 0u32 {
+                    false
+                } else {
+                    lvl.to_u32() < n
+                }
+            },
+        }
+        if triggered {
+            state.restart_pending[deeper] = true
+        }
+        deeper = deeper + 1u64
+    }
+    let value: u64 = state.value[lvl]
+    let label: Option<str> = match def.marker {
+        .Some(marker) => anydoc.shared.numbering.composite_label(
+            def.pattern,
+            marker,
+            value,
+            { l => {
+                let li: u64 = if l < LEVELS { l } else { LEVELS - 1u64 }
+                match instance.levels[li].marker {
+                    .Some(m) => m,
+                    .None => anydoc.model.MarkerKind.Decimal,
+                }
+            } },
+            { l => {
+                let li: u64 = if l < LEVELS { l } else { LEVELS - 1u64 }
+                if state.initialized[li] && !state.restart_pending[li] {
+                    state.value[li]
+                } else {
+                    instance.levels[li].start
+                }
+            } },
+        ),
+        .None => .None,
+    }
+    c.state.insert(num_id, state)
+    (value, label)
+}

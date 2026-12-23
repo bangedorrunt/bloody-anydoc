@@ -1,0 +1,1186 @@
+namespace anydoc.formats.docx.content
+
+// anydoc.model.Block and inline walking for WordprocessingML parts.
+
+
+/// Namespaces whose markup this frontend understands; `mc:Choice` branches
+/// requiring anything else fall back to `mc:Fallback`.
+fn supported_ns() -> Vec<str> {
+    [anydoc.package.xml.NS_W, anydoc.package.xml.NS_A, anydoc.package.xml.NS_PIC, anydoc.package.xml.NS_WP, anydoc.package.xml.NS_MC, anydoc.package.xml.NS_CHART, anydoc.package.xml.NS_DGM, anydoc.package.xml.NS_VML, anydoc.package.xml.NS_O_VML, anydoc.package.xml.NS_WPS, anydoc.package.xml.NS_WPG]
+}
+
+pub struct Ctx {
+    pub pkg: anydoc.package.archive.Package
+    pub rels: anydoc.package.relationships.Relationships
+    pub base_part: str
+    pub styles: anydoc.formats.docx.styles.Styles
+    pub numbering: anydoc.formats.docx.numbering.Numbering
+    pub counters: anydoc.formats.docx.numbering.Counters
+    pub assets: anydoc.shared.assets.AssetSink
+}
+
+/// Load an internal relationship target's bytes, resolved against this
+/// part. Failures degrade (log + `None`) per the unified policy;
+/// resource-limit errors always propagate.
+fn Ctx.rel_part(mut ctx: Ctx, rel_id: str) -> Result<Option<(str, Vec<u8>)>, anydoc.error.ConvertError> {
+    anydoc.package.relationships.rel_target_bytes(mut ctx.pkg, ctx.rels, ctx.base_part, rel_id)
+}
+
+fn Ctx.add_asset(
+    mut ctx: Ctx,
+    media_type: str,
+    part: str,
+    bytes: [u8],
+) -> Result<anydoc.model.AssetId, anydoc.error.ConvertError> {
+    ctx.assets.add(media_type, part, bytes)
+}
+
+/// Pick the branch of an `mc:AlternateContent` to process.
+fn alternate_branch(dom: anydoc.package.xml.Dom, alt: u64) -> Option<u64> {
+    anydoc.shared.mc.alternate_branch(dom, alt, supported_ns())
+}
+
+pub enum ParaKind {
+    Heading {
+        level: u8
+        /// The visible number of a numbered heading (with its trailing
+        /// separator), prepended to the content: headings have no native
+        /// numbering in the output.
+        label: Option<str>
+        /// The heading style's own emphasis, subtracted from its runs.
+        base: anydoc.model.Style
+    }
+    ListItem {
+        ilvl: u64
+        key: anydoc.shared.list.ListKey
+        number: u64
+        label: Option<str>
+    }
+    /// A paragraph whose style names a block container.
+    Styled(anydoc.shared.blockstyle.BlockStyle)
+    Plain
+}
+
+/// anydoc.model.Block runs a following paragraph may extend: a list being built, and a
+/// styled container. Only one is ever open, so starting either closes the
+/// other.
+pub struct Runs {
+    list: Vec<anydoc.shared.list.ListEntry>
+    styled: anydoc.shared.blockstyle.StyledRun
+}
+
+pub fn Runs.new() -> Runs {
+    Runs { list: [], styled: anydoc.shared.blockstyle.StyledRun.new() }
+}
+
+pub fn Runs.flush(mut r: Runs, mut blocks: Vec<anydoc.model.Block>) {
+    r.styled.flush(mut blocks)
+    anydoc.shared.list.flush_list(mut blocks, mut r.list)
+}
+
+/// A paragraph's content in source order: inline runs interleaved with
+/// block attachments (text boxes, charts) at their anchor positions.
+pub enum Piece {
+    Inlines(Vec<anydoc.model.Inline>)
+    Blocks(Vec<anydoc.model.Block>)
+}
+
+pub fn parse_blocks(
+    dom: anydoc.package.xml.Dom,
+    parent: u64,
+    mut ctx: Ctx,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let blocks: Vec<anydoc.model.Block> = []
+    let runs: Runs = Runs.new()
+    collect_blocks(dom, parent, mut ctx, mut blocks, mut runs)?
+    runs.flush(mut blocks)
+    .Ok(blocks)
+}
+
+fn collect_blocks(
+    dom: anydoc.package.xml.Dom,
+    parent: u64,
+    mut ctx: Ctx,
+    mut blocks: Vec<anydoc.model.Block>,
+    mut runs: Runs,
+) -> Result<(), anydoc.error.ConvertError> {
+    for child in dom.child_elems(parent) {
+        if dom.is(child, anydoc.package.xml.NS_MC, "AlternateContent") {
+            match alternate_branch(dom, child) {
+                .Some(branch) => collect_blocks(dom, branch, mut ctx, mut blocks, mut runs)?,
+                .None => {},
+            }
+            continue
+        }
+        if dom.is(child, anydoc.package.xml.NS_M, "oMathPara") || dom.is(child, anydoc.package.xml.NS_M, "oMath") {
+            runs.flush(mut blocks)
+            for tex in anydoc.shared.math.omml.omath_para_to_tex(dom, child) {
+                blocks.push(anydoc.model.Block.Math(tex.clone()))
+            }
+            continue
+        }
+        let is_w: bool = match dom.elems[child].ns.clone() {
+            .Some(n) => n == anydoc.package.xml.NS_W,
+            .None => false,
+        }
+        if !is_w {
+            continue
+        }
+        let local: str = dom.elems[child].local.clone()
+        match local {
+            "p" => {
+                let (kind, pieces) = parse_paragraph(dom, child, mut ctx)?
+                emit_paragraph(kind, pieces, mut blocks, mut runs)
+            },
+            "tbl" => {
+                runs.flush(mut blocks)
+                let tbl_blocks: Vec<anydoc.model.Block> = parse_table(dom, child, mut ctx)?
+                for b in move tbl_blocks {
+                    blocks.push(b)
+                }
+            },
+            "sdt" => {
+                match dom.find(child, anydoc.package.xml.NS_W, "sdtContent") {
+                    .Some(content) => collect_blocks(dom, content, mut ctx, mut blocks, mut runs)?,
+                    .None => {},
+                }
+            },
+            "customXml" => collect_blocks(dom, child, mut ctx, mut blocks, mut runs)?,
+            _ => {},
+        }
+    }
+    .Ok(())
+}
+
+pub fn emit_paragraph(
+    kind: ParaKind,
+    move pieces: Vec<Piece>,
+    mut blocks: Vec<anydoc.model.Block>,
+    mut runs: Runs,
+) {
+    match kind {
+        ParaKind.ListItem { ilvl, key, number, label } => {
+            runs.styled.flush(mut blocks)
+            let item: Vec<anydoc.model.Block> = pieces_into_blocks(move pieces)
+            runs.list.push(anydoc.shared.list.ListEntry { level: ilvl, key, number, label: label.clone(), blocks: item })
+        },
+        ParaKind.Styled(style) => {
+            anydoc.shared.list.flush_list(mut blocks, mut runs.list)
+            for piece in move pieces {
+                match piece {
+                    Piece.Inlines(inlines) => runs.styled.push(style, move inlines, mut blocks),
+                    Piece.Blocks(attachments) => {
+                        runs.styled.flush(mut blocks)
+                        for b in move attachments {
+                            blocks.push(b)
+                        }
+                    },
+                }
+            }
+        },
+        ParaKind.Heading { level, label, base } => {
+            runs.flush(mut blocks)
+            let label_opt: Option<str> = label.clone()
+            let emitted_heading: bool = false
+            for piece in move pieces {
+                match piece {
+                    Piece.Inlines(content) => {
+                        if !anydoc.model.inlines_are_empty(content) {
+                            let content2: Vec<anydoc.model.Inline> = content
+                            anydoc.shared.delta.rebase_emphasis(mut content2, base)
+                            if !emitted_heading {
+                                match label_opt.clone() {
+                                    .Some(l) => {
+                                        let _ = content2.insert(
+                                            0u64,
+                                            anydoc.model.Inline.Text { text: l.clone(), style: anydoc.model.Style.plain() },
+                                        ) ?? ()
+                                        label_opt = .None
+                                    },
+                                    .None => {},
+                                }
+                                blocks.push(anydoc.model.Block.Heading {
+                                    level,
+                                    anchor: .None,
+                                    content: content2,
+                                })
+                                emitted_heading = true
+                            } else {
+                                // Attachments cannot be nested in a heading, so
+                                // subsequent text becomes a paragraph.
+                                blocks.push(anydoc.model.Block.Paragraph(content2))
+                            }
+                        }
+                    },
+                    Piece.Blocks(attachments) => {
+                        for b in move attachments {
+                            blocks.push(b)
+                        }
+                    },
+                }
+            }
+        },
+        ParaKind.Plain => {
+            runs.flush(mut blocks)
+            let pb: Vec<anydoc.model.Block> = pieces_into_blocks(move pieces)
+            for b in move pb {
+                blocks.push(b)
+            }
+        },
+    }
+}
+
+fn parse_paragraph(
+    dom: anydoc.package.xml.Dom,
+    p: u64,
+    mut ctx: Ctx,
+) -> Result<(ParaKind, Vec<Piece>), anydoc.error.ConvertError> {
+    let ppr: Option<u64> = dom.find(p, anydoc.package.xml.NS_W, "pPr")
+    let pstyle_id: Option<str> = match ppr {
+        .Some(pr) => match dom.find(pr, anydoc.package.xml.NS_W, "pStyle") {
+            .Some(e) => dom.attr(e, anydoc.package.xml.NS_W, "val"),
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    // Direct paragraph properties overlay the style chain: an explicit
+    // outlineLvl of 9 ("no outline level") turns a style heading off.
+    let direct_outline: Option<Option<u8>> = match ppr {
+        .Some(pr) => match dom.find(pr, anydoc.package.xml.NS_W, "outlineLvl") {
+            .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+                .Some(v) => match anydoc.formats.docx.numbering.parse_u8_opt(v) {
+                    .Some(l) => {
+                        if l < 9u8 {
+                            .Some(.Some(l + 1u8))
+                        } else {
+                            .Some(.None)
+                        }
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let style_heading: Option<Option<u8>> = match pstyle_id {
+        .Some(id) => ctx.styles.heading_level(id)?,
+        .None => .None,
+    }
+    let heading: Option<u8> = match direct_outline {
+        .Some(inner) => match inner {
+            .Some(l) => .Some(l),
+            .None => .None,
+        },
+        .None => match style_heading {
+            .Some(inner) => match inner {
+                .Some(l) => .Some(l),
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+    let style_block: Option<anydoc.shared.blockstyle.BlockStyle> = match pstyle_id {
+        .Some(id) => ctx.styles.block_style(id)?,
+        .None => .None,
+    }
+
+    // Numbering resolves independently of heading semantics: a numbered
+    // heading advances its sequence and keeps its number visible.
+    let numbering: Option<(u64, anydoc.shared.list.ListKey, u64, Option<str>)> =
+        resolve_numbering(dom, ppr, pstyle_id, mut ctx)?
+
+    // Toggle properties: the paragraph style chain's true-parity flips the
+    // docDefaults base. Headings use the same resolution as body text.
+    let parity: anydoc.formats.docx.styles.Toggles = match pstyle_id {
+        .Some(id) => ctx.styles.run_toggles(id)?,
+        .None => anydoc.formats.docx.styles.Toggles.empty(),
+    }
+    let paragraph_level: anydoc.model.Style = parity.apply_over(ctx.styles.doc_defaults)
+
+    let kind: ParaKind = match heading {
+        .Some(level) => {
+            let label: Option<str> = match numbering.clone() {
+                .Some(tuple) => {
+                    let (_, key, number, lbl) = tuple
+                    if key.marker.ordered() {
+                        let text: str = match lbl {
+                            .Some(s) => s,
+                            .None => key.marker.label(number),
+                        }
+                        .Some("${text} ")
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            ParaKind.Heading { level, label, base: paragraph_level }
+        },
+        .None => match numbering {
+            .Some(tuple) => {
+                let (ilvl, key, number, label) = tuple
+                ParaKind.ListItem { ilvl, key, number, label }
+            },
+            .None => match style_block {
+                .Some(style) => ParaKind.Styled(style),
+                .None => ParaKind.Plain,
+            },
+        },
+    }
+
+    let walker: InlineWalker = InlineWalker.new(paragraph_level)
+    walk(dom, mut walker, mut ctx, p)?
+    .Ok((kind, walker.finish()))
+}
+
+/// Resolve a paragraph's effective numbering per ECMA-376: the direct
+/// `numPr` children are tri-state and merge property-by-property with the
+/// style-inherited `numPr` (a missing `numId`/`ilvl` inherits; an explicit
+/// `numId` of 0 suppresses). Returns the level, list identity, effective
+/// number, and composite label, advancing the instance counters.
+fn resolve_numbering(
+    dom: anydoc.package.xml.Dom,
+    ppr: Option<u64>,
+    pstyle_id: Option<str>,
+    mut ctx: Ctx,
+) -> Result<Option<(u64, anydoc.shared.list.ListKey, u64, Option<str>)>, anydoc.error.ConvertError> {
+    let direct: Option<u64> = match ppr {
+        .Some(pr) => dom.find(pr, anydoc.package.xml.NS_W, "numPr"),
+        .None => .None,
+    }
+    let direct_num_id: Option<u64> = match direct {
+        .Some(numpr) => match dom.find(numpr, anydoc.package.xml.NS_W, "numId") {
+            .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+                .Some(v) => anydoc.formats.docx.numbering.parse_u64_opt(v),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let direct_ilvl: Option<u64> = match direct {
+        .Some(numpr) => match dom.find(numpr, anydoc.package.xml.NS_W, "ilvl") {
+            .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+                .Some(v) => anydoc.formats.docx.numbering.parse_u64_opt(v),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let num_id_opt: Option<u64> = match direct_num_id {
+        .Some(id) => .Some(id),
+        .None => match pstyle_id {
+            .Some(id) => ctx.styles.style_num_pr(id)?,
+            .None => .None,
+        },
+    }
+    let num_id: u64 = match num_id_opt {
+        .Some(id) => id,
+        .None => return .Ok(.None),
+    }
+    if num_id == 0u64 {
+        // numId 0 is explicitly suppressed numbering.
+        return .Ok(.None)
+    }
+    let instance: anydoc.formats.docx.numbering.Instance = match ctx.numbering.instance(num_id) {
+        .Some(inst) => inst,
+        .None => return .Ok(.None),
+    }
+    let ilvl: u64 = match direct_ilvl {
+        .Some(l) => l,
+        .None => match pstyle_id {
+            // anydoc.model.Style-referenced numbering carries no usable ilvl (§17.3.1.19);
+            // the level comes from the abstract levels' pStyle bindings.
+            .Some(id) => match ctx.styles.style_numbering_level(id, instance)? {
+                .Some(l) => l,
+                .None => 0u64,
+            },
+            .None => 0u64,
+        },
+    }
+    let lvl_idx: u64 = if ilvl < anydoc.formats.docx.numbering.LEVELS {
+        ilvl
+    } else {
+        anydoc.formats.docx.numbering.LEVELS - 1u64
+    }
+    let def: anydoc.formats.docx.numbering.LevelDef = instance.levels[lvl_idx].clone()
+    // A numFmt of "none" is explicitly suppressed numbering.
+    let marker: anydoc.model.MarkerKind = match def.marker {
+        .Some(m) => m,
+        .None => return .Ok(.None),
+    }
+    let number: u64 = 0u64
+    let label: Option<str> = .None
+    if marker.ordered() {
+        let (n, l) = ctx.counters.next(num_id, ilvl, instance)
+        number = n
+        label = l
+    }
+    .Ok(.Some((ilvl, anydoc.shared.list.ListKey { instance: num_id, marker }, number, label)))
+}
+
+struct InlineWalker {
+    base: anydoc.model.Style
+    pieces: Vec<Piece>
+    current: Vec<anydoc.model.Inline>
+    fields: Vec<anydoc.shared.fields.FieldFrame>
+}
+
+fn InlineWalker.new(base: anydoc.model.Style) -> InlineWalker {
+    InlineWalker { base, pieces: [], current: [], fields: [] }
+}
+
+fn InlineWalker.push(mut w: InlineWalker, inline: anydoc.model.Inline) {
+    if !w.fields.is_empty() {
+        let idx: u64 = w.fields.len() - 1u64
+        if w.fields[idx].in_result {
+            w.fields[idx].inlines.push(inline.clone())
+        }
+    } else {
+        w.current.push(inline.clone())
+    }
+}
+
+/// Attach block content at the current position in run order.
+fn InlineWalker.push_blocks(mut w: InlineWalker, move blocks: Vec<anydoc.model.Block>) {
+    if blocks.is_empty() {
+        return
+    }
+    if !w.current.is_empty() {
+        let cur: Vec<anydoc.model.Inline> = std.mem.take(mut w.current)
+        w.pieces.push(Piece.Inlines(cur))
+    }
+    w.pieces.push(Piece.Blocks(blocks))
+}
+
+fn InlineWalker.finish(move w: InlineWalker) -> Vec<Piece> {
+    while !w.fields.is_empty() {
+        let frame: anydoc.shared.fields.FieldFrame = w.fields.pop() ?? anydoc.shared.fields.FieldFrame.new()
+        let inlines: Vec<anydoc.model.Inline> = frame.inlines
+        for inline in move inlines {
+            InlineWalker.push(mut w, inline)
+        }
+    }
+    if !w.current.is_empty() {
+        let cur: Vec<anydoc.model.Inline> = std.mem.take(mut w.current)
+        w.pieces.push(Piece.Inlines(cur))
+    }
+    w.pieces
+}
+
+fn walk(
+    dom: anydoc.package.xml.Dom,
+    mut w: InlineWalker,
+    mut ctx: Ctx,
+    elem: u64,
+) -> Result<(), anydoc.error.ConvertError> {
+    for child in dom.child_elems(elem) {
+        if dom.is(child, anydoc.package.xml.NS_MC, "AlternateContent") {
+            match alternate_branch(dom, child) {
+                .Some(branch) => walk(dom, mut w, mut ctx, branch)?,
+                .None => {},
+            }
+            continue
+        }
+        if dom.is(child, anydoc.package.xml.NS_M, "oMathPara") {
+            // A math paragraph is displayed on its own line.
+            let texs: Vec<str> = anydoc.shared.math.omml.omath_para_to_tex(dom, child)
+            let blocks: Vec<anydoc.model.Block> = []
+            for tex in move texs {
+                blocks.push(anydoc.model.Block.Math(tex.clone()))
+            }
+            InlineWalker.push_blocks(mut w, move blocks)
+            continue
+        }
+        if dom.is(child, anydoc.package.xml.NS_M, "oMath") {
+            let tex: str = anydoc.shared.math.omml.omath_to_tex(dom, child)
+            if !tex.is_empty() {
+                InlineWalker.push(mut w, anydoc.model.Inline.Math(tex))
+            }
+            continue
+        }
+        let is_w: bool = match dom.elems[child].ns.clone() {
+            .Some(n) => n == anydoc.package.xml.NS_W,
+            .None => false,
+        }
+        if !is_w {
+            continue
+        }
+        let local: str = dom.elems[child].local.clone()
+        match local {
+            "pPr" => {},
+            "r" => walk_run(dom, mut w, mut ctx, child)?,
+            "hyperlink" => {
+                let target: Option<anydoc.model.LinkTarget> = hyperlink_link_target(dom, ctx, child)
+                let inner: InlineWalker = InlineWalker.new(w.base)
+                walk(dom, mut inner, mut ctx, child)?
+                let (content, attachments) = split_pieces(inner.finish())
+                match target {
+                    // An empty label still keeps a resolved target: the
+                    // renderer shows the URL as the link text.
+                    .Some(t) => InlineWalker.push(mut w, anydoc.model.Inline.Link { content, target: t }),
+                    .None => {
+                        for inline in move content {
+                            InlineWalker.push(mut w, inline)
+                        }
+                    },
+                }
+                InlineWalker.push_blocks(mut w, move attachments)
+            },
+            "fldSimple" => {
+                let instr: str = match dom.attr(child, anydoc.package.xml.NS_W, "instr") {
+                    .Some(v) => v,
+                    .None => "",
+                }
+                let inner: InlineWalker = InlineWalker.new(w.base)
+                walk(dom, mut inner, mut ctx, child)?
+                let (content, attachments) = split_pieces(inner.finish())
+                push_field_result(mut w, instr, move content)
+                InlineWalker.push_blocks(mut w, move attachments)
+            },
+            "bookmarkStart" => {
+                match dom.attr(child, anydoc.package.xml.NS_W, "name") {
+                    .Some(name) => {
+                        if name != "_GoBack" {
+                            InlineWalker.push(mut w, anydoc.model.Inline.Anchor(name))
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            "sdt" => {
+                match dom.find(child, anydoc.package.xml.NS_W, "sdtContent") {
+                    .Some(content) => walk(dom, mut w, mut ctx, content)?,
+                    .None => {},
+                }
+            },
+            // `moveTo` is moved-in text - part of the final document;
+            // `customXml` wraps ordinary run content.
+            "smartTag" | "ins" | "bdo" | "dir" | "moveTo" | "customXml" => walk(dom, mut w, mut ctx, child)?,
+            _ => {},
+        }
+    }
+    .Ok(())
+}
+
+fn hyperlink_link_target(dom: anydoc.package.xml.Dom, ctx: Ctx, link: u64) -> Option<anydoc.model.LinkTarget> {
+    match dom.attr_qualified(link, anydoc.package.xml.NS_R, "id") {
+        .Some(id) => match ctx.rels.get(id) {
+            .Some(rel) => .Some(anydoc.shared.fields.classify_rel_target(
+                rel.mode == anydoc.package.relationships.TargetMode.External,
+                rel.target,
+            )),
+            .None => match dom.attr(link, anydoc.package.xml.NS_W, "anchor") {
+                .Some(a) => .Some(anydoc.model.LinkTarget.Anchor(a)),
+                .None => .None,
+            },
+        },
+        .None => match dom.attr(link, anydoc.package.xml.NS_W, "anchor") {
+            .Some(a) => .Some(anydoc.model.LinkTarget.Anchor(a)),
+            .None => .None,
+        },
+    }
+}
+
+fn walk_run(
+    dom: anydoc.package.xml.Dom,
+    mut w: InlineWalker,
+    mut ctx: Ctx,
+    run: u64,
+) -> Result<(), anydoc.error.ConvertError> {
+    let style: anydoc.model.Style = match dom.find(run, anydoc.package.xml.NS_W, "rPr") {
+        .Some(rpr) => {
+            // Character-style chain: another toggle layer over the
+            // paragraph-level value. Direct formatting is absolute.
+            let char_parity: anydoc.formats.docx.styles.Toggles =
+                match dom.find(rpr, anydoc.package.xml.NS_W, "rStyle") {
+                    .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+                        .Some(id) => ctx.styles.run_toggles(id)?,
+                        .None => anydoc.formats.docx.styles.Toggles.empty(),
+                    },
+                    .None => anydoc.formats.docx.styles.Toggles.empty(),
+                }
+            let with_char: anydoc.model.Style = char_parity.apply_over(w.base)
+            anydoc.formats.docx.styles.rpr_delta(dom, rpr).apply(with_char)
+        },
+        .None => w.base,
+    }
+    walk_run_content(dom, mut w, mut ctx, run, style)
+}
+
+fn walk_run_content(
+    dom: anydoc.package.xml.Dom,
+    mut w: InlineWalker,
+    mut ctx: Ctx,
+    run: u64,
+    style: anydoc.model.Style,
+) -> Result<(), anydoc.error.ConvertError> {
+    for child in dom.child_elems(run) {
+        if dom.is(child, anydoc.package.xml.NS_MC, "AlternateContent") {
+            match alternate_branch(dom, child) {
+                .Some(branch) => walk_run_content(dom, mut w, mut ctx, branch, style)?,
+                .None => {},
+            }
+            continue
+        }
+        let in_w: bool = match dom.elems[child].ns.clone() {
+            .Some(n) => n == anydoc.package.xml.NS_W,
+            .None => false,
+        }
+        if !in_w {
+            continue
+        }
+        let local: str = dom.elems[child].local.clone()
+        match local {
+            "t" => {
+                // Run edges carry the spacing between words in documents
+                // that never mark xml:space, and XML leaves unmarked
+                // whitespace to the application, so it is kept.
+                let text: str = anydoc.shared.text.clean_text(dom.text(child))
+                if !text.is_empty() {
+                    InlineWalker.push(mut w, anydoc.model.Inline.Text { text, style })
+                }
+            },
+            "tab" | "ptab" => InlineWalker.push(
+                mut w,
+                anydoc.model.Inline.Text { text: " ", style: anydoc.model.Style.plain() },
+            ),
+            // Markdown has no pages or columns, but every w:br still
+            // separates the runs around it: dropping a page break
+            // outright would join the words on either side. One left at
+            // the end of a paragraph is trimmed when the block renders.
+            "br" => InlineWalker.push(mut w, anydoc.model.Inline.LineBreak),
+            "cr" => InlineWalker.push(mut w, anydoc.model.Inline.LineBreak),
+            "footnoteReference" => {
+                match dom.attr(child, anydoc.package.xml.NS_W, "id") {
+                    .Some(id) => InlineWalker.push(mut w, anydoc.model.Inline.NoteRef("fn${id}")),
+                    .None => {},
+                }
+            },
+            "endnoteReference" => {
+                match dom.attr(child, anydoc.package.xml.NS_W, "id") {
+                    .Some(id) => InlineWalker.push(mut w, anydoc.model.Inline.NoteRef("en${id}")),
+                    .None => {},
+                }
+            },
+            "drawing" | "pict" | "object" => walk_drawing(dom, mut w, mut ctx, child)?,
+            "fldChar" => match dom.attr(child, anydoc.package.xml.NS_W, "fldCharType") {
+                .Some(t) => {
+                    if t == "begin" {
+                        w.fields.push(anydoc.shared.fields.FieldFrame.new())
+                    } else if t == "separate" {
+                        if !w.fields.is_empty() {
+                            let idx: u64 = w.fields.len() - 1u64
+                            w.fields[idx].in_result = true
+                        }
+                    } else if t == "end" {
+                        if !w.fields.is_empty() {
+                            let frame: anydoc.shared.fields.FieldFrame = w.fields.pop() ?? anydoc.shared.fields.FieldFrame.new()
+                            let instr: str = frame.instr.clone()
+                            let inlines: Vec<anydoc.model.Inline> = frame.inlines
+                            push_field_result(mut w, instr, move inlines)
+                        }
+                    }
+                },
+                .None => {},
+            },
+            "instrText" => {
+                if !w.fields.is_empty() {
+                    let idx: u64 = w.fields.len() - 1u64
+                    w.fields[idx].instr.push(dom.text(child))
+                }
+            },
+            _ => {},
+        }
+    }
+    .Ok(())
+}
+
+/// Drawings, VML picts, and embedded objects: text boxes become block
+/// attachments at this position; images/charts/diagrams/objects resolve
+/// through relationships.
+fn walk_drawing(
+    dom: anydoc.package.xml.Dom,
+    mut w: InlineWalker,
+    mut ctx: Ctx,
+    elem: u64,
+) -> Result<(), anydoc.error.ConvertError> {
+    // Text boxes first: their content is the drawing's content.
+    let boxes: Vec<u64> = []
+    collect_text_boxes(dom, elem, mut boxes)
+    if !boxes.is_empty() {
+        let blocks: Vec<anydoc.model.Block> = []
+        for tb in boxes {
+            let tb_blocks: Vec<anydoc.model.Block> = parse_blocks(dom, tb, mut ctx)?
+            for b in move tb_blocks {
+                blocks.push(b)
+            }
+        }
+        InlineWalker.push_blocks(mut w, move blocks)
+        return .Ok(())
+    }
+
+    let descr: str = match dom.first_descendant(elem, anydoc.package.xml.NS_WP, "docPr") {
+        .Some(d) => match dom.attr(d, anydoc.package.xml.NS_WP, "descr") {
+            .Some(v) => anydoc.shared.text.clean_text(v),
+            .None => "",
+        },
+        .None => "",
+    }
+
+    // Charts and SmartArt render their textual content.
+    match dom.first_descendant(elem, anydoc.package.xml.NS_CHART, "chart") {
+        .Some(chart_ref) => match dom.attr_qualified(chart_ref, anydoc.package.xml.NS_R, "id") {
+            .Some(rel_id) => {
+                let blocks: Vec<anydoc.model.Block> = chart_blocks(dom, mut ctx, rel_id)?
+                InlineWalker.push_blocks(mut w, move blocks)
+                return .Ok(())
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match dom.first_descendant(elem, anydoc.package.xml.NS_DGM, "relIds") {
+        .Some(rel_ids) => match dom.attr_qualified(rel_ids, anydoc.package.xml.NS_R, "dm") {
+            .Some(rel_id) => {
+                let blocks: Vec<anydoc.model.Block> = diagram_blocks(dom, mut ctx, rel_id)?
+                InlineWalker.push_blocks(mut w, move blocks)
+                return .Ok(())
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    // Embedded OLE objects come before images: standard Word OLE markup
+    // carries a VML preview image next to the o:OLEObject, and the
+    // object's identity and payload must win over its preview.
+    match dom.first_descendant(elem, anydoc.package.xml.NS_O_VML, "OLEObject") {
+        .Some(ole) => {
+            let prog_id: str = match dom.attr(ole, anydoc.package.xml.NS_O_VML, "ProgID") {
+                .Some(v) => v,
+                .None => "object",
+            }
+            let alt: str = if descr.trim().is_empty() {
+                "Embedded object: ${prog_id}"
+            } else {
+                descr.clone()
+            }
+            let source: Option<anydoc.model.ImageSource> = match dom.attr_qualified(ole, anydoc.package.xml.NS_R, "id") {
+                .Some(rel_id) => match Ctx.rel_part(mut ctx, rel_id)? {
+                    .Some((part, bytes)) => {
+                        let id: anydoc.model.AssetId = Ctx.add_asset(
+                            mut ctx,
+                            "application/vnd.ms-ole-object",
+                            part,
+                            bytes.view_of(),
+                        )?
+                        .Some(anydoc.model.ImageSource.Asset(id))
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let src: anydoc.model.ImageSource = match source {
+                .Some(s) => s,
+                .None => anydoc.model.ImageSource.Unavailable,
+            }
+            InlineWalker.push(mut w, anydoc.model.Inline.Image { alt, source: src })
+            return .Ok(())
+        },
+        .None => {},
+    }
+
+    // Bitmap images: DrawingML blip or VML imagedata.
+    let blip_rel: Option<str> = match dom.first_descendant(elem, anydoc.package.xml.NS_A, "blip") {
+        .Some(b) => match dom.attr_qualified(b, anydoc.package.xml.NS_R, "embed") {
+            .Some(v) => .Some(v),
+            .None => dom.attr_qualified(b, anydoc.package.xml.NS_R, "link"),
+        },
+        .None => .None,
+    }
+    let image_rel: Option<str> = match blip_rel {
+        .Some(v) => .Some(v),
+        .None => match dom.first_descendant(elem, anydoc.package.xml.NS_VML, "imagedata") {
+            .Some(i) => dom.attr_qualified(i, anydoc.package.xml.NS_R, "id"),
+            .None => .None,
+        },
+    }
+    match image_rel {
+        .Some(rel_id) => {
+            // External-mode targets (`r:link`) become external image
+            // sources; embedded targets are retained as assets.
+            let source: Option<anydoc.model.ImageSource> = anydoc.shared.assets.rel_image_source(
+                mut ctx.pkg,
+                ctx.rels,
+                ctx.base_part,
+                mut ctx.assets,
+                rel_id,
+            )?
+            match source {
+                .Some(s) => InlineWalker.push(mut w, anydoc.model.Inline.Image { alt: descr, source: s }),
+                .None => {
+                    if !descr.trim().is_empty() {
+                        InlineWalker.push(
+                            mut w,
+                            anydoc.model.Inline.Image { alt: descr, source: anydoc.model.ImageSource.Unavailable },
+                        )
+                    }
+                },
+            }
+            return .Ok(())
+        },
+        .None => {},
+    }
+
+    if !descr.trim().is_empty() {
+        InlineWalker.push(mut w, anydoc.model.Inline.Image { alt: descr, source: anydoc.model.ImageSource.Unavailable })
+    }
+    .Ok(())
+}
+
+/// Textual extraction of a chart part via `shared::drawingml`.
+fn chart_blocks(
+    dom: anydoc.package.xml.Dom,
+    mut ctx: Ctx,
+    rel_id: str,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let (part, bytes) = match Ctx.rel_part(mut ctx, rel_id)? {
+        .Some(p) => p,
+        .None => return .Ok([]),
+    }
+    match anydoc.package.xml.parse_xml(bytes) {
+        .Ok(root) => .Ok(anydoc.shared.drawingml.chart_blocks(root, 0u64)),
+        .Err(e) => {
+            if e.is_fatal() {
+                .Err(e)
+            } else {
+                .Ok([])
+            }
+        },
+    }
+}
+
+/// Textual extraction of a SmartArt data part via `shared::drawingml`.
+fn diagram_blocks(
+    dom: anydoc.package.xml.Dom,
+    mut ctx: Ctx,
+    rel_id: str,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    let (part, bytes) = match Ctx.rel_part(mut ctx, rel_id)? {
+        .Some(p) => p,
+        .None => return .Ok([]),
+    }
+    match anydoc.package.xml.parse_xml(bytes) {
+        .Ok(root) => .Ok(anydoc.shared.drawingml.diagram_blocks(root, 0u64)),
+        .Err(e) => {
+            if e.is_fatal() {
+                .Err(e)
+            } else {
+                .Ok([])
+            }
+        },
+    }
+}
+
+fn push_field_result(mut w: InlineWalker, instr: str, move content: Vec<anydoc.model.Inline>) {
+    let result: Vec<anydoc.model.Inline> = anydoc.shared.fields.field_result(instr, move content)
+    for inline in move result {
+        InlineWalker.push(mut w, inline)
+    }
+}
+
+fn split_pieces(move pieces: Vec<Piece>) -> (Vec<anydoc.model.Inline>, Vec<anydoc.model.Block>) {
+    let inlines: Vec<anydoc.model.Inline> = []
+    let blocks: Vec<anydoc.model.Block> = []
+    for piece in move pieces {
+        match piece {
+            Piece.Inlines(i) => {
+                for x in move i {
+                    inlines.push(x)
+                }
+            },
+            Piece.Blocks(b) => {
+                for x in move b {
+                    blocks.push(x)
+                }
+            },
+        }
+    }
+    (inlines, blocks)
+}
+
+fn pieces_into_blocks(move pieces: Vec<Piece>) -> Vec<anydoc.model.Block> {
+    let blocks: Vec<anydoc.model.Block> = []
+    for piece in move pieces {
+        match piece {
+            // Visually empty inlines still become a paragraph: a
+            // bookmark-only one carries the anchor link resolution binds to.
+            Piece.Inlines(inlines) => blocks.push(anydoc.model.Block.Paragraph(inlines)),
+            Piece.Blocks(attachments) => {
+                for x in move attachments {
+                    blocks.push(x)
+                }
+            },
+        }
+    }
+    blocks
+}
+
+/// Find text-box content (`w:txbxContent`) in a drawing or VML pict, skipping
+/// `mc:Fallback` so AlternateContent shapes aren't collected twice.
+fn collect_text_boxes(dom: anydoc.package.xml.Dom, elem: u64, mut out: Vec<u64>) {
+    for child in dom.child_elems(elem) {
+        if dom.is(child, anydoc.package.xml.NS_MC, "Fallback") {
+            continue
+        }
+        if dom.is(child, anydoc.package.xml.NS_W, "txbxContent") {
+            out.push(child)
+        } else {
+            collect_text_boxes(dom, child, mut out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+
+struct TcInfo {
+    elem: Option<u64>
+    /// Legacy `hMerge` continuation cells folded into this origin.
+    merged: Vec<u64>
+    col_span: u64
+    row_span: u64
+    /// vMerge continuation: this position belongs to the origin above.
+    covered: bool
+}
+
+/// Empty single-column filler for `gridBefore`/`gridAfter` positions.
+fn TcInfo.filler() -> TcInfo {
+    TcInfo { elem: .None, merged: [], col_span: 1u64, row_span: 1u64, covered: false }
+}
+
+/// A `w:trPr` grid filler count (`gridBefore`/`gridAfter`).
+fn grid_filler(dom: anydoc.package.xml.Dom, trpr: Option<u64>, name: str) -> u64 {
+    match trpr {
+        .Some(p) => match dom.find(p, anydoc.package.xml.NS_W, name) {
+            .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+                .Some(v) => {
+                    let n: u64 = anydoc.formats.docx.numbering.parse_u64_opt(v) ?? 0u64
+                    if n < 1000u64 { n } else { 1000u64 }
+                },
+                .None => 0u64,
+            },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+pub fn parse_table(
+    dom: anydoc.package.xml.Dom,
+    tbl: u64,
+    mut ctx: Ctx,
+) -> Result<Vec<anydoc.model.Block>, anydoc.error.ConvertError> {
+    // Collect the raw cell matrix first so vertical merges can be resolved
+    // into row spans before the grid is built. gridBefore/gridAfter filler
+    // materializes as empty cells so every cell keeps its grid column.
+    let matrix: Vec<Vec<TcInfo>> = []
+    for tr in dom.find_all(tbl, anydoc.package.xml.NS_W, "tr") {
+        let trpr: Option<u64> = dom.find(tr, anydoc.package.xml.NS_W, "trPr")
+        let row: Vec<TcInfo> = []
+        let before: u64 = grid_filler(dom, trpr, "gridBefore")
+        let k: u64 = 0u64
+        while k < before {
+            row.push(TcInfo.filler())
+            k = k + 1u64
+        }
+        collect_row_cells(dom, tr, mut row)
+        let after: u64 = grid_filler(dom, trpr, "gridAfter")
+        let k2: u64 = 0u64
+        while k2 < after {
+            row.push(TcInfo.filler())
+            k2 = k2 + 1u64
+        }
+        matrix.push(row)
+    }
+    // Active vertical-merge chains by grid column.
+    let active: Map<u64, (u64, u64)> = Map.new<u64, (u64, u64)>()
+    let rows_len: u64 = matrix.len()
+    let r: u64 = 0u64
+    while r < rows_len {
+        let col: u64 = 0u64
+        let next_active: Map<u64, (u64, u64)> = Map.new<u64, (u64, u64)>()
+        let i: u64 = 0u64
+        while i < matrix[r].len() {
+            let covered: bool = matrix[r][i].covered
+            let span: u64 = matrix[r][i].col_span
+            if covered {
+                match active.lookup(col) {
+                    .Some(pair) => {
+                        let orow: u64 = pair.0
+                        let oidx: u64 = pair.1
+                        let rs: u64 = matrix[orow][oidx].row_span
+                        matrix[orow][oidx].row_span = rs + 1u64
+                        let c: u64 = col
+                        while c < col + span {
+                            next_active.insert(c, (orow, oidx))
+                            c = c + 1u64
+                        }
+                    },
+                    .None => {
+                        matrix[r][i].covered = false
+                    },
+                }
+            } else {
+                let c: u64 = col
+                while c < col + span {
+                    next_active.insert(c, (r, i))
+                    c = c + 1u64
+                }
+            }
+            col = col + span
+            i = i + 1u64
+        }
+        active = next_active
+        r = r + 1u64
+    }
+
+    // tblHeader is ST_OnOff: an explicit false value is not a header row.
+    let header_rows: u64 = 0u64
+    for tr in dom.find_all(tbl, anydoc.package.xml.NS_W, "tr") {
+        let is_header: bool = match dom.find(tr, anydoc.package.xml.NS_W, "trPr") {
+            .Some(p) => anydoc.formats.docx.styles.on_off(dom, p, "tblHeader") == .Some(true),
+            .None => false,
+        }
+        if !is_header {
+            break
+        }
+        header_rows = header_rows + 1u64
+    }
+
+    let builder: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    for row in matrix {
+        builder.next_row()
+        for tc in row {
+            if tc.covered {
+                let k: u64 = 0u64
+                while k < tc.col_span {
+                    let _ = builder.covered()
+                    k = k + 1u64
+                }
+            } else {
+                let blocks: Vec<anydoc.model.Block> = match tc.elem {
+                    .Some(elem) => parse_blocks(dom, elem, mut ctx)?,
+                    .None => [],
+                }
+                for merged in tc.merged {
+                    let mb: Vec<anydoc.model.Block> = parse_blocks(dom, merged, mut ctx)?
+                    for b in move mb {
+                        blocks.push(b)
+                    }
+                }
+                let cell: anydoc.model.Cell = anydoc.model.Cell.spanning(
+                    blocks,
+                    tc.col_span.to_u32(),
+                    tc.row_span.to_u32(),
+                )
+                let _ = builder.place(move cell)?
+            }
+        }
+    }
+    let table: anydoc.model.Table = builder.finish(anydoc.model.TableKind.Data)
+    if table.grid.is_empty() {
+        return .Ok([])
+    }
+    table.header_rows = anydoc.shared.header.resolve_header_rows(table, header_rows)
+    .Ok([anydoc.model.Block.Table(table)])
+}
+
+fn collect_row_cells(dom: anydoc.package.xml.Dom, parent: u64, mut cells: Vec<TcInfo>) {
+    for child in dom.child_elems(parent) {
+        let is_w: bool = match dom.elems[child].ns.clone() {
+            .Some(n) => n == anydoc.package.xml.NS_W,
+            .None => false,
+        }
+        if !is_w {
+            continue
+        }
+        let local: str = dom.elems[child].local.clone()
+        match local {
+            "tc" => {
+                let tcpr: Option<u64> = dom.find(child, anydoc.package.xml.NS_W, "tcPr")
+                let covered: bool = match tcpr {
+                    .Some(p) => match dom.find(p, anydoc.package.xml.NS_W, "vMerge") {
+                        .Some(v) => match dom.attr(v, anydoc.package.xml.NS_W, "val") {
+                            .Some(val) => val != "restart",
+                            .None => true,
+                        },
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                let col_span: u64 = match tcpr {
+                    .Some(p) => match dom.find(p, anydoc.package.xml.NS_W, "gridSpan") {
+                        .Some(e) => match dom.attr(e, anydoc.package.xml.NS_W, "val") {
+                            .Some(v) => {
+                                let n: u64 =
+                                    anydoc.formats.docx.numbering.parse_u64_opt(v) ?? 1u64
+                                if n < 1u64 {
+                                    1u64
+                                } else if n > 1000u64 {
+                                    1000u64
+                                } else {
+                                    n
+                                }
+                            },
+                            .None => 1u64,
+                        },
+                        .None => 1u64,
+                    },
+                    .None => 1u64,
+                }
+                // Legacy hMerge: a non-restart hMerge cell folds into the
+                // preceding origin, widening its span.
+                let hmerge_cont: bool = match tcpr {
+                    .Some(p) => match dom.find(p, anydoc.package.xml.NS_W, "hMerge") {
+                        .Some(h) => match dom.attr(h, anydoc.package.xml.NS_W, "val") {
+                            .Some(val) => val != "restart",
+                            .None => true,
+                        },
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                if hmerge_cont && !cells.is_empty() {
+                    let prev_idx: u64 = cells.len() - 1u64
+                    if !cells[prev_idx].covered {
+                        cells[prev_idx].col_span = cells[prev_idx].col_span + col_span
+                        cells[prev_idx].merged.push(child)
+                        continue
+                    }
+                }
+                cells.push(TcInfo {
+                    elem: .Some(child),
+                    merged: [],
+                    col_span,
+                    row_span: 1u64,
+                    covered,
+                })
+            },
+            "sdt" => {
+                match dom.find(child, anydoc.package.xml.NS_W, "sdtContent") {
+                    .Some(content) => collect_row_cells(dom, content, mut cells),
+                    .None => {},
+                }
+            },
+            "customXml" => collect_row_cells(dom, child, mut cells),
+            _ => {},
+        }
+    }
+}
