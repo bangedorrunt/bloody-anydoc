@@ -1,0 +1,170 @@
+namespace anydoc.formats.sheet
+
+// Excel spreadsheets (xlsx, xlsm, xlsb, xls). SpreadsheetML is read as XML
+// (xlsx, xlsm); binary xlsb and OLE-based BIFF (xls) are not ported yet.
+// Ported from `src/formats/sheet/mod.rs`.
+
+const OLE_MAGIC: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
+
+pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let is_ole: bool = bytes.len() >= 8u64
+    if is_ole {
+        let i: u64 = 0u64
+        while i < 8u64 {
+            if bytes[i] != OLE_MAGIC[i] {
+                is_ole = false
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    if is_ole {
+        // An encrypted OOXML package is an OLE container carrying no BIFF
+        // workbook stream, so it has to be named before the reader looks
+        // for one.
+        match anydoc.package.archive.probe_ole(bytes) {
+            .Some(e) => match e {
+                anydoc.error.ConvertError.Encrypted => {
+                    return .Err(anydoc.error.ConvertError.Encrypted)
+                },
+                _ => {},
+            },
+            .None => {},
+        }
+        return .Err(anydoc.error.ConvertError.Unsupported(
+            "legacy xls/xlsb parser is not ported yet",
+        ))
+    }
+    // Failing to open as a ZIP means not a workbook; a resource limit
+    // tripped by a valid archive still propagates.
+    let pkg: anydoc.package.archive.Package =
+        match anydoc.package.archive.Package.open(bytes) {
+            .Ok(p) => p,
+            .Err(e) => match e {
+                anydoc.error.ConvertError.Malformed { .. } => {
+                    return .Err(not_a_workbook())
+                },
+                _ => return .Err(e),
+            },
+        }
+    let wb_part_opt: Option<str> = main_part(mut pkg)?
+    let wb_part: str = match wb_part_opt {
+        .Some(p) => p,
+        .None => return .Err(not_a_workbook()),
+    }
+    match classify(mut pkg, wb_part)? {
+        .Some(Container.Xml) => anydoc.formats.sheet.xlsx.parse(mut pkg, wb_part),
+        .Some(Container.Bin) => .Err(anydoc.error.ConvertError.Unsupported(
+            "legacy xls/xlsb parser is not ported yet",
+        )),
+        .None => .Err(not_a_workbook()),
+    }
+}
+
+fn not_a_workbook() -> anydoc.error.ConvertError {
+    anydoc.error.malformed("not a readable workbook container")
+}
+
+@derive(Copy)
+enum Container {
+    Xml
+    Bin
+}
+
+/// The package's main part: the root relationship names it wherever it
+/// lives, so it decides ahead of the conventional locations, which a
+/// package may also contain as leftovers.
+fn main_part(
+    mut pkg: anydoc.package.archive.Package,
+) -> Result<Option<str>, anydoc.error.ConvertError> {
+    let rels: anydoc.package.relationships.Relationships =
+        anydoc.package.relationships.read_rels(mut pkg, "_rels/.rels")?
+    match rels.first_of_type(anydoc.package.relationships.REL_OFFICE_DOCUMENT) {
+        .Some(rel) => match anydoc.package.path.resolve("", rel.target) {
+            .Ok(target) => return .Ok(.Some(target.path)),
+            .Err(_) => {},
+        },
+        .None => {},
+    }
+    if pkg.has_part("xl/workbook.xml") {
+        return .Ok(.Some("xl/workbook.xml"))
+    }
+    if pkg.has_part("xl/workbook.bin") {
+        return .Ok(.Some("xl/workbook.bin"))
+    }
+    .Ok(.None)
+}
+
+/// The container a main part belongs to, from its own bytes rather than its
+/// name: a SpreadsheetML workbook is XML, an xlsb one is a record stream.
+fn classify(
+    mut pkg: anydoc.package.archive.Package,
+    part: str,
+) -> Result<Option<Container>, anydoc.error.ConvertError> {
+    let bytes_opt: Option<Vec<u8>> = pkg.part(part)?
+    let bytes: Vec<u8> = match bytes_opt {
+        .Some(b) => b,
+        .None => return .Ok(.None),
+    }
+    let body: Vec<u8> = if bytes.len() >= 3u64
+        && bytes[0] == 239u8
+        && bytes[1] == 187u8
+        && bytes[2] == 191u8
+    {
+        bytes[3u64..].to_vec()
+    } else {
+        bytes.clone()
+    }
+    // A UTF-16 part opens on its byte order mark rather than the tag.
+    let is_xml: bool = false
+    for b in body {
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 {
+            continue
+        }
+        if b == 60u8 || b == 255u8 || b == 254u8 {
+            is_xml = true
+        }
+        break
+    }
+    if is_xml {
+        return .Ok(.Some(Container.Xml))
+    }
+    if !body.is_empty() {
+        .Ok(.Some(Container.Bin))
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Decode an RK value, the packed number both binary containers use. Bit 0
+/// asks for a hundredth of the result; bit 1 selects an integer over the
+/// high 30 bits of a double.
+pub fn rk_number(rk: u32) -> f64 {
+    let value: f64 = if (rk & 2u32) != 0u32 {
+        let signed: i32 = rk.to_i32() >> 2i32
+        std.i32.to_f64(signed)
+    } else {
+        let bits: u64 = (rk & 4294967292u32).to_u64() << 32u64
+        std.f64.from_bits(bits)
+    }
+    if (rk & 1u32) != 0u32 {
+        value / 100.0f64
+    } else {
+        value
+    }
+}
+
+/// The literal an error code displays as, shared by both binary containers.
+pub fn error_literal(code: u8) -> Option<str> {
+    match code {
+        0u8 => .Some("#NULL!"),
+        7u8 => .Some("#DIV/0!"),
+        15u8 => .Some("#VALUE!"),
+        23u8 => .Some("#REF!"),
+        29u8 => .Some("#NAME?"),
+        36u8 => .Some("#NUM!"),
+        42u8 => .Some("#N/A"),
+        43u8 => .Some("#GETTING_DATA"),
+        _ => .None,
+    }
+}
