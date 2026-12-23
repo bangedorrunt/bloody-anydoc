@@ -1,0 +1,1833 @@
+namespace anydoc.formats.sheet.numfmt
+
+fn slice_owned(s: str, a: u64, b: u64) -> str {
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+// SpreadsheetML number format codes (ISO/IEC 29500-1 §18.8.30/31), ported
+// from `src/formats/sheet/numfmt.rs`.
+//
+// A code parses into up to four `;`-separated sections. Numeric sections
+// render the value here; date/time sections are only classified, because
+// the sheet reader deliberately keeps its ISO-like date output. Any
+// construct outside the implemented grammar makes `NumberFormat.parse`
+// return `None` and the caller falls back to General.
+
+/// Implied format codes for built-in numFmtIds. Ids 5-8 are absent
+/// deliberately: the standard leaves them to the file's own formatCode, so
+/// an unresolved reference falls back to General rather than a guessed
+/// currency format. Ids 27-36 and 50-81 are locale-specific and
+/// unresolvable without a locale.
+pub fn builtin_code(id: u32) -> Option<str> {
+    match id {
+        1u32 => .Some("0"),
+        2u32 => .Some("0.00"),
+        3u32 => .Some("#,##0"),
+        4u32 => .Some("#,##0.00"),
+        9u32 => .Some("0%"),
+        10u32 => .Some("0.00%"),
+        11u32 => .Some("0.00E+00"),
+        12u32 => .Some("# ?/?"),
+        13u32 => .Some("# ??/??"),
+        14u32 => .Some("mm-dd-yy"),
+        15u32 => .Some("d-mmm-yy"),
+        16u32 => .Some("d-mmm"),
+        17u32 => .Some("mmm-yy"),
+        18u32 => .Some("h:mm AM/PM"),
+        19u32 => .Some("h:mm:ss AM/PM"),
+        20u32 => .Some("h:mm"),
+        21u32 => .Some("h:mm:ss"),
+        22u32 => .Some("m/d/yy h:mm"),
+        37u32 => .Some("#,##0 ;(#,##0)"),
+        38u32 => .Some("#,##0 ;[Red](#,##0)"),
+        39u32 => .Some("#,##0.00;(#,##0.00)"),
+        40u32 => .Some("#,##0.00;[Red](#,##0.00)"),
+        45u32 => .Some("mm:ss"),
+        46u32 => .Some("[h]:mm:ss"),
+        47u32 => .Some("mmss.0"),
+        48u32 => .Some("##0.0E+0"),
+        49u32 => .Some("@"),
+        _ => .None,
+    }
+}
+
+/// What a resolved format asks the caller to do with a numeric value.
+pub enum Rendered {
+    /// Render this value the way an unformatted cell renders.
+    General { value: f64, prefix: str, suffix: str }
+    /// The section is a date/time format: render the serial as the parts it
+    /// asks for.
+    DateTime(DateParts)
+    /// The formatted text, ready to emit.
+    Text(str)
+}
+
+/// Which of a date/time format's parts it asks to see.
+@derive(Copy, Eq)
+pub struct DateParts {
+    pub date: bool = false
+    pub time: bool = false
+    pub elapsed: bool = false
+}
+
+@derive(Copy, Eq)
+enum Region {
+    Int
+    Frac
+    Exp
+    Num
+    Den
+}
+
+enum Tok {
+    Digit { place: u32, reg: Region }
+    Decimal
+    Percent
+    Literal(str)
+    BareDigits(str)
+    Comma
+    Exp { plus: bool }
+    Slash
+    At
+    Skip
+}
+
+@derive(Copy, Eq)
+enum Op {
+    Lt
+    Le
+    Gt
+    Ge
+    Eq
+    Ne
+}
+
+@derive(Copy)
+struct Cond {
+    op: Op
+    operand: f64
+}
+
+fn Cond.matches(c: Cond, v: f64) -> bool {
+    match c.op {
+        Op.Lt => v < c.operand,
+        Op.Le => v <= c.operand,
+        Op.Gt => v > c.operand,
+        Op.Ge => v >= c.operand,
+        Op.Eq => v == c.operand,
+        Op.Ne => v != c.operand,
+    }
+}
+
+struct NumSpec {
+    toks: Vec<Tok>
+    grouping: bool
+    scale: u32
+    percents: u32
+    int_places: u64
+    frac_places: u64
+    exp: bool
+    num_places: u64
+    den_places: u64
+    fixed_den: Option<u64>
+}
+
+enum Body {
+    General { prefix: str, suffix: str }
+    DateTime(DateParts)
+    Number(NumSpec)
+    Text(Vec<Tok>)
+}
+
+struct Section {
+    condition: Option<Cond>
+    body: Body
+}
+
+/// A parsed format code.
+pub struct NumberFormat {
+    sections: Vec<Section>
+}
+
+pub fn NumberFormat.parse(code: str) -> Option<NumberFormat> {
+    // An empty code is not the `;;;` idiom for hiding a value, it is a
+    // format that says nothing, so the caller falls back to General.
+    if code.is_empty() {
+        return .None
+    }
+    let parts: Vec<str> = match split_sections(code) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if parts.is_empty() || parts.len() > 4u64 {
+        return .None
+    }
+    let sections: Vec<Section> = []
+    for p in parts {
+        match parse_section(p) {
+            .Some(s) => sections.push(s),
+            .None => return .None,
+        }
+    }
+    let cond_count: u64 = 0u64
+    for s in sections {
+        match s.condition {
+            .Some(_) => cond_count = cond_count + 1u64,
+            .None => {},
+        }
+    }
+    if cond_count > 2u64 {
+        return .None
+    }
+    // A text section is only valid in last position; the fourth section
+    // is the text position, so nothing else may sit there.
+    let last: u64 = sections.len() - 1u64
+    let i: u64 = 0u64
+    while i < sections.len() {
+        let s: Section = sections[i].clone()
+        let is_text: bool = match s.body {
+            Body.Text(_) => true,
+            _ => false,
+        }
+        if is_text && (i != last || s.condition.is_some()) {
+            return .None
+        }
+        if sections.len() == 4u64 && i == 3u64 && !is_text && !is_empty_body(s.body) {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(NumberFormat { sections })
+}
+
+fn numeric_sections(f: NumberFormat) -> Vec<Section> {
+    let n: u64 = f.sections.len()
+    if n == 0u64 {
+        return []
+    }
+    let last_body: Body = f.sections[n - 1u64].body.clone()
+    let last_is_text: bool = match last_body {
+        Body.Text(_) => true,
+        _ => false,
+    }
+    if last_is_text {
+        return f.sections[0u64..n - 1u64].to_vec()
+    }
+    if n == 4u64 {
+        return f.sections[0u64..3u64].to_vec()
+    }
+    f.sections.clone()
+}
+
+pub fn NumberFormat.format_number(f: NumberFormat, v: f64) -> Rendered {
+    if !v.is_finite() {
+        return Rendered.General { value: v, prefix: "", suffix: "" }
+    }
+    let sections: Vec<Section> = numeric_sections(f)
+    let selected: Option<(Section, f64, bool)> = select(sections, v)
+    let (section, value, auto_minus) = match selected {
+        .Some(x) => x,
+        .None => return Rendered.General { value: v, prefix: "", suffix: "" },
+    }
+    match section.body {
+        Body.General { prefix, suffix } => Rendered.General { value, prefix, suffix },
+        Body.DateTime(parts) => Rendered.DateTime(parts),
+        Body.Number(spec) => {
+            match render_number(spec, value.abs(), auto_minus && value < 0.0f64) {
+                .Some(s) => Rendered.Text(s),
+                .None => Rendered.General { value: v, prefix: "", suffix: "" },
+            }
+        },
+        Body.Text(_) => Rendered.General { value: v, prefix: "", suffix: "" },
+    }
+}
+
+/// Apply the text section to a text value; `None` means the format has
+/// no section for text, so the value stays as it is.
+pub fn NumberFormat.format_text(f: NumberFormat, text: str) -> Option<str> {
+    let n: u64 = f.sections.len()
+    if n == 0u64 {
+        return .None
+    }
+    let last_body: Body = f.sections[n - 1u64].body.clone()
+    let last_is_text: bool = match last_body {
+        Body.Text(_) => true,
+        _ => false,
+    }
+    let section: Section = if last_is_text {
+        f.sections[n - 1u64].clone()
+    } else if n == 4u64 {
+        f.sections[3u64].clone()
+    } else {
+        return .None
+    }
+    match section.body {
+        Body.Text(toks) => {
+            let out: str = ""
+            for tok in toks {
+                match tok {
+                    Tok.Literal(s) => out.push(s),
+                    Tok.Skip => out.push(" "),
+                    Tok.At => out.push(text),
+                    _ => {},
+                }
+            }
+            .Some(out)
+        },
+        // An empty fourth section hides text.
+        _ => .Some(""),
+    }
+}
+
+fn is_empty_body(body: Body) -> bool {
+    match body {
+        Body.Number(spec) => spec.toks.is_empty(),
+        _ => false,
+    }
+}
+
+/// Pick the section for a value. Returns the section, the value to render
+/// (magnitude only for the positional negative section), and whether a
+/// leading minus must be emitted for negative values.
+fn select(sections: Vec<Section>, v: f64) -> Option<(Section, f64, bool)> {
+    if sections.is_empty() {
+        return .None
+    }
+    let any_cond: bool = false
+    for s in sections {
+        match s.condition {
+            .Some(_) => any_cond = true,
+            .None => {},
+        }
+    }
+    if any_cond {
+        for s in sections {
+            match s.condition {
+                .Some(c) => {
+                    if c.matches(v) {
+                        return .Some((s.clone(), v, true))
+                    }
+                },
+                .None => return .Some((s.clone(), v, true)),
+            }
+        }
+        return .None
+    }
+    let n: u64 = sections.len()
+    let idx: u64 = if n == 1u64 {
+        0u64
+    } else if n == 2u64 {
+        if v >= 0.0f64 { 0u64 } else { 1u64 }
+    } else if v > 0.0f64 {
+        0u64
+    } else if v < 0.0f64 {
+        1u64
+    } else {
+        2u64
+    }
+    // The positional negative section renders the magnitude; its code
+    // supplies the sign (parens, a literal minus).
+    let neg_positional: bool = idx == 1u64
+    let value: f64 = if neg_positional { v.abs() } else { v }
+    .Some((sections[idx].clone(), value, !neg_positional))
+}
+
+/// Split a code on `;` outside quotes, brackets, and escapes.
+fn split_sections(code: str) -> Option<Vec<str>> {
+    let parts: Vec<str> = [""]
+    let chars: Vec<u32> = []
+    for c in code.chars() {
+        chars.push(c.to_u64().to_u32())
+    }
+    let i: u64 = 0u64
+    while i < chars.len() {
+        let c: u32 = chars[i]
+        if c == 59u32 {
+            parts.push("")
+            i = i + 1u64
+        } else if c == 34u32 || c == 91u32 {
+            let close: u32 = if c == 34u32 { 34u32 } else { 93u32 }
+            let last_idx: u64 = parts.len() - 1u64
+            parts[last_idx].push(std.text.from_scalar(c))
+            i = i + 1u64
+            let closed: bool = false
+            while i < chars.len() {
+                let c2: u32 = chars[i]
+                parts[last_idx].push(std.text.from_scalar(c2))
+                i = i + 1u64
+                if c2 == close {
+                    closed = true
+                    break
+                }
+            }
+            if !closed {
+                return .None
+            }
+        } else if c == 92u32 || c == 95u32 || c == 42u32 {
+            if i + 1u64 >= chars.len() {
+                return .None
+            }
+            let next: u32 = chars[i + 1u64]
+            let last_idx: u64 = parts.len() - 1u64
+            parts[last_idx].push(std.text.from_scalar(c))
+            parts[last_idx].push(std.text.from_scalar(next))
+            i = i + 2u64
+        } else {
+            let last_idx: u64 = parts.len() - 1u64
+            parts[last_idx].push(std.text.from_scalar(c))
+            i = i + 1u64
+        }
+    }
+    .Some(parts)
+}
+
+const COLORS: [str; 8] = ["black", "blue", "cyan", "green", "magenta", "red", "white", "yellow"]
+
+/// The text literal tokens render as, used to carry the decoration around a
+/// `General` body.
+fn decoration(toks: Vec<Tok>) -> str {
+    let out: str = ""
+    for t in toks {
+        match t {
+            Tok.Literal(s) => out.push(s),
+            _ => out.push(" "),
+        }
+    }
+    out
+}
+
+/// Which parts a date/time section asks for. `m` is minutes when an hour run
+/// precedes it or a seconds run follows it, and months otherwise.
+fn date_parts(runs: Vec<u32>, elapsed: bool) -> DateParts {
+    let parts: DateParts = DateParts { date: false, time: false, elapsed }
+    let i: u64 = 0u64
+    while i < runs.len() {
+        let run: u32 = runs[i]
+        if run == 121u32 || run == 100u32 {
+            parts.date = true
+        } else if run == 104u32 || run == 115u32 || run == 97u32 {
+            parts.time = true
+        } else if run == 109u32 {
+            let prev_h: bool = i > 0u64 && runs[i - 1u64] == 104u32
+            let next_s: bool = i + 1u64 < runs.len() && runs[i + 1u64] == 115u32
+            if prev_h || next_s {
+                parts.time = true
+            } else {
+                parts.date = true
+            }
+        }
+        i = i + 1u64
+    }
+    // An elapsed span is a duration whatever else the section names (`[m]`
+    // is elapsed minutes, never months), and a section with no run at all
+    // came from a bracket alone: both are a time and only a time.
+    if elapsed || (!parts.date && !parts.time) {
+        parts.date = false
+        parts.time = true
+    }
+    parts
+}
+
+fn push_literal(mut raw: Vec<Tok>, c: u32) {
+    if !raw.is_empty() {
+        let idx: u64 = raw.len() - 1u64
+        let last: Tok = raw[idx].clone()
+        match last {
+            Tok.Literal(s) => {
+                let ns: str = s
+                ns.push(std.text.from_scalar(c))
+                raw[idx] = Tok.Literal(ns)
+                return
+            },
+            _ => {},
+        }
+    }
+    raw.push(Tok.Literal(std.text.from_scalar(c)))
+}
+
+fn chars_to_str(chars: Vec<u32>, start: u64, end: u64) -> str {
+    let out: str = ""
+    let i: u64 = start
+    while i < end {
+        out.push(std.text.from_scalar(chars[i]))
+        i = i + 1u64
+    }
+    out
+}
+
+fn eq_ignore_ascii_scalar(a: u32, b: u32) -> bool {
+    let la: u32 = if a >= 65u32 && a <= 90u32 { a + 32u32 } else { a }
+    let lb: u32 = if b >= 65u32 && b <= 90u32 { b + 32u32 } else { b }
+    la == lb
+}
+
+fn parse_section(s: str) -> Option<Section> {
+    let chars: Vec<u32> = []
+    for c in s.chars() {
+        chars.push(c.to_u64().to_u32())
+    }
+    let i: u64 = 0u64
+    let raw: Vec<Tok> = []
+    let general_at: u64 = 0u64
+    let condition: Option<Cond> = .None
+    let has_date: bool = false
+    let elapsed: bool = false
+    // The date/time runs in order, one letter each, so `m` can be read as
+    // months or minutes from what sits beside it.
+    let runs: Vec<u32> = []
+    let has_general: bool = false
+    while i < chars.len() {
+        let c: u32 = chars[i]
+        if c == 91u32 {
+            let end_opt: Option<u64> = .None
+            let j: u64 = i + 1u64
+            while j < chars.len() {
+                if chars[j] == 93u32 {
+                    end_opt = .Some(j)
+                    break
+                }
+                j = j + 1u64
+            }
+            let end: u64 = match end_opt {
+                .Some(e) => e,
+                .None => return .None,
+            }
+            let inner: str = chars_to_str(chars, i + 1u64, end)
+            i = end + 1u64
+            match bracket(inner, mut raw, mut condition, mut has_date, mut elapsed, mut runs) {
+                .Some(_) => {},
+                .None => return .None,
+            }
+        } else if c == 34u32 {
+            let end_opt: Option<u64> = .None
+            let j: u64 = i + 1u64
+            while j < chars.len() {
+                if chars[j] == 34u32 {
+                    end_opt = .Some(j)
+                    break
+                }
+                j = j + 1u64
+            }
+            let end: u64 = match end_opt {
+                .Some(e) => e,
+                .None => return .None,
+            }
+            let k: u64 = i + 1u64
+            while k < end {
+                push_literal(mut raw, chars[k])
+                k = k + 1u64
+            }
+            i = end + 1u64
+        } else if c == 92u32 {
+            if i + 1u64 >= chars.len() {
+                return .None
+            }
+            push_literal(mut raw, chars[i + 1u64])
+            i = i + 2u64
+        } else if c == 95u32 {
+            if i + 1u64 >= chars.len() {
+                return .None
+            }
+            raw.push(Tok.Skip)
+            i = i + 2u64
+        } else if c == 42u32 {
+            // Repeat-to-fill: no column width exists here, emit nothing.
+            if i + 1u64 >= chars.len() {
+                return .None
+            }
+            i = i + 2u64
+        } else if c == 48u32 || c == 35u32 || c == 63u32 {
+            raw.push(Tok.Digit { place: c, reg: Region.Int })
+            i = i + 1u64
+        } else if c == 46u32 {
+            raw.push(Tok.Decimal)
+            i = i + 1u64
+        } else if c == 44u32 {
+            raw.push(Tok.Comma)
+            i = i + 1u64
+        } else if c == 37u32 {
+            raw.push(Tok.Percent)
+            i = i + 1u64
+        } else if c == 64u32 {
+            raw.push(Tok.At)
+            i = i + 1u64
+        } else if (c == 69u32 || c == 101u32)
+            && i + 1u64 < chars.len()
+            && (chars[i + 1u64] == 43u32 || chars[i + 1u64] == 45u32)
+        {
+            raw.push(Tok.Exp { plus: chars[i + 1u64] == 43u32 })
+            i = i + 2u64
+        } else if c == 121u32 || c == 89u32 || c == 100u32 || c == 68u32 || c == 104u32
+            || c == 72u32 || c == 115u32 || c == 83u32 || c == 109u32 || c == 77u32
+        {
+            has_date = true
+            let lower: u32 = if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+            runs.push(lower)
+            while i < chars.len() && eq_ignore_ascii_scalar(chars[i], c) {
+                i = i + 1u64
+            }
+        } else if c == 103u32 || c == 71u32 {
+            let end: u64 = if i + 7u64 < chars.len() { i + 7u64 } else { chars.len() }
+            let word: str = chars_to_str(chars, i, end)
+            if !std.text.eq_ignore_ascii_case(word, "general") {
+                return .None
+            }
+            has_general = true
+            // Adjacent literals merge, so the split has to be recorded
+            // against the rendered text rather than a token index.
+            general_at = std.text.char_count(decoration(raw))
+            i = i + 7u64
+        } else if c == 97u32 || c == 65u32 {
+            // Matched over chars: the tokens are ASCII, but a multibyte
+            // char can follow them, and byte slicing would split it.
+            let matched_len: u64 = 0u64
+            let found: bool = false
+            let t1: str = "AM/PM"
+            if chars.len() - i >= t1.len() {
+                let ok: bool = true
+                let k: u64 = 0u64
+                while k < t1.len() {
+                    let want: u32 = t1.byte(k).to_u32()
+                    if !eq_ignore_ascii_scalar(chars[i + k], want) {
+                        ok = false
+                        break
+                    }
+                    k = k + 1u64
+                }
+                if ok {
+                    found = true
+                    matched_len = t1.len()
+                }
+            }
+            if !found {
+                let t2: str = "A/P"
+                if chars.len() - i >= t2.len() {
+                    let ok: bool = true
+                    let k: u64 = 0u64
+                    while k < t2.len() {
+                        let want: u32 = t2.byte(k).to_u32()
+                        if !eq_ignore_ascii_scalar(chars[i + k], want) {
+                            ok = false
+                            break
+                        }
+                        k = k + 1u64
+                    }
+                    if ok {
+                        found = true
+                        matched_len = t2.len()
+                    }
+                }
+            }
+            if !found {
+                return .None
+            }
+            has_date = true
+            runs.push(97u32)
+            i = i + matched_len
+        } else if c >= 49u32 && c <= 57u32 {
+            let end: u64 = chars.len()
+            let j: u64 = i
+            while j < chars.len() {
+                let cu: u32 = chars[j]
+                if cu < 48u32 || cu > 57u32 {
+                    end = j
+                    break
+                }
+                j = j + 1u64
+            }
+            let digits: str = chars_to_str(chars, i, end)
+            raw.push(Tok.BareDigits(digits))
+            i = end
+        } else if c == 36u32 || c == 45u32 || c == 43u32 || c == 40u32 || c == 41u32
+            || c == 58u32 || c == 32u32
+        {
+            push_literal(mut raw, c)
+            i = i + 1u64
+        } else if c == 47u32 {
+            raw.push(Tok.Slash)
+            i = i + 1u64
+        } else {
+            return .None
+        }
+    }
+    let body: Body = if has_general {
+        for t in raw {
+            match t {
+                Tok.Literal(_) => {},
+                Tok.Skip => {},
+                _ => return .None,
+            }
+        }
+        let text: str = decoration(raw)
+        let split: u64 = char_byte_offset(text, general_at)
+        let prefix: str = slice_owned(text, 0u64, split)
+        let suffix: str = slice_owned(text, split, text.len())
+        Body.General { prefix, suffix }
+    } else if has_date {
+        for t in raw {
+            match t {
+                Tok.At => return .None,
+                Tok.Exp { .. } => return .None,
+                Tok.BareDigits(_) => return .None,
+                _ => {},
+            }
+        }
+        Body.DateTime(date_parts(runs, elapsed))
+    } else {
+        let has_at: bool = false
+        for t in raw {
+            match t {
+                Tok.At => has_at = true,
+                _ => {},
+            }
+        }
+        if has_at {
+            for t in raw {
+                match t {
+                    Tok.Digit { .. } => return .None,
+                    Tok.Decimal => return .None,
+                    Tok.Exp { .. } => return .None,
+                    Tok.Slash => return .None,
+                    Tok.BareDigits(_) => return .None,
+                    _ => {},
+                }
+            }
+            let toks: Vec<Tok> = []
+            for t in move raw {
+                match t {
+                    Tok.Percent => toks.push(Tok.Literal("%")),
+                    Tok.Comma => toks.push(Tok.Literal(",")),
+                    other => toks.push(other),
+                }
+            }
+            Body.Text(toks)
+        } else {
+            match resolve_number(raw) {
+                .Some(spec) => Body.Number(spec),
+                .None => return .None,
+            }
+        }
+    }
+    .Some(Section { condition, body })
+}
+
+fn char_byte_offset(s: str, n: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if count == n {
+            return i
+        }
+        let b: u8 = s.byte(i)
+        let width: u64 = if b < 128u8 {
+            1u64
+        } else if b < 224u8 {
+            2u64
+        } else if b < 240u8 {
+            3u64
+        } else {
+            4u64
+        }
+        i = i + width
+        count = count + 1u64
+    }
+    s.len()
+}
+
+priv fn bracket(
+    inner: str,
+    mut raw: Vec<Tok>,
+    mut condition: Option<Cond>,
+    mut has_date: bool,
+    mut elapsed: bool,
+    mut runs: Vec<u32>,
+) -> Option<()> {
+    if inner.is_empty() {
+        return .None
+    }
+    let first: u32 = 0u32
+    for c in inner.chars() {
+        first = c.to_u64().to_u32()
+        break
+    }
+    if first == 60u32 || first == 62u32 || first == 61u32 {
+        if condition.is_some() {
+            return .None
+        }
+        let op: Op = Op.Eq
+        let rest: str = ""
+        if inner.starts_with(">=") {
+            op = Op.Ge
+            rest = slice_owned(inner, 2u64, inner.len())
+        } else if inner.starts_with("<=") {
+            op = Op.Le
+            rest = slice_owned(inner, 2u64, inner.len())
+        } else if inner.starts_with("<>") {
+            op = Op.Ne
+            rest = slice_owned(inner, 2u64, inner.len())
+        } else if inner.starts_with(">") {
+            op = Op.Gt
+            rest = slice_owned(inner, 1u64, inner.len())
+        } else if inner.starts_with("<") {
+            op = Op.Lt
+            rest = slice_owned(inner, 1u64, inner.len())
+        } else if inner.starts_with("=") {
+            op = Op.Eq
+            rest = slice_owned(inner, 1u64, inner.len())
+        } else {
+            return .None
+        }
+        let operand: Option<f64> = try { .Some(std.num.parse_f64(rest.trim())?) } catch { std.Malformed { .. } => .None }
+        let v: f64 = match operand {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        condition = .Some(Cond { op, operand: v })
+    } else if first == 36u32 {
+        // `[$sym-lcid]`: the currency string emits literally, the
+        // locale id affects nothing rendered here.
+        let rest: str = slice_owned(inner, 1u64, inner.len())
+        let parts: Vec<str> = rest.split("-")
+        let sym: str = if parts.is_empty() { "" } else { parts[0].clone() }
+        if !sym.is_empty() {
+            raw.push(Tok.Literal(sym))
+        }
+    } else if first == 104u32 || first == 72u32 || first == 109u32 || first == 77u32
+        || first == 115u32 || first == 83u32
+    {
+        let all_same: bool = true
+        for c in inner.chars() {
+            if !eq_ignore_ascii_scalar(c.to_u64().to_u32(), first) {
+                all_same = false
+                break
+            }
+        }
+        if all_same {
+            has_date = true
+            elapsed = true
+            let lower: u32 = if first >= 65u32 && first <= 90u32 { first + 32u32 } else { first }
+            runs.push(lower)
+        } else {
+            let lower: str = std.text.ascii_lower_str(inner)
+            if !is_color(lower) {
+                return .None
+            }
+        }
+    } else {
+        let lower: str = std.text.ascii_lower_str(inner)
+        if !is_color(lower) {
+            return .None
+        }
+    }
+    .Some(())
+}
+
+fn is_color(lower: str) -> bool {
+    for col in COLORS {
+        if col == lower {
+            return true
+        }
+    }
+    if lower.starts_with("color") {
+        let num: str = slice_owned(lower, 5u64, lower.len())
+        match parse_u32_trim(num.trim()) {
+            .Some(n) => {
+                if n >= 1u32 && n <= 56u32 {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+fn parse_u32_trim(s: str) -> Option<u32> {
+    let v: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    match v {
+        .Some(n) => {
+            if n <= 4294967295u64 { .Some(n.to_u32()) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+/// Second pass over a numeric section: assign digit regions, resolve commas
+/// into grouping or scaling, and recognize the fraction form.
+fn resolve_number(raw: Vec<Tok>) -> Option<NumSpec> {
+    let toks: Vec<Tok> = []
+    let reg: Region = Region.Int
+    let grouping: bool = false
+    let scale: u32 = 0u32
+    let percents: u32 = 0u32
+    let int_places: u64 = 0u64
+    let frac_places: u64 = 0u64
+    let exp: bool = false
+    let num_places: u64 = 0u64
+    let den_places: u64 = 0u64
+    let fixed_den: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let tok: Tok = raw[i].clone()
+        i = i + 1u64
+        match tok {
+            Tok.Digit { place, .. } => {
+                if fixed_den.is_some() && reg == Region.Den {
+                    return .None
+                }
+                toks.push(Tok.Digit { place, reg })
+            },
+            Tok.Decimal => {
+                if reg != Region.Int {
+                    return .None
+                }
+                reg = Region.Frac
+                toks.push(Tok.Decimal)
+            },
+            Tok.Exp { plus } => {
+                if exp || reg == Region.Num || reg == Region.Den {
+                    return .None
+                }
+                exp = true
+                reg = Region.Exp
+                toks.push(Tok.Exp { plus })
+            },
+            Tok.Slash => {
+                // A fraction bar needs a numerator run directly before it;
+                // otherwise the slash is a literal.
+                let run: u64 = 0u64
+                let j: u64 = toks.len()
+                while j > 0u64 {
+                    let t: Tok = toks[j - 1u64].clone()
+                    match t {
+                        Tok.Digit { reg: r, .. } => {
+                            if r == Region.Int {
+                                run = run + 1u64
+                            } else {
+                                break
+                            }
+                        },
+                        _ => break,
+                    }
+                    j = j - 1u64
+                }
+                if run == 0u64 || reg != Region.Int || fixed_den.is_some() {
+                    push_literal(mut toks, 47u32)
+                    continue
+                }
+                let at: u64 = toks.len() - run
+                let k: u64 = at
+                while k < toks.len() {
+                    let t: Tok = toks[k].clone()
+                    match t {
+                        Tok.Digit { place, .. } => {
+                            toks[k] = Tok.Digit { place, reg: Region.Num }
+                        },
+                        _ => {},
+                    }
+                    k = k + 1u64
+                }
+                toks.push(Tok.Slash)
+                reg = Region.Den
+                if i < raw.len() {
+                    let peek: Tok = raw[i].clone()
+                    match peek {
+                        Tok.BareDigits(d) => {
+                            i = i + 1u64
+                            let parsed: Option<u64> = try { .Some(std.num.parse_u64(d)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                            match parsed {
+                                .Some(v) => {
+                                    fixed_den = .Some(v)
+                                    toks.push(Tok.Literal(d))
+                                },
+                                .None => return .None,
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            Tok.Percent => {
+                percents = percents + 1u32
+                toks.push(Tok.Percent)
+            },
+            // Unquoted digits anywhere but a fixed denominator are outside
+            // the grammar.
+            Tok.BareDigits(_) => return .None,
+            other => toks.push(other),
+        }
+    }
+    // Commas between digit placeholders group; commas after the last digit
+    // placeholder scale by 1000 each; the rest are literal.
+    let digit_at: Vec<bool> = []
+    for t in toks {
+        match t {
+            Tok.Digit { .. } => digit_at.push(true),
+            _ => digit_at.push(false),
+        }
+    }
+    let first_digit: Option<u64> = .None
+    let last_digit: Option<u64> = .None
+    let di: u64 = 0u64
+    while di < digit_at.len() {
+        if digit_at[di] {
+            if first_digit.is_none() {
+                first_digit = .Some(di)
+            }
+            last_digit = .Some(di)
+        }
+        di = di + 1u64
+    }
+    let out: Vec<Tok> = []
+    let ti: u64 = 0u64
+    while ti < toks.len() {
+        let tok: Tok = toks[ti].clone()
+        let is_comma: bool = match tok {
+            Tok.Comma => true,
+            _ => false,
+        }
+        if !is_comma {
+            out.push(tok)
+            ti = ti + 1u64
+            continue
+        }
+        match first_digit {
+            .Some(f) => match last_digit {
+                .Some(l) => {
+                    if ti > l {
+                        scale = scale + 1u32
+                    } else if ti > f && ti < l {
+                        grouping = true
+                    } else {
+                        push_literal(mut out, 44u32)
+                    }
+                },
+                .None => push_literal(mut out, 44u32),
+            },
+            .None => push_literal(mut out, 44u32),
+        }
+        ti = ti + 1u64
+    }
+    for t in out {
+        match t {
+            Tok.Digit { reg: r, .. } => {
+                if r == Region.Int {
+                    int_places = int_places + 1u64
+                } else if r == Region.Frac {
+                    frac_places = frac_places + 1u64
+                } else if r == Region.Num {
+                    num_places = num_places + 1u64
+                } else if r == Region.Den {
+                    den_places = den_places + 1u64
+                }
+            },
+            _ => {},
+        }
+    }
+    let has_exp_digit: bool = false
+    for t in out {
+        match t {
+            Tok.Digit { reg: r, .. } => {
+                if r == Region.Exp {
+                    has_exp_digit = true
+                }
+            },
+            _ => {},
+        }
+    }
+    if exp && !has_exp_digit {
+        return .None
+    }
+    if num_places > 0u64 && den_places == 0u64 && fixed_den.is_none() {
+        return .None
+    }
+    .Some(NumSpec {
+        toks: out,
+        grouping,
+        scale,
+        percents,
+        int_places,
+        frac_places,
+        exp,
+        num_places,
+        den_places,
+        fixed_den,
+    })
+}
+
+fn render_number(spec: NumSpec, v_abs: f64, minus: bool) -> Option<str> {
+    let v: f64 = v_abs
+    let p: u32 = 0u32
+    while p < spec.percents {
+        v = v * 100.0f64
+        p = p + 1u32
+    }
+    let s: u32 = 0u32
+    while s < spec.scale {
+        v = v / 1000.0f64
+        s = s + 1u32
+    }
+    if !v.is_finite() {
+        return .None
+    }
+    let body: str = if spec.exp {
+        match render_scientific(spec, v) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+    } else if spec.num_places > 0u64 {
+        match render_fraction(spec, v) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+    } else {
+        let digits: Option<(str, str)> = split_digits(v, spec.frac_places)
+        let (int_digits, frac_digits) = match digits {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        emit(spec, int_digits, frac_digits, "", 0i8)
+    }
+    if minus {
+        .Some("-${body}")
+    } else {
+        .Some(body)
+    }
+}
+
+/// The rounded value's digits: the integer part (empty when zero, so `#`
+/// can drop it) and exactly `dp` fractional digits. Rounding happens on the
+/// 15-significant-digit decimal form, half away from zero, the way a
+/// spreadsheet displays.
+fn split_digits(v: f64, dp: u64) -> Option<(str, str)> {
+    if !v.is_finite() || v < 0.0f64 || dp > 512u64 {
+        return .None
+    }
+    if v == 0.0f64 {
+        return .Some(("", std.text.repeat("0", dp)))
+    }
+    // `{:.14e}` is the value at 15 significant decimal digits: an integer D
+    // of up to 15 digits and an exponent, v = D * 10^(e-14).
+    let repr: str = std.text.fmt_f64_sci(v, 14u64)
+    let epos: u64 = try { repr.find("e")? } catch { NotFound => return .None }
+    let mantissa: str = slice_owned(repr, 0u64, epos)
+    let exp_str: str = slice_owned(repr, epos + 1u64, repr.len())
+    let e_opt: Option<i64> = try { .Some(std.num.parse_i64(exp_str)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    let e: i64 = match e_opt {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let digits: str = ""
+    for c in mantissa.chars() {
+        let cu: u32 = c.to_u64().to_u32()
+        if cu >= 48u32 && cu <= 57u32 {
+            digits.push(std.text.from_scalar(cu))
+        }
+    }
+    // Digits of round(v * 10^dp), by shifting or by decimal rounding.
+    let shift: i64 = e - 14i64 + dp.to_i64()
+    let scaled: str = ""
+    if shift >= 0i64 {
+        scaled = "${digits}${std.text.repeat("0", shift.to_u64())}"
+    } else {
+        let drop: u64 = (-shift).to_u64()
+        if drop > digits.len() {
+            scaled = ""
+        } else {
+            let keep_len: u64 = digits.len() - drop
+            let kept_str: str = slice_owned(digits, 0u64, keep_len)
+            let rest: str = slice_owned(digits, keep_len, digits.len())
+            let kept: Vec<u8> = std.bytes.of_str(kept_str)
+            let round_up: bool = !rest.is_empty() && rest.byte(0u64) >= 53u8
+            if round_up {
+                let idx: i64 = kept.len().to_i64()
+                let carry: bool = true
+                while idx >= 0i64 && carry {
+                    if idx == 0i64 {
+                        let nk: Vec<u8> = [49u8]
+                        for x in kept {
+                            nk.push(x)
+                        }
+                        kept = nk
+                        carry = false
+                    } else {
+                        idx = idx - 1i64
+                        let k: u64 = idx.to_u64()
+                        if kept[k] == 57u8 {
+                            kept[k] = 48u8
+                        } else {
+                            kept[k] = kept[k] + 1u8
+                            carry = false
+                        }
+                    }
+                }
+            }
+            let converted: Option<str> = try { .Some(std.text.from_utf8_slice(kept.view_of())?) } catch { std.Malformed { .. } => .None }
+            scaled = match converted {
+                .Some(x) => x,
+                .None => return .None,
+            }
+        }
+    }
+    let start: u64 = 0u64
+    while start < scaled.len() && scaled.byte(start) == 48u8 {
+        start = start + 1u64
+    }
+    let trimmed: str = slice_owned(scaled, start, scaled.len())
+    let s: str = trimmed
+    if s.len() < dp {
+        s = "${std.text.repeat("0", dp - s.len())}${s}"
+    }
+    let split: u64 = s.len() - dp
+    let int_part: str = slice_owned(s, 0u64, split)
+    let frac_part: str = slice_owned(s, split, s.len())
+    .Some((int_part, frac_part))
+}
+
+fn places(toks: Vec<Tok>, r: Region) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for t in toks {
+        match t {
+            Tok.Digit { place, reg } => {
+                if reg == r {
+                    out.push(place)
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Distribute a digit string over placeholders: the first takes any excess
+/// digits, and placeholders past the available digits pad per their kind
+/// (`0` a zero, `?` a space, `#` nothing).
+fn assign(digits: str, places: Vec<u32>) -> Vec<str> {
+    let k: u64 = places.len()
+    if k == 0u64 {
+        return []
+    }
+    let n: u64 = digits.len()
+    let out: Vec<str> = []
+    if n > k {
+        out.push(slice_owned(digits, 0u64, n - k + 1u64))
+        for c in digits[n - k + 1u64..].chars() {
+            out.push(std.text.from_scalar(c.to_u64().to_u32()))
+        }
+    } else {
+        let pad: u64 = k - n
+        let i: u64 = 0u64
+        while i < pad {
+            let p: u32 = places[i]
+            if p == 48u32 {
+                out.push("0")
+            } else if p == 63u32 {
+                out.push(" ")
+            } else {
+                out.push("")
+            }
+            i = i + 1u64
+        }
+        for c in digits.chars() {
+            out.push(std.text.from_scalar(c.to_u64().to_u32()))
+        }
+    }
+    out
+}
+
+/// Walk the token list emitting digits into placeholders.
+fn emit(
+    spec: NumSpec,
+    int_digits: str,
+    frac_digits: str,
+    exp_digits: str,
+    exp_sign: i8,
+) -> str {
+    let int_assigned: Vec<str> = assign(int_digits, places(spec.toks, Region.Int))
+    let exp_assigned: Vec<str> = assign(exp_digits, places(spec.toks, Region.Exp))
+    let total_int: u64 = 0u64
+    for s in int_assigned {
+        for c in s.chars() {
+            let cu: u32 = c.to_u64().to_u32()
+            if cu >= 48u32 && cu <= 57u32 {
+                total_int = total_int + 1u64
+            }
+        }
+    }
+    // Fractional digits kept: everything up to the rightmost `0` placeholder
+    // always shows; beyond that, trailing zeros drop from `#` and pad `?`.
+    let frac_places: Vec<u32> = places(spec.toks, Region.Frac)
+    let min_frac: u64 = 0u64
+    let fi: u64 = frac_places.len()
+    while fi > 0u64 {
+        if frac_places[fi - 1u64] == 48u32 {
+            min_frac = fi
+            break
+        }
+        fi = fi - 1u64
+    }
+    let end: u64 = frac_digits.len()
+    while end > 0u64 && frac_digits.byte(end - 1u64) == 48u8 {
+        end = end - 1u64
+    }
+    let keep_frac: u64 = if end > min_frac { end } else { min_frac }
+
+    // The point hides only when its placeholders all produced nothing; a
+    // point with no placeholder at all (`0.`) is written as it stands.
+    let has_q: bool = false
+    for p in frac_places {
+        if p == 63u32 {
+            has_q = true
+            break
+        }
+    }
+    let show_decimal: bool = keep_frac > 0u64 || has_q || frac_places.is_empty()
+
+    let out: str = ""
+    let int_i: u64 = 0u64
+    let frac_i: u64 = 0u64
+    let exp_i: u64 = 0u64
+    let int_remaining: u64 = total_int
+    for tok in spec.toks {
+        match tok {
+            Tok.Digit { reg: Region.Int, .. } => {
+                let assigned: str = if int_i < int_assigned.len() {
+                    int_assigned[int_i].clone()
+                } else {
+                    ""
+                }
+                for c in assigned.chars() {
+                    let cu: u32 = c.to_u64().to_u32()
+                    out.push(std.text.from_scalar(cu))
+                    if cu >= 48u32 && cu <= 57u32 {
+                        int_remaining = int_remaining - 1u64
+                        if spec.grouping && int_remaining > 0u64 && int_remaining % 3u64 == 0u64 {
+                            out.push(",")
+                        }
+                    }
+                }
+                int_i = int_i + 1u64
+            },
+            Tok.Digit { place, reg: Region.Frac } => {
+                if frac_i < keep_frac {
+                    out.push(std.text.from_scalar(frac_digits.byte(frac_i).to_u32()))
+                } else if place == 63u32 {
+                    out.push(" ")
+                }
+                frac_i = frac_i + 1u64
+            },
+            Tok.Digit { reg: Region.Exp, .. } => {
+                if exp_i < exp_assigned.len() {
+                    out.push(exp_assigned[exp_i].clone())
+                }
+                exp_i = exp_i + 1u64
+            },
+            Tok.Digit { .. } => {},
+            Tok.Decimal => {
+                if show_decimal {
+                    out.push(".")
+                }
+            },
+            Tok.Percent => out.push("%"),
+            Tok.Literal(s) => out.push(s),
+            Tok.Exp { plus } => {
+                out.push("E")
+                if exp_sign < 0i8 {
+                    out.push("-")
+                } else if plus {
+                    out.push("+")
+                }
+            },
+            Tok.Skip => out.push(" "),
+            Tok.Slash | Tok.At | Tok.Comma | Tok.BareDigits(_) => {},
+        }
+    }
+    out
+}
+
+fn render_scientific(spec: NumSpec, v: f64) -> Option<str> {
+    let n_int: i64 = if spec.int_places > 0u64 { spec.int_places.to_i64() } else { 1i64 }
+    let int_digits: str = ""
+    let frac_digits: str = ""
+    let exp10: i64 = 0i64
+    if v == 0.0f64 {
+        let digits: Option<(str, str)> = split_digits(0.0f64, spec.frac_places)
+        let (i, f) = match digits {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        int_digits = i
+        frac_digits = f
+        exp10 = 0i64
+    } else {
+        // The decimal exponent comes from the shortest round-trip
+        // formatting; the float log10 misplaces boundaries like 1000.
+        let e_raw: Option<i64> = decimal_exponent(v)
+        let e: i64 = match e_raw {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        // The exponent stays a multiple of the integer placeholder count
+        // (engineering notation for `##0.0E+0`).
+        e = div_euclid_i64(e, n_int) * n_int
+        let m: f64 = v / std.f64.pow(10.0f64, e.to_f64())
+        let digits: Option<(str, str)> = split_digits(m, spec.frac_places)
+        let (i, f) = match digits {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        // Rounding at the display precision can carry into a new digit
+        // (9.99 -> 10.0): renormalize.
+        if i.len() > n_int.to_u64() {
+            e = e + n_int
+            let m2: f64 = v / std.f64.pow(10.0f64, e.to_f64())
+            let digits2: Option<(str, str)> = split_digits(m2, spec.frac_places)
+            let (i2, f2) = match digits2 {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            i = i2
+            f = f2
+        }
+        int_digits = i
+        frac_digits = f
+        exp10 = e
+    }
+    let abs_exp: u64 = if exp10 < 0i64 { (-exp10).to_u64() } else { exp10.to_u64() }
+    let bare: str = "${abs_exp}"
+    let exp_places: u64 = places(spec.toks, Region.Exp).len()
+    let pad: u64 = if exp_places > bare.len() { exp_places - bare.len() } else { 0u64 }
+    let exp_digits: str = "${std.text.repeat("0", pad)}${bare}"
+    let sign: i8 = if exp10 < 0i64 { -1i8 } else { 1i8 }
+    .Some(emit(spec, int_digits, frac_digits, exp_digits, sign))
+}
+
+/// The base-10 exponent of the leading digit of a positive finite float,
+/// from its shortest round-trip decimal form.
+fn decimal_exponent(v: f64) -> Option<i64> {
+    let raw: str = std.text.show(v)
+    let s: str = if raw.starts_with("-") {
+        slice_owned(raw, 1u64, raw.len())
+    } else {
+        raw.clone()
+    }
+    let mantissa: str = s.clone()
+    let exp: i64 = 0i64
+    let epos: Option<u64> = try { .Some(s.find("e")?) } catch { NotFound => .None }
+    let epos2: Option<u64> = match epos {
+        .Some(p) => .Some(p),
+        .None => try { .Some(s.find("E")?) } catch { NotFound => .None },
+    }
+    match epos2 {
+        .Some(p) => {
+            mantissa = slice_owned(s, 0u64, p)
+            let ev: str = slice_owned(s, p + 1u64, s.len())
+            let parsed: Option<i64> = try { .Some(std.num.parse_i64(ev)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            exp = match parsed {
+                .Some(x) => x,
+                .None => return .None,
+            }
+        },
+        .None => {},
+    }
+    let dot: Option<u64> = try { .Some(mantissa.find(".")?) } catch { NotFound => .None }
+    let int_len: u64 = match dot {
+        .Some(p) => p,
+        .None => mantissa.len(),
+    }
+    let digits: str = ""
+    for c in mantissa.chars() {
+        let cu: u32 = c.to_u64().to_u32()
+        if cu >= 48u32 && cu <= 57u32 {
+            digits.push(std.text.from_scalar(cu))
+        }
+    }
+    let first_nz: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < digits.len() {
+        if digits.byte(i) != 48u8 {
+            first_nz = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let nz: u64 = match first_nz {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some(exp + int_len.to_i64() - 1i64 - nz.to_i64())
+}
+
+fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+fn render_fraction(spec: NumSpec, v: f64) -> Option<str> {
+    if v >= 1000000000000000.0f64 {
+        return .None
+    }
+    let has_int: bool = spec.int_places > 0u64
+    let whole: f64 = if has_int { v.trunc() } else { 0.0f64 }
+    let target: f64 = if has_int { v.fract() } else { v }
+    let frac: Option<(u64, u64)> = best_fraction(target, spec.fixed_den, spec.den_places)
+    let (num, den) = match frac {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if has_int && num == den && den > 0u64 {
+        whole = whole + 1.0f64
+        num = 0u64
+    }
+    let int_digits: str = if whole == 0.0f64 {
+        // A zero integer part still shows when the whole value is zero.
+        if num == 0u64 { "0" } else { "" }
+    } else {
+        let digits: Option<(str, str)> = split_digits(whole, 0u64)
+        match digits {
+            .Some(x) => x.0,
+            .None => return .None,
+        }
+    }
+    // A zero numerator blanks the fraction: "5", not "5 0/1".
+    let hide: bool = has_int && num == 0u64
+    let int_assigned: Vec<str> = assign(int_digits, places(spec.toks, Region.Int))
+    let num_assigned: Vec<str> = assign("${num}", places(spec.toks, Region.Num))
+    let den_assigned: Vec<str> = assign("${den}", places(spec.toks, Region.Den))
+    let out: str = ""
+    let int_i: u64 = 0u64
+    let num_i: u64 = 0u64
+    let den_i: u64 = 0u64
+    for tok in spec.toks {
+        match tok {
+            Tok.Digit { reg: Region.Int, .. } => {
+                if int_i < int_assigned.len() {
+                    out.push(int_assigned[int_i].clone())
+                }
+                int_i = int_i + 1u64
+            },
+            Tok.Digit { reg: Region.Num, .. } => {
+                if !hide {
+                    if num_i < num_assigned.len() {
+                        out.push(num_assigned[num_i].clone())
+                    }
+                }
+                num_i = num_i + 1u64
+            },
+            Tok.Digit { reg: Region.Den, .. } => {
+                if !hide {
+                    if den_i < den_assigned.len() {
+                        out.push(den_assigned[den_i].clone())
+                    }
+                }
+                den_i = den_i + 1u64
+            },
+            Tok.Slash => {
+                if !hide {
+                    out.push("/")
+                }
+            },
+            Tok.Literal(s) => {
+                // The fixed denominator is stored as a literal; it hides
+                // with the rest of the fraction.
+                let hide_fixed: bool = false
+                match spec.fixed_den {
+                    .Some(d) => {
+                        if hide && "${d}" == s {
+                            hide_fixed = true
+                        }
+                    },
+                    .None => {},
+                }
+                if !hide_fixed {
+                    out.push(s)
+                }
+            },
+            Tok.Percent => out.push("%"),
+            Tok.Skip => out.push(" "),
+            _ => {},
+        }
+    }
+    .Some(out.trim_end())
+}
+
+fn best_fraction(x: f64, fixed: Option<u64>, den_places: u64) -> Option<(u64, u64)> {
+    if x < 0.0f64 || !x.is_finite() {
+        return .None
+    }
+    match fixed {
+        .Some(d) => {
+            let n: f64 = (x * d.to_f64()).round()
+            if n < 1000000000000000000.0f64 {
+                .Some((n.to_u64(), d))
+            } else {
+                .None
+            }
+        },
+        .None => {
+            // Past 19 places the power of ten overflows; every u64 denominator is
+            // within such a bound, so it saturates rather than dropping the format.
+            let max_den: u64 = if den_places > 4294967295u64 {
+                std.u64.MAX
+            } else if den_places >= 20u64 {
+                std.u64.MAX
+            } else {
+                let p: u64 = pow10_u64(den_places)
+                let v: u64 = p - 1u64
+                if v < 1u64 { 1u64 } else { v }
+            }
+            .Some(closest_rational(x, max_den))
+        },
+    }
+}
+
+fn pow10_u64(n: u64) -> u64 {
+    let out: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        out = out * 10u64
+        i = i + 1u64
+    }
+    out
+}
+
+@derive(Copy)
+struct U128 {
+    hi: u64
+    lo: u64
+}
+
+fn u128_zero() -> U128 {
+    U128 { hi: 0u64, lo: 0u64 }
+}
+
+fn u128_one() -> U128 {
+    U128 { hi: 0u64, lo: 1u64 }
+}
+
+fn u128_is_zero(x: U128) -> bool {
+    x.hi == 0u64 && x.lo == 0u64
+}
+
+fn u128_cmp(a: U128, b: U128) -> Ordering {
+    if a.hi < b.hi {
+        return .Less
+    }
+    if a.hi > b.hi {
+        return .Greater
+    }
+    if a.lo < b.lo {
+        return .Less
+    }
+    if a.lo > b.lo {
+        return .Greater
+    }
+    .Equal
+}
+
+fn u128_shl_u64(x: u64, n: u64) -> U128 {
+    if n == 0u64 {
+        return U128 { hi: 0u64, lo: x }
+    }
+    if n < 64u64 {
+        return U128 { hi: x >> (64u64 - n), lo: x << n }
+    }
+    if n < 128u64 {
+        return U128 { hi: x << (n - 64u64), lo: 0u64 }
+    }
+    u128_zero()
+}
+
+fn u128_shl1(x: U128) -> U128 {
+    U128 { hi: (x.hi << 1u64) | (x.lo >> 63u64), lo: x.lo << 1u64 }
+}
+
+fn u128_bit(x: U128, i: u64) -> bool {
+    if i < 64u64 {
+        return ((x.lo >> i) & 1u64) != 0u64
+    }
+    ((x.hi >> (i - 64u64)) & 1u64) != 0u64
+}
+
+fn u128_set_bit(mut x: U128, i: u64) -> U128 {
+    if i < 64u64 {
+        x.lo = x.lo | (1u64 << i)
+    } else {
+        x.hi = x.hi | (1u64 << (i - 64u64))
+    }
+    x
+}
+
+fn u128_sub(a: U128, b: U128) -> U128 {
+    let (lo, borrow) = std.u64.borrowing_sub(a.lo, b.lo, false)
+    let (hi, _) = std.u64.borrowing_sub(a.hi, b.hi, borrow)
+    U128 { hi, lo }
+}
+
+fn u128_div_rem(a: U128, b: U128) -> (U128, U128) {
+    let q: U128 = u128_zero()
+    let r: U128 = u128_zero()
+    let i: u64 = 128u64
+    while i > 0u64 {
+        i = i - 1u64
+        r = u128_shl1(r)
+        if u128_bit(a, i) {
+            r.lo = r.lo | 1u64
+        }
+        if u128_cmp(r, b) != .Less {
+            r = u128_sub(r, b)
+            q = u128_set_bit(mut q, i)
+        }
+    }
+    (q, r)
+}
+
+fn wide_mul(x: U128, y: u64) -> (U128, u64) {
+    let lo_w: std.u64.Wide = std.u64.mul_wide(x.lo, y)
+    let hi_w: std.u64.Wide = std.u64.mul_wide(x.hi, y)
+    let (mid, carry) = std.u64.add_carry(hi_w.lo, lo_w.hi, 0u64)
+    let (top, _) = std.u64.add_carry(hi_w.hi, 0u64, carry)
+    (U128 { hi: top, lo: mid }, lo_w.lo)
+}
+
+/// `a * b` against `c * e`, exact in 192 bits.
+fn mul_cmp(a: U128, b: u64, c: U128, e: u64) -> Ordering {
+    let (ah, al) = wide_mul(a, b)
+    let (ch, cl) = wide_mul(c, e)
+    let hcmp: Ordering = u128_cmp(ah, ch)
+    if hcmp != .Equal {
+        return hcmp
+    }
+    if al < cl {
+        return .Less
+    }
+    if al > cl {
+        return .Greater
+    }
+    .Equal
+}
+
+/// The closest rational to `x` with a denominator no larger than `max_den`.
+pub fn closest_rational(x: f64, max_den: u64) -> (u64, u64) {
+    let dy: Option<(U128, U128)> = dyadic(x)
+    let (p0, q0) = match dy {
+        .Some(v) => v,
+        .None => return (0u64, 1u64),
+    }
+    let p: U128 = p0
+    let q: U128 = q0
+    let pn: u64 = 0u64
+    let pd: u64 = 1u64
+    let n: u64 = 1u64
+    let d: u64 = 0u64
+    while !u128_is_zero(q) {
+        let (a, rem) = u128_div_rem(p, q)
+        let next_opt: Option<(u64, u64)> = .None
+        if a.hi == 0u64 {
+            let a64: u64 = a.lo
+            let nn_opt: Option<u64> = checked_mul_add(a64, n, pn)
+            let nd_opt: Option<u64> = checked_mul_add(a64, d, pd)
+            match (nn_opt, nd_opt) {
+                (.Some(nn), .Some(nd)) => next_opt = .Some((nn, nd)),
+                _ => {},
+            }
+        }
+        let proceed: bool = false
+        let nn: u64 = 0u64
+        let nd: u64 = 0u64
+        match next_opt {
+            .Some(pair) => {
+                if pair.1 <= max_den {
+                    nn = pair.0
+                    nd = pair.1
+                    proceed = true
+                }
+            },
+            .None => {},
+        }
+        if !proceed {
+            // The first term alone is past every u64 numerator.
+            if d == 0u64 {
+                return (0u64, 1u64)
+            }
+            let k: u64 = (max_den - pd) / d
+            let semi_opt: Option<(u64, u64)> = match checked_mul_add(k, n, pn) {
+                .Some(sn) => .Some((sn, k * d + pd)),
+                .None => .None,
+            }
+            // With the exact tail r = p/q, the semiconvergent is closer
+            // iff (r - k)d < kd + pd, i.e. rem*d < q*((2k - a)d + pd):
+            // certain for 2k > a, impossible for 2k < a (pd < d).
+            let two_k: U128 = u128_shl1(U128 { hi: 0u64, lo: k })
+            let cmp: Ordering = u128_cmp(two_k, a)
+            let better: bool = if cmp == .Greater {
+                true
+            } else if cmp == .Less {
+                false
+            } else {
+                mul_cmp(rem, d, q, pd) == .Less
+            }
+            match semi_opt {
+                .Some(semi) => {
+                    if better {
+                        return semi
+                    }
+                },
+                .None => {},
+            }
+            return (n, d)
+        }
+        pn = n
+        pd = d
+        n = nn
+        d = nd
+        p = q
+        q = rem
+    }
+    if d == 0u64 { (0u64, 1u64) } else { (n, d) }
+}
+
+fn checked_mul_add(a: u64, b: u64, c: u64) -> Option<u64> {
+    try { .Some(a.checked_mul(b)?.checked_add(c)?) } catch { std.Overflow { .. } => .None }
+}
+
+/// A finite non-negative float as the ratio it stores exactly. `None` when
+/// no exact ratio fits, which the walk treats as zero.
+fn dyadic(x: f64) -> Option<(U128, U128)> {
+    let bits: u64 = x.to_bits()
+    let exp: u64 = bits >> 52u64
+    let frac: u64 = bits & ((1u64 << 52u64) - 1u64)
+    let m: u64 = 0u64
+    let e: i64 = 0i64
+    if exp == 0u64 {
+        m = frac
+        e = -1074i64
+    } else {
+        m = frac | (1u64 << 52u64)
+        e = exp.to_i64() - 1075i64
+    }
+    if m == 0u64 {
+        return .Some((u128_zero(), u128_one()))
+    }
+    if e >= 0i64 {
+        if e > 75i64 {
+            return .None
+        }
+        return .Some((u128_shl_u64(m, e.to_u64()), u128_one()))
+    }
+    let abs_e: u64 = (-e).to_u64()
+    let tz: u64 = std.u64.trailing_zeros(m)
+    let shift: u64 = if tz < abs_e { tz } else { abs_e }
+    let k: u64 = abs_e - shift
+    if k > 127u64 {
+        return .None
+    }
+    let num: u64 = m >> shift
+    let den: U128 = u128_shl_u64(1u64, k)
+    .Some((U128 { hi: 0u64, lo: num }, den))
+}
