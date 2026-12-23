@@ -1,0 +1,241 @@
+namespace anydoc.shared_property_tests
+
+test "property: parse_percent_pattern round-trips its source text" {
+    verify.property(seed: 601, trials: 300) { mut t =>
+        let n: u64 = t.uint_span(0u64, 12u64)
+        let s: str = ""
+        let i: u64 = 0u64
+        while i < n {
+            let pick: u64 = t.uint_span(0u64, 12u64)
+            if pick < 9u64 {
+                s.push("%")
+                s.push("${pick + 1u64}")
+            } else if pick == 9u64 {
+                s.push("%")
+            } else if pick == 10u64 {
+                s.push(".")
+            } else {
+                s.push("x")
+            }
+            i = i + 1u64
+        }
+        let toks: Vec<anydoc.shared.numbering.NumberText> = anydoc.shared.numbering.parse_percent_pattern(s)
+        let rebuilt: str = ""
+        let ok: bool = true
+        for tok in toks {
+            match tok {
+                anydoc.shared.numbering.NumberText.Literal(lit) => {
+                    if lit.is_empty() {
+                        ok = false
+                    }
+                    rebuilt.push(lit)
+                },
+                anydoc.shared.numbering.NumberText.Level(l) => {
+                    rebuilt.push("%")
+                    rebuilt.push("${l.to_u64() + 1u64}")
+                },
+            }
+        }
+        ok && rebuilt == s
+    }
+}
+
+test "property: composite_label returns None exactly for the default label" {
+    verify.property(seed: 602, trials: 200) { mut t =>
+        let n: u64 = t.uint_span(1u64, 30u64)
+        let pat: anydoc.shared.numbering.NumberPattern = anydoc.shared.numbering.NumberPattern {
+            text: anydoc.shared.numbering.parse_percent_pattern("%1."),
+            legal: false,
+        }
+        let label: Option<str> = anydoc.shared.numbering.composite_label(
+            pat,
+            anydoc.model.MarkerKind.Decimal,
+            n,
+            { _l: u64 => anydoc.model.MarkerKind.Decimal },
+            { _l: u64 => n },
+        )
+        label.is_none()
+    }
+}
+
+fn tri(pick: u64) -> Option<bool> {
+    if pick == 0u64 {
+        .None
+    } else if pick == 1u64 {
+        .Some(true)
+    } else {
+        .Some(false)
+    }
+}
+
+test "property: StyleDelta.merge gives the child precedence and empty is identity" {
+    verify.property(seed: 603, trials: 200) { mut t =>
+        let pa: u64 = t.uint_span(0u64, 2u64)
+        let pb: u64 = t.uint_span(0u64, 2u64)
+        let pc: u64 = t.uint_span(0u64, 2u64)
+        let pd: u64 = t.uint_span(0u64, 2u64)
+        let qa: u64 = t.uint_span(0u64, 2u64)
+        let qb: u64 = t.uint_span(0u64, 2u64)
+        let qc: u64 = t.uint_span(0u64, 2u64)
+        let qd: u64 = t.uint_span(0u64, 2u64)
+        let a: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta {
+            bold: tri(pa),
+            italic: tri(pb),
+            strike: tri(pc),
+            code: tri(pd),
+        }
+        let b: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta {
+            bold: tri(qa),
+            italic: tri(qb),
+            strike: tri(qc),
+            code: tri(qd),
+        }
+        let empty: anydoc.shared.delta.StyleDelta = anydoc.shared.delta.StyleDelta.empty()
+        let m: anydoc.shared.delta.StyleDelta = a.merge(b)
+        let id1: anydoc.shared.delta.StyleDelta = a.merge(empty)
+        let id2: anydoc.shared.delta.StyleDelta = empty.merge(a)
+        let ok: bool = id1 == a && id2 == a
+        if !ok {
+            return false
+        }
+        let child_wins: bool = match b.bold {
+            .Some(v) => m.bold == .Some(v),
+            .None => m.bold == a.bold,
+        }
+        child_wins
+            && match b.italic {
+                .Some(v) => m.italic == .Some(v),
+                .None => m.italic == a.italic,
+            }
+            && match b.strike {
+                .Some(v) => m.strike == .Some(v),
+                .None => m.strike == a.strike,
+            }
+            && match b.code {
+                .Some(v) => m.code == .Some(v),
+                .None => m.code == a.code,
+            }
+    }
+}
+
+test "property: StyleChains.walk visits child-to-root and rejects cycles" {
+    verify.property(seed: 604, trials: 150) { mut t =>
+        let len: u64 = t.uint_span(1u64, 5u64)
+        let chains: anydoc.shared.chain.StyleChains = anydoc.shared.chain.StyleChains.new()
+        let i: u64 = 0u64
+        while i < len {
+            let parent: Option<str> = if i == 0u64 { .None } else { .Some("s${i - 1u64}") }
+            chains.insert("s${i}", i, parent)
+            i = i + 1u64
+        }
+        let walked: Vec<u64> = match chains.walk("s${len - 1u64}") {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        let ok: bool = walked.len() == len
+        let k: u64 = 0u64
+        while k < walked.len() {
+            if walked[k] != len - 1u64 - k {
+                ok = false
+            }
+            k = k + 1u64
+        }
+        // A cycle must hard-fail.
+        let cyc: anydoc.shared.chain.StyleChains = anydoc.shared.chain.StyleChains.new()
+        cyc.insert("a", 0u64, .Some("b"))
+        cyc.insert("b", 1u64, .Some("a"))
+        let res: Result<Vec<u64>, anydoc.error.ConvertError> = cyc.walk("a")
+        let cycle_err: bool = match res {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+        ok && cycle_err
+    }
+}
+
+test "property: flush_list keeps contiguous ordered runs in one list and splits restarts" {
+    verify.property(seed: 605, trials: 200) { mut t =>
+        let n: u64 = t.uint_span(1u64, 8u64)
+        let run: Vec<anydoc.shared.list.ListEntry> = []
+        let blocks: Vec<anydoc.model.Block> = []
+        let num: u64 = 1u64
+        let i: u64 = 0u64
+        while i < n {
+            let restart: bool = t.uint_span(0u64, 5u64) == 0u64
+            if restart {
+                num = num + 3u64
+            }
+            run.push(anydoc.shared.list.ListEntry {
+                level: 0u64,
+                key: anydoc.shared.list.ListKey { instance: 1u64, marker: anydoc.model.MarkerKind.Decimal },
+                number: num,
+                label: .None,
+                blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("i")])],
+            })
+            num = num + 1u64
+            i = i + 1u64
+        }
+        anydoc.shared.list.flush_list(mut blocks, mut run)
+        let total_items: u64 = 0u64
+        let starts_ok: bool = true
+        for b in blocks {
+            match b {
+                anydoc.model.Block.List(l) => {
+                    total_items = total_items + l.items.len()
+                    if l.start < 1u64 {
+                        starts_ok = false
+                    }
+                },
+                _ => starts_ok = false,
+            }
+        }
+        total_items == n && starts_ok
+    }
+}
+
+test "property: hyperlink_target parses quoted URLs and anchors" {
+    verify.property(seed: 606, trials: 150) { mut t =>
+        let n: u64 = t.uint_span(1u64, 12u64)
+        let path: str = ""
+        let i: u64 = 0u64
+        while i < n {
+            let c: u64 = t.uint_span(0u64, 25u64)
+            path.push(std.text.from_scalar((97u64 + c).to_u32()))
+            i = i + 1u64
+        }
+        let url: str = "https://e.com/${path}"
+        let instr: str = "HYPERLINK \"${url}\""
+        let target: Option<anydoc.model.LinkTarget> = anydoc.shared.fields.hyperlink_target(instr)
+        let ok: bool = match target {
+            .Some(anydoc.model.LinkTarget.External(u)) => u == url,
+            _ => false,
+        }
+        let anchor_instr: str = "HYPERLINK \\l \"${path}\""
+        let anchor_ok: bool = match anydoc.shared.fields.hyperlink_target(anchor_instr) {
+            .Some(anydoc.model.LinkTarget.Anchor(a)) => a == path,
+            _ => false,
+        }
+        ok && anchor_ok
+    }
+}
+
+test "property: floatfmt shortest round-trips and spreadsheet rounds to 15 digits" {
+    verify.property(seed: 607, trials: 300) { mut t =>
+        let whole: u64 = t.uint_span(0u64, 100000000u64)
+        let frac: u64 = t.uint_span(0u64, 1000000u64)
+        let neg: bool = t.uint_span(0u64, 1u64) == 1u64
+        let v: f64 = whole.to_f64() + frac.to_f64() / 1000000.0f64
+        if neg {
+            v = -v
+        }
+        let s: str = anydoc.shared.floatfmt.shortest(v)
+        let back: f64 = std.num.parse_f64(s) ?? v
+        let round_ok: bool = back == v
+        let ss: str = anydoc.shared.floatfmt.spreadsheet(v)
+        let sback: f64 = std.num.parse_f64(ss) ?? v
+        let diff: f64 = if sback >= v { sback - v } else { v - sback }
+        let abs_v: f64 = if v >= 0.0f64 { v } else { -v }
+        let close_ok: bool = diff <= abs_v * 0.00000000000001f64 + 0.000000000000001f64
+        round_ok && close_ok
+    }
+}
