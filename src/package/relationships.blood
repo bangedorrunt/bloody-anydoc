@@ -35,7 +35,7 @@ pub fn Relationships.get(rels: Relationships, id: str) -> Option<Relationship> {
 pub fn Relationships.entries(rels: Relationships) -> Vec<(str, Relationship)> {
     let out: Vec<(str, Relationship)> = []
     for (k, r) in rels.map.clone().into_entries() {
-        out.push((k, r))
+        out.push((k.clone(), r.clone()))
     }
     out
 }
