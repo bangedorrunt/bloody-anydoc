@@ -445,11 +445,11 @@ test "numfmt: a date section names only the parts it asks for" {
 test "numfmt: the closest rational matches an exhaustive search" {
     let seed: u64 = 12345u64
     let iter: u64 = 0u64
-    while iter < 100u64 {
+    while iter < 2000u64 {
         seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
         let x: f64 = (seed >> 11u64).to_f64() / 9007199254740992.0f64 * 10.0f64
         let places: u64 = 1u64
-        while places <= 3u64 {
+        while places <= 4u64 {
             let max_den: u64 = pow10(places) - 1u64
             let (n, d) = anydoc.formats.sheet.numfmt.closest_rational(x, max_den)
             let (bn, bd) = brute_fraction(x, max_den)

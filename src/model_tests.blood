@@ -294,3 +294,22 @@ test "model: table from_rows and single cell" {
     assert !anydoc.model.Cell { blocks: [], col_span: 1u32, row_span: 1u32 }.is_empty() == false
     assert anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("  ")]).is_empty()
 }
+
+test "model: accumulated spans hit the expansion budget" {
+    let b: anydoc.model.GridBuilder = anydoc.model.GridBuilder.new()
+    b.expansion = anydoc.package.limits.MAX_EXPANSION - 10u64
+    b.next_row()
+    let ok: Result<(), anydoc.error.ConvertError> = b.place(anydoc.model.Cell.spanning([], 3u32, 3u32))
+    match ok {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let res: Result<(), anydoc.error.ConvertError> = b.place(anydoc.model.Cell.spanning([], 2u32, 2u32))
+    match res {
+        .Err(e) => match e {
+            anydoc.error.ConvertError.ResourceLimit { limit, .. } => assert limit == "max_expansion",
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}

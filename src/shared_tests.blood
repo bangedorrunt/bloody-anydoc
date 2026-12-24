@@ -419,3 +419,367 @@ test "to_markdown: missing file reports the OS error" {
         }
     }
 }
+
+test "blockstyle: producer style names map to containers" {
+    for name in ["Quote", "Intense Quote", "Block Text", "Quotations", "QUOTATIONS"] {
+        match anydoc.shared.blockstyle.from_style_name(name) {
+            .Some(k) => assert k == anydoc.shared.blockstyle.BlockStyle.Quote,
+            .None => assert false,
+        }
+    }
+    for name in ["HTML Preformatted", "Source Code", "Preformatted Text", "Preformatted_20_Text"] {
+        match anydoc.shared.blockstyle.from_style_name(name) {
+            .Some(k) => assert k == anydoc.shared.blockstyle.BlockStyle.Code,
+            .None => assert false,
+        }
+    }
+    for name in ["Normal", "Body Text", "heading 1", ""] {
+        match anydoc.shared.blockstyle.from_style_name(name) {
+            .Some(_) => assert false,
+            .None => {},
+        }
+    }
+}
+
+test "blockstyle: consecutive paragraphs fold into one container" {
+    let out: Vec<anydoc.model.Block> = []
+    let run: anydoc.shared.blockstyle.StyledRun = anydoc.shared.blockstyle.StyledRun.new()
+    run.push(anydoc.shared.blockstyle.BlockStyle.Code, [anydoc.model.Inline.plain("fn main() {")], mut out)
+    run.push(anydoc.shared.blockstyle.BlockStyle.Code, [anydoc.model.Inline.plain("}")], mut out)
+    run.push(anydoc.shared.blockstyle.BlockStyle.Quote, [anydoc.model.Inline.plain("first")], mut out)
+    run.push(anydoc.shared.blockstyle.BlockStyle.Quote, [anydoc.model.Inline.plain("second")], mut out)
+    run.flush(mut out)
+    assert out.len() == 2u64
+    match out[0] {
+        anydoc.model.Block.CodeBlock { text, .. } => assert text == "fn main() {\n}",
+        _ => assert false,
+    }
+    match out[1] {
+        anydoc.model.Block.BlockQuote(inner) => assert inner.len() == 2u64,
+        _ => assert false,
+    }
+}
+
+test "blockstyle: blank paragraphs around a code run are dropped" {
+    let out: Vec<anydoc.model.Block> = []
+    let run: anydoc.shared.blockstyle.StyledRun = anydoc.shared.blockstyle.StyledRun.new()
+    run.push(anydoc.shared.blockstyle.BlockStyle.Code, [anydoc.model.Inline.plain("")], mut out)
+    run.push(anydoc.shared.blockstyle.BlockStyle.Code, [anydoc.model.Inline.plain("a")], mut out)
+    run.push(anydoc.shared.blockstyle.BlockStyle.Code, [anydoc.model.Inline.plain("")], mut out)
+    run.push(anydoc.shared.blockstyle.BlockStyle.Code, [anydoc.model.Inline.plain("b")], mut out)
+    run.push(anydoc.shared.blockstyle.BlockStyle.Code, [anydoc.model.Inline.plain("")], mut out)
+    run.flush(mut out)
+    assert out.len() == 1u64
+    match out[0] {
+        anydoc.model.Block.CodeBlock { text, .. } => assert text == "a\n\nb",
+        _ => assert false,
+    }
+}
+
+test "chain: deep chain walks to root" {
+    let chains: anydoc.shared.chain.StyleChains = anydoc.shared.chain.StyleChains.new()
+    let i: u64 = 0u64
+    while i < 30u64 {
+        let def: u64 = if i == 0u64 { 1u64 } else { 0u64 }
+        let parent: Option<str> = if i == 0u64 { .None } else { .Some("s${i - 1u64}") }
+        chains.insert("s${i}", def, parent)
+        i = i + 1u64
+    }
+    let hit: Vec<u64> = chains.walk("s29")?
+    assert hit.len() == 30u64
+    assert hit[29] == 1u64
+}
+
+test "chain: child setting wins over parent" {
+    let chains: anydoc.shared.chain.StyleChains = anydoc.shared.chain.StyleChains.new()
+    chains.insert("base", 1u64, .None)
+    chains.insert("kid", 2u64, .Some("base"))
+    let hit: Vec<u64> = chains.walk("kid")?
+    assert hit.len() == 2u64
+    assert hit[0] == 2u64
+    assert hit[1] == 1u64
+}
+
+test "chain: cycle is hard error" {
+    let chains: anydoc.shared.chain.StyleChains = anydoc.shared.chain.StyleChains.new()
+    chains.insert("a", 0u64, .Some("b"))
+    chains.insert("b", 0u64, .Some("a"))
+    let res: Result<Vec<u64>, anydoc.error.ConvertError> = chains.walk("a")
+    match res {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+}
+
+test "chain: dangling parent ends the walk" {
+    let chains: anydoc.shared.chain.StyleChains = anydoc.shared.chain.StyleChains.new()
+    chains.insert("kid", 1u64, .Some("ghost"))
+    let hit: Vec<u64> = chains.walk("kid")?
+    assert hit.len() == 1u64
+    assert hit[0] == 1u64
+}
+
+test "chain: visits every definition when probe never hits" {
+    let chains: anydoc.shared.chain.StyleChains = anydoc.shared.chain.StyleChains.new()
+    chains.insert("base", 2u64, .None)
+    chains.insert("kid", 1u64, .Some("base"))
+    let hit: Vec<u64> = chains.walk("kid")?
+    assert hit.len() == 2u64
+    assert hit[0] == 1u64
+    assert hit[1] == 2u64
+}
+
+priv fn expect_external(instr: str, want: str) {
+    match anydoc.shared.fields.hyperlink_target(instr) {
+        .Some(t) => match t {
+            anydoc.model.LinkTarget.External(u) => assert u == want,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+priv fn expect_anchor(instr: str, want: str) {
+    match anydoc.shared.fields.hyperlink_target(instr) {
+        .Some(t) => match t {
+            anydoc.model.LinkTarget.Anchor(u) => assert u == want,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+priv fn expect_relative(instr: str, want: str) {
+    match anydoc.shared.fields.hyperlink_target(instr) {
+        .Some(t) => match t {
+            anydoc.model.LinkTarget.Relative(u) => assert u == want,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "fields: quoted url" {
+    expect_external(" HYPERLINK \"https://e.com/a b\" ", "https://e.com/a b")
+}
+
+test "fields: case insensitive keyword" {
+    expect_external("hyperlink \"https://e.com\"", "https://e.com")
+}
+
+test "fields: anchor only" {
+    expect_anchor("HYPERLINK \\l \"sec2\"", "sec2")
+}
+
+test "fields: url plus anchor" {
+    expect_external("HYPERLINK \"https://e.com/p\" \\l \"frag\"", "https://e.com/p#frag")
+}
+
+test "fields: switch with argument not mistaken for url" {
+    expect_external("HYPERLINK \\o \"tooltip text\" \"https://e.com\"", "https://e.com")
+}
+
+test "fields: escaped quotes in target" {
+    expect_external("HYPERLINK \"https://e.com/\\\"q\\\"\"", "https://e.com/\"q\"")
+}
+
+test "fields: relative target" {
+    expect_relative("HYPERLINK \"docs/readme.docx\"", "docs/readme.docx")
+}
+
+test "fields: argless switch does not swallow following switch" {
+    expect_external("HYPERLINK \"https://e.com/p\" \\o \\l \"frag\"", "https://e.com/p#frag")
+}
+
+test "fields: non hyperlink fields ignored" {
+    match anydoc.shared.fields.hyperlink_target("PAGEREF _Toc123 \\h") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+priv fn omml(body: str) -> str fails { anydoc.error.ConvertError } {
+    let xml: str = "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">${body}</m:oMath>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let id: u64 = dom.child_elems(0u64)[0]
+    anydoc.shared.math.omml.omath_to_tex(dom, id)
+}
+
+test "omml: structures map to latex commands" {
+    let tex: str = omml("<m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup><m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e><m:r><m:t>y</m:t></m:r></m:e></m:rad><m:nary><m:naryPr><m:chr m:val=\"∑\"/><m:limLoc m:val=\"undOvr\"/></m:naryPr><m:sub><m:r><m:t>i=1</m:t></m:r></m:sub><m:sup><m:r><m:t>n</m:t></m:r></m:sup><m:e><m:r><m:t>i</m:t></m:r></m:e></m:nary><m:d><m:dPr><m:begChr m:val=\"⟨\"/><m:endChr m:val=\"⟩\"/></m:dPr><m:e><m:r><m:t>α</m:t></m:r></m:e></m:d><m:func><m:fName><m:r><m:rPr><m:sty m:val=\"p\"/></m:rPr><m:t>sin</m:t></m:r></m:fName><m:e><m:r><m:t>θ</m:t></m:r></m:e></m:func>")?
+    assert tex == "\\frac{a}{b}x^{2}\\sqrt{y}\\sum_{i=1}^{n}{i}\\left\\langle\\alpha\\right\\rangle\\sin{\\theta}"
+}
+
+test "omml: normal text and styled alphanumerics" {
+    let tex: str = omml("<m:r><m:rPr><m:nor/></m:rPr><m:t>for all </m:t></m:r><m:r><m:t>𝐱 ∈ ℝ</m:t></m:r>")?
+    assert tex == "\\text{for all }\\mathbf{x} \\in \\mathbb{R}"
+}
+
+test "omml: rtf shaped tree reads values from text" {
+    let tex: str = omml("<m:f><m:fPr><m:type>lin</m:type></m:fPr><m:num><m:r>a</m:r></m:num><m:den><m:r><m:sty>0</m:sty>b</m:r></m:den></m:f>")?
+    assert tex == "{a}/{\\mathrm{b}}"
+}
+
+test "numbering: composite pattern renders parent values" {
+    let pattern: anydoc.shared.numbering.NumberPattern = anydoc.shared.numbering.NumberPattern {
+        text: anydoc.shared.numbering.parse_percent_pattern("%1-%2)"),
+        legal: false,
+    }
+    let label: Option<str> = anydoc.shared.numbering.composite_label(
+        pattern,
+        anydoc.model.MarkerKind.LowerAlpha,
+        5u64,
+        { l: u64 => if l == 0u64 { anydoc.model.MarkerKind.Decimal } else { anydoc.model.MarkerKind.LowerAlpha } },
+        { l: u64 => if l == 0u64 { 2u64 } else { 5u64 } },
+    )
+    match label {
+        .Some(s) => assert s == "2-e)",
+        .None => assert false,
+    }
+}
+
+test "numbering: legal numbering forces decimal references" {
+    let pattern: anydoc.shared.numbering.NumberPattern = anydoc.shared.numbering.NumberPattern {
+        text: anydoc.shared.numbering.parse_percent_pattern("%1.%2"),
+        legal: true,
+    }
+    let label: Option<str> = anydoc.shared.numbering.composite_label(
+        pattern,
+        anydoc.model.MarkerKind.LowerRoman,
+        4u64,
+        { _l: u64 => anydoc.model.MarkerKind.LowerRoman },
+        { l: u64 => if l == 0u64 { 2u64 } else { 4u64 } },
+    )
+    match label {
+        .Some(s) => assert s == "2.4",
+        .None => assert false,
+    }
+}
+
+test "assets: repeated references cannot trip the cap" {
+    let sink: anydoc.shared.assets.AssetSink = anydoc.shared.assets.AssetSink.new()
+    sink.total = anydoc.package.limits.MAX_ASSET_TOTAL_BYTES - 10u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let res: Result<anydoc.model.AssetId, anydoc.error.ConvertError> = sink.add("image/png", "media/big.png", [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        match res {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        i = i + 1u64
+    }
+    assert sink.assets.len() == 1u64
+    assert sink.total == anydoc.package.limits.MAX_ASSET_TOTAL_BYTES - 2u64
+}
+
+priv fn list_entry(level: u64, instance: u64, marker: anydoc.model.MarkerKind, number: u64, text: str) -> anydoc.shared.list.ListEntry {
+    anydoc.shared.list.ListEntry {
+        level,
+        key: anydoc.shared.list.ListKey { instance, marker },
+        number,
+        label: .None,
+        blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain(text)])],
+    }
+}
+
+test "list: contiguous numbers stay one list" {
+    let run: Vec<anydoc.shared.list.ListEntry> = [
+        list_entry(0u64, 1u64, anydoc.model.MarkerKind.Decimal, 1u64, "a"),
+        list_entry(0u64, 1u64, anydoc.model.MarkerKind.Decimal, 2u64, "b"),
+    ]
+    let blocks: Vec<anydoc.model.Block> = []
+    anydoc.shared.list.flush_list(mut blocks, mut run)
+    assert blocks.len() == 1u64
+    match blocks[0] {
+        anydoc.model.Block.List(l) => {
+            assert l.marker.ordered()
+            assert l.start == 1u64
+            assert l.items.len() == 2u64
+        },
+        _ => assert false,
+    }
+}
+
+test "list: restart splits with new start" {
+    let run: Vec<anydoc.shared.list.ListEntry> = [
+        list_entry(0u64, 1u64, anydoc.model.MarkerKind.Decimal, 1u64, "a"),
+        list_entry(0u64, 1u64, anydoc.model.MarkerKind.Decimal, 10u64, "restarted"),
+    ]
+    let blocks: Vec<anydoc.model.Block> = []
+    anydoc.shared.list.flush_list(mut blocks, mut run)
+    assert blocks.len() == 2u64
+    match blocks[1] {
+        anydoc.model.Block.List(l) => assert l.start == 10u64,
+        _ => assert false,
+    }
+}
+
+test "list: distinct instances split" {
+    let run: Vec<anydoc.shared.list.ListEntry> = [
+        list_entry(0u64, 1u64, anydoc.model.MarkerKind.Decimal, 1u64, "a"),
+        list_entry(0u64, 2u64, anydoc.model.MarkerKind.Decimal, 1u64, "b"),
+    ]
+    let blocks: Vec<anydoc.model.Block> = []
+    anydoc.shared.list.flush_list(mut blocks, mut run)
+    assert blocks.len() == 2u64
+}
+
+test "list: marker change splits" {
+    let run: Vec<anydoc.shared.list.ListEntry> = [
+        list_entry(0u64, 1u64, anydoc.model.MarkerKind.Decimal, 1u64, "a"),
+        list_entry(0u64, 1u64, anydoc.model.MarkerKind.Bullet, 0u64, "b"),
+    ]
+    let blocks: Vec<anydoc.model.Block> = []
+    anydoc.shared.list.flush_list(mut blocks, mut run)
+    assert blocks.len() == 2u64
+    match blocks[1] {
+        anydoc.model.Block.List(l) => assert !l.marker.ordered(),
+        _ => assert false,
+    }
+}
+
+test "list: nesting preserved" {
+    let run: Vec<anydoc.shared.list.ListEntry> = [
+        list_entry(0u64, 1u64, anydoc.model.MarkerKind.Decimal, 1u64, "outer"),
+        list_entry(1u64, 1u64, anydoc.model.MarkerKind.LowerRoman, 1u64, "inner"),
+        list_entry(0u64, 1u64, anydoc.model.MarkerKind.Decimal, 2u64, "outer2"),
+    ]
+    let blocks: Vec<anydoc.model.Block> = []
+    anydoc.shared.list.flush_list(mut blocks, mut run)
+    assert blocks.len() == 1u64
+    match blocks[0] {
+        anydoc.model.Block.List(l) => {
+            assert l.items.len() == 2u64
+            let inner: Vec<anydoc.model.Block> = l.items[0].blocks.clone()
+            match inner[inner.len() - 1u64] {
+                anydoc.model.Block.List(sub) => assert sub.marker.ordered(),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn kind_is(v: str, want: anydoc.shared.header.Kind) -> bool {
+    match anydoc.shared.header.classify(v) {
+        .Some(k) => k == want,
+        .None => false,
+    }
+}
+
+test "header: value kinds classify" {
+    assert kind_is("1,234.56", anydoc.shared.header.Kind.Number)
+    assert kind_is("-1.5e3", anydoc.shared.header.Kind.Number)
+    assert kind_is("15.5%", anydoc.shared.header.Kind.Number)
+    assert kind_is("-0-", anydoc.shared.header.Kind.Text)
+    assert kind_is("NaN", anydoc.shared.header.Kind.Text)
+    assert kind_is("2026-03-15", anydoc.shared.header.Kind.Date)
+    assert kind_is("15/03/2026 09:04", anydoc.shared.header.Kind.Date)
+    assert kind_is("2026-03-15T09:04:54.123Z", anydoc.shared.header.Kind.Date)
+    assert kind_is("26:30:15", anydoc.shared.header.Kind.Date)
+    assert kind_is("yes", anydoc.shared.header.Kind.Bool)
+    match anydoc.shared.header.classify("  ") {
+        .None => {},
+        .Some(_) => assert false,
+    }
+}

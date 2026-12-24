@@ -1,0 +1,78 @@
+namespace anydoc.robustness_tests
+
+// Port of reference/anydoc/tests/robustness.rs: every corpus fixture is
+// converted after deterministic byte mutations. Conversions may fail with
+// typed errors; they must never panic, trap, hang, or exhaust memory.
+
+struct Rng {
+    state: u64
+}
+
+fn Rng.next(mut r: Rng) -> u64 {
+    let x: u64 = r.state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    r.state = x
+    std.u64.wrapping_mul(x, 0x2545F4914F6CDD1Du64)
+}
+
+test "robustness: mutated fixtures never panic" {
+    provide { std.sys.SystemFs } {
+        let root: str = "reference/anydoc/tests/fixtures"
+        let entries: Vec<std.fs_ops.WalkEntry> = std.fs_ops.walk_dir(root)?
+        let files: Vec<str> = []
+        for e in entries {
+            if !e.is_dir {
+                files.push(e.path.clone())
+            }
+        }
+        let i: u64 = 1u64
+        while i < files.len() {
+            let j: u64 = i
+            while j > 0u64 && files[j - 1u64] > files[j] {
+                let tmp: str = files[j - 1u64].clone()
+                files[j - 1u64] = files[j].clone()
+                files[j] = tmp
+                j = j - 1u64
+            }
+            i = i + 1u64
+        }
+        let rng: Rng = Rng { state: 0x5EED123456789ABCu64 }
+        let converted: u64 = 0u64
+        for path in files {
+            if path.contains("/abuse/") {
+                continue
+            }
+            let fmt: anydoc.Format = match anydoc.Format.from_path(path) {
+                .Some(f) => f,
+                .None => continue,
+            }
+            let original: Vec<u8> = std.sys.Fs.read(path)?
+            if original.is_empty() {
+                continue
+            }
+            let k: u64 = 0u64
+            while k < 25u64 {
+                let bytes: Vec<u8> = original.clone()
+                let burst: u64 = 1u64 + (rng.next() % 8u64)
+                let b: u64 = 0u64
+                while b < burst {
+                    let pos: u64 = rng.next() % bytes.len()
+                    bytes[pos] = (rng.next() & 0xFFu64).to_u8()
+                    b = b + 1u64
+                }
+                if rng.next() % 4u64 == 0u64 {
+                    let cut: u64 = rng.next() % bytes.len()
+                    let keep: u64 = if cut > 1u64 { cut } else { 1u64 }
+                    bytes.truncate(keep)
+                }
+                let _ = anydoc.to_markdown_bytes(move bytes, .Some(fmt))
+                converted = converted + 1u64
+                k = k + 1u64
+            }
+        }
+        let _ = dbg(converted)
+        assert converted > 0u64
+    }
+}

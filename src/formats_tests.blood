@@ -420,3 +420,149 @@ test "detect: manifest root entry without media type falls through" {
     ])?
     assert anydoc.Format.from_bytes(pkg2) == .Some(anydoc.Format.Epub)
 }
+
+priv fn hdr_is_number(s: str) -> bool {
+    try {
+        let _ = std.num.parse_f64(s)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn hdr_xlsx(header: [str; 3], body: [[str; 3]; 3]) -> Vec<u8> fails { zip.Error } {
+    let sml: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    let rns: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let data: str = ""
+    let rows: [[str; 3]; 4] = [header.clone(), body[0].clone(), body[1].clone(), body[2].clone()]
+    let r: u64 = 0u64
+    while r < 4u64 {
+        data.push("<row r=\"${r + 1u64}\">")
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let col: str = if c == 0u64 { "A" } else if c == 1u64 { "B" } else { "C" }
+            let at: str = "${col}${r + 1u64}"
+            let value: str = rows[r][c].clone()
+            if hdr_is_number(value) {
+                data.push("<c r=\"${at}\"><v>${value}</v></c>")
+            } else {
+                data.push("<c r=\"${at}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">${value}</t></is></c>")
+            }
+            c = c + 1u64
+        }
+        data.push("</row>")
+        r = r + 1u64
+    }
+    let workbook: str = "<?xml version=\"1.0\"?><workbook xmlns=\"${sml}\" xmlns:r=\"${rns}\"><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+    let rels: str = "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"${rns}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+    let sheet: str = "<?xml version=\"1.0\"?><worksheet xmlns=\"${sml}\"><sheetData>${data}</sheetData></worksheet>"
+    zip_of([
+        ("xl/workbook.xml", std.bytes.of_str(workbook)),
+        ("xl/_rels/workbook.xml.rels", std.bytes.of_str(rels)),
+        ("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet)),
+    ])?
+}
+
+priv fn hdr_ods(header: [str; 3], body: [[str; 3]; 3]) -> Vec<u8> fails { zip.Error } {
+    let data: str = ""
+    let rows: [[str; 3]; 4] = [header.clone(), body[0].clone(), body[1].clone(), body[2].clone()]
+    let r: u64 = 0u64
+    while r < 4u64 {
+        data.push("<table:table-row>")
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let value: str = rows[r][c].clone()
+            if hdr_is_number(value) {
+                data.push("<table:table-cell office:value-type=\"float\" office:value=\"${value}\"><text:p>${value}</text:p></table:table-cell>")
+            } else {
+                data.push("<table:table-cell office:value-type=\"string\"><text:p>${value}</text:p></table:table-cell>")
+            }
+            c = c + 1u64
+        }
+        data.push("</table:table-row>")
+        r = r + 1u64
+    }
+    let content: str = "<?xml version=\"1.0\"?><office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\"><office:body><office:spreadsheet><table:table table:name=\"S\">${data}</table:table></office:spreadsheet></office:body></office:document-content>"
+    zip_of([
+        ("mimetype", std.bytes.of_str("application/vnd.oasis.opendocument.spreadsheet")),
+        ("content.xml", std.bytes.of_str(content)),
+    ])?
+}
+
+priv fn hdr_check(fmt: str, name: str, header: [str; 3], md: str, mut failures: Vec<str>) {
+    let expected: str = "| ${header[0]} | ${header[1]} | ${header[2]} |"
+    let lines: Vec<str> = md.lines()
+    let table_lines: u64 = 0u64
+    for l in lines {
+        if l.starts_with("|") {
+            table_lines = table_lines + 1u64
+        }
+    }
+    if lines[0] != expected || table_lines != 5u64 {
+        failures.push("${fmt} ${name}: expected ${expected} with 5 table lines, got ${lines[0]} with ${table_lines}")
+    }
+}
+
+test "header collision: csv, xlsx and ods keep the header for all 8 cases" {
+    let header: [str; 3] = ["city", "region", "pop"]
+    let cases: [(str, [str; 3], [[str; 3]; 3]); 8] = [
+        ("collision in col A", header.clone(), [["Paris", "north", "100"], ["city", "south", "200"], ["Nice", "east", "300"]]),
+        ("collision in col B", header.clone(), [["Paris", "north", "100"], ["Lyon", "region", "200"], ["Nice", "east", "300"]]),
+        ("upper case", header.clone(), [["Paris", "north", "100"], ["Lyon", "REGION", "200"], ["Nice", "east", "300"]]),
+        ("mixed case", header.clone(), [["Paris", "north", "100"], ["Lyon", "ReGiOn", "200"], ["Nice", "east", "300"]]),
+        ("padded", header.clone(), [["Paris", "north", "100"], ["Lyon", "  region  ", "200"], ["Nice", "east", "300"]]),
+        ("collision on the first data row", header.clone(), [["Paris", "region", "100"], ["Lyon", "south", "200"], ["Nice", "east", "300"]]),
+        ("Status column containing status", ["city", "Status", "pop"], [["Paris", "active", "100"], ["Lyon", "status", "200"], ["Nice", "closed", "300"]]),
+        ("no collision", header.clone(), [["Paris", "north", "100"], ["Lyon", "south", "200"], ["Nice", "east", "300"]]),
+    ]
+    let failures: Vec<str> = []
+    for (name, hdr, body) in cases {
+        let csv_text: str = "${hdr[0]},${hdr[1]},${hdr[2]}\n"
+        let r: u64 = 0u64
+        while r < 3u64 {
+            csv_text.push("${body[r][0]},${body[r][1]},${body[r][2]}\n")
+            r = r + 1u64
+        }
+        let md_csv: str = anydoc.to_markdown_bytes(std.bytes.of_str(csv_text), .Some(anydoc.Format.Csv))?
+        hdr_check("csv", name.clone(), hdr.clone(), md_csv, mut failures)
+        let md_xlsx: str = anydoc.to_markdown_bytes(hdr_xlsx(hdr.clone(), body.clone())?, .Some(anydoc.Format.Excel))?
+        hdr_check("xlsx", name.clone(), hdr.clone(), md_xlsx, mut failures)
+        let md_ods: str = anydoc.to_markdown_bytes(hdr_ods(hdr.clone(), body.clone())?, .Some(anydoc.Format.Ods))?
+        hdr_check("ods", name.clone(), hdr.clone(), md_ods, mut failures)
+    }
+    if !failures.is_empty() {
+        let all: str = ""
+        for f in failures {
+            all.push(f)
+            all.push("\n")
+        }
+        let _ = dbg(all.clone())
+        assert false
+    }
+}
+
+test "abuse: all eight fixtures hard fail with ResourceLimit" {
+    provide { std.sys.SystemFs } {
+        let cases: [str; 8] = [
+            "deepnest--errors.ppt",
+            "deepxml--errors.docx",
+            "emptyrowrepeat--errors.ods",
+            "hugerepeat--errors.ods",
+            "hugespan--errors.ods",
+            "hugespan--errors.pptx",
+            "imagebomb--errors.docx",
+            "zipbomb--errors.docx",
+        ]
+        for name in cases {
+            let bytes: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/abuse/${name}")?
+            let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .None)
+            match res {
+                .Err(e) => match e {
+                    anydoc.error.ConvertError.ResourceLimit { .. } => {},
+                    _ => assert false,
+                },
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
