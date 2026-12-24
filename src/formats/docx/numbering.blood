@@ -216,7 +216,7 @@ fn resolve_abstract(
     let result: Result<Option<AbstractNum>, anydoc.error.ConvertError> = .Ok(.None)
     while true {
         if seen.contains(current) {
-            result = .Err(anydoc.error.malformed("numbering indirection cycle at abstract \"${current}\""))
+            result = .Err(anydoc.error.malformed("numbering indirection cycle at abstract ${anydoc.shared.text.debug_quote(current)}"))
             break
         }
         seen.push(current.clone())

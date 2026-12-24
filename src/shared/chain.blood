@@ -37,7 +37,7 @@ pub fn StyleChains.walk(c: StyleChains, id: str) -> Result<Vec<u64>, anydoc.erro
     let cursor: str = id.clone()
     while has_cursor {
         if !visited.insert(cursor.clone()) {
-            return .Err(anydoc.error.malformed("style inheritance cycle at \"${cursor}\""))
+            return .Err(anydoc.error.malformed("style inheritance cycle at ${anydoc.shared.text.debug_quote(cursor)}"))
         }
         let entry: ChainEntry = match c.map.lookup(cursor) {
             .Some(e) => e.clone(),

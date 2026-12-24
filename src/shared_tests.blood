@@ -381,3 +381,25 @@ test "list: max u64 numbering splits instead of overflowing" {
     anydoc.shared.list.flush_list(mut blocks, mut run)
     assert blocks.len() == 2u64
 }
+
+test "text: debug_quote matches Rust Debug escaping" {
+    assert anydoc.shared.text.debug_quote("A\"B") == "\"A\\\"B\""
+    assert anydoc.shared.text.debug_quote("paragraph\0A\u{7f}B") == "\"paragraph\\0A\\u{7f}B\""
+    assert anydoc.shared.text.debug_quote("\u{80}\u{85}\u{9f}") == "\"\\u{80}\\u{85}\\u{9f}\""
+    assert anydoc.shared.text.debug_quote("\u{a0}\u{ad}\u{200b}\u{2028}\u{feff}\u{3000}") == "\"\\u{a0}\\u{ad}\\u{200b}\\u{2028}\\u{feff}\\u{3000}\""
+    assert anydoc.shared.text.debug_quote("a\\b\n\r\t'") == "\"a\\\\b\\n\\r\\t'\""
+    assert anydoc.shared.text.debug_quote("中😀") == "\"中😀\""
+    assert anydoc.shared.text.debug_quote("e\u{301}") == "\"e\\u{301}\""
+    assert anydoc.shared.text.debug_quote("") == "\"\""
+}
+
+test "path: resolve errors quote the raw segment like Rust Debug" {
+    match anydoc.package.path.resolve("", "a\"b%2Fc") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message() == "malformed document: percent-encoded separator in package reference segment \"a\\\"b%2Fc\"",
+    }
+    match anydoc.package.path.resolve("", "%2E%2E") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message() == "malformed document: percent-encoded traversal in package reference segment \"%2E%2E\"",
+    }
+}

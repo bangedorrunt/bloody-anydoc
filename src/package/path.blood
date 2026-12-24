@@ -96,10 +96,10 @@ pub fn resolve(base_part: str, reference: str) -> Result<Target, anydoc.error.Co
         }
         let decoded: str = decode_component(raw)
         if decoded.contains("/") || decoded.contains("\\") {
-            return .Err(anydoc.error.malformed("percent-encoded separator in package reference segment ${raw}"))
+            return .Err(anydoc.error.malformed("percent-encoded separator in package reference segment ${anydoc.shared.text.debug_quote(raw)}"))
         }
         if decoded == "." || decoded == ".." {
-            return .Err(anydoc.error.malformed("percent-encoded traversal in package reference segment ${raw}"))
+            return .Err(anydoc.error.malformed("percent-encoded traversal in package reference segment ${anydoc.shared.text.debug_quote(raw)}"))
         }
         segments.push(decoded)
     }
