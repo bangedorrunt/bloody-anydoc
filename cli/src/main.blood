@@ -21,6 +21,14 @@ priv fn write_file(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails {
     }
 }
 
+priv fn millis_text(ms: f64) -> str {
+    if ms < 10.0f64 {
+        "${std.text.fmt_f64_fixed_ties_even(ms, 2u64)}ms"
+    } else {
+        "${std.text.fmt_f64_fixed_ties_even(ms, 0u64)}ms"
+    }
+}
+
 priv fn file_stem(path: str) -> str {
     let base_start: u64 = 0u64
     if path.contains("/") {
@@ -66,7 +74,7 @@ pub fn main() -> u8 {
             }
         }
         if first == "--help" || first == "-h" {
-            let help: str = "usage: anydoc <file> [-f <format>] [-o <output>] [--assets <dir>]\n\nConvert a document to GitHub-Flavored Markdown.\n\nOptions:\n  -f, --format <format>   force input format (doc, docx, odt, pdf, ppt, pptx, rtf, epub, xlsx, ods, odp, csv)\n  -o, --output <file>     write Markdown to a file instead of stdout\n  --assets <dir>          write embedded assets to a directory\n  -h, --help              show this help\n  -V, --version           show version\n"
+            let help: str = "usage: anydoc <file> [-f <format>] [-o <output>] [--assets <dir>]\n\nConvert a document to GitHub-Flavored Markdown.\n\nOptions:\n  -f, --format <format>   force input format (doc, docx, docm, odt, pdf, ppt, pps, pot, pptx, pptm, ppsx, ppsm, rtf, epub, xlsx, xlsm, xlsb, xls, ods, odp, csv)\n  -o, --output <file>     write Markdown to a file instead of stdout\n  --assets <dir>          write embedded assets to a directory\n  -h, --help              show this help\n  -V, --version           show version\n"
             let w: Result<(), std.sys.IoError> = try { .Ok(write_stdout(help)?) } catch { e => .Err(e) }
             match w {
                 .Ok(_) => return 0u8,
@@ -82,9 +90,7 @@ pub fn main() -> u8 {
             let a: str = args[i].clone()
             if a == "-o" || a == "--output" {
                 i = i + 1u64
-                if i < args.len() {
-                    output = .Some(args[i].clone())
-                }
+                output = if i < args.len() { .Some(args[i].clone()) } else { .None }
             } else if a == "-f" || a == "--format" {
                 i = i + 1u64
                 if i < args.len() {
@@ -98,9 +104,7 @@ pub fn main() -> u8 {
                 }
             } else if a == "--assets" {
                 i = i + 1u64
-                if i < args.len() {
-                    assets = .Some(args[i].clone())
-                }
+                assets = if i < args.len() { .Some(args[i].clone()) } else { .None }
             } else {
                 input = a
             }
@@ -111,8 +115,8 @@ pub fn main() -> u8 {
             return 1u8
         }
         let bytes: Vec<u8> = try { std.sys.Fs.read(input)? } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("error: io error: failed to read ${input}")
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: io error: ${anydoc.shared.io_error.os_error_text(kind)}")
                 return 1u8
             },
         }
@@ -131,17 +135,20 @@ pub fn main() -> u8 {
             },
         }
         let saved: Vec<u8> = if assets is .Some(_) { bytes.clone() } else { [] }
+        let timer: std.time.Timer = std.time.Timer.start()
         let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(move bytes, .Some(fmt))
         match res {
             .Ok(md) => {
+                let elapsed_ms: f64 = timer.elapsed_ns().to_f64() / 1000000.0f64
+                std.sys.Stdio.eprintln("converted ${input} in ${millis_text(elapsed_ms)}")
                 let write_ok: bool = true
                 match output {
                     .Some(out) => {
                         let w: Result<(), std.sys.IoError> = try { .Ok(write_file(out, std.bytes.of_str(md))?) } catch { e => .Err(e) }
                         match w {
                             .Ok(_) => {},
-                            .Err(_) => {
-                                std.sys.Stdio.eprintln("error: io error: failed to write ${out}")
+                            .Err(e) => {
+                                std.sys.Stdio.eprintln("error: io error: ${anydoc.shared.io_error.os_error_text(e.kind)}")
                                 write_ok = false
                             },
                         }
@@ -172,8 +179,8 @@ pub fn main() -> u8 {
                     let mk: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.make_dir_all(dir)?) } catch { e => .Err(e) }
                     match mk {
                         .Ok(_) => {},
-                        .Err(_) => {
-                            std.sys.Stdio.eprintln("error: io error: failed to create ${dir}")
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("error: io error: ${anydoc.shared.io_error.os_error_text(e.kind)}")
                             return 1u8
                         },
                     }
@@ -186,8 +193,8 @@ pub fn main() -> u8 {
                         let w: Result<(), std.sys.IoError> = try { .Ok(write_file(target, asset.bytes)?) } catch { e => .Err(e) }
                         match w {
                             .Ok(_) => {},
-                            .Err(_) => {
-                                std.sys.Stdio.eprintln("error: io error: failed to write ${target}")
+                            .Err(e) => {
+                                std.sys.Stdio.eprintln("error: io error: ${anydoc.shared.io_error.os_error_text(e.kind)}")
                                 return 1u8
                             },
                         }

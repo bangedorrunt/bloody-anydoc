@@ -1,0 +1,21 @@
+namespace anydoc.shared.io_error
+
+/// Format an I/O error like Rust's `std::io::Error` Display: the OS message
+/// followed by the errno in parentheses.
+pub fn os_error_text(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        std.sys.IoKind.NotFound => 2i32,
+        std.sys.IoKind.Denied => 13i32,
+        std.sys.IoKind.Exists => 17i32,
+        std.sys.IoKind.NotDir => 20i32,
+        std.sys.IoKind.IsDir => 21i32,
+        std.sys.IoKind.Invalid => 22i32,
+        std.sys.IoKind.BrokenPipe => 32i32,
+        std.sys.IoKind.WouldBlock => if std.os.macos() { 35i32 } else { 11i32 },
+        std.sys.IoKind.TimedOut => if std.os.macos() { 60i32 } else { 110i32 },
+        std.sys.IoKind.NotEmpty => if std.os.macos() { 66i32 } else { 39i32 },
+        std.sys.IoKind.Other { code } => code,
+        std.sys.IoKind.UnexpectedEof => return std.sys.IoKind.message(kind),
+    }
+    "${std.sys.IoKind.message(kind)} (os error ${code})"
+}
