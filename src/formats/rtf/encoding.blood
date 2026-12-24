@@ -60,7 +60,35 @@ pub fn charset_encoding(charset: i32, default_encoding: Encoding) -> Encoding {
     }
 }
 
+fn decode_utf16(bytes: [u8], little: bool) -> str {
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i + 1u64 < bytes.len() {
+        if little {
+            units.push(bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u8))
+        } else {
+            units.push((bytes[i].to_u16() << 8u8) | bytes[i + 1u64].to_u16())
+        }
+        i = i + 2u64
+    }
+    if i < bytes.len() {
+        units.push(65533u16)
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// Decode like `encoding_rs::Encoding::decode`: sniff and strip a leading
+/// UTF-8 / UTF-16 BOM, then decode the remainder with the selected code page.
 pub fn decode(enc: Encoding, bytes: [u8]) -> str {
+    if bytes.len() >= 3u64 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 {
+        return std.text.from_utf8_lossy(bytes[3u64..])
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 255u8 && bytes[1] == 254u8 {
+        return decode_utf16(bytes[2u64..], true)
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 254u8 && bytes[1] == 255u8 {
+        return decode_utf16(bytes[2u64..], false)
+    }
     match enc {
         Encoding.Windows1252 => decode_single(bytes, SINGLE_1252),
         Encoding.Windows1250 => decode_single(bytes, SINGLE_1250),
