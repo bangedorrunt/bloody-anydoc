@@ -171,6 +171,7 @@ fn parse_plc(word_doc: [u8], table: [u8], fib_off: u64, data_size: u64) -> (Vec<
 // ---------------------------------------------------------------------------
 // Piece table
 
+@derive(Copy)
 struct Piece {
     cp_start: u64
     cp_end: u64
@@ -362,7 +363,7 @@ fn extract_text(
         if cp >= total_cp {
             break
         }
-        let piece: Piece = pieces[piece_idx].clone()
+        let piece: Piece = pieces[piece_idx]
         let span: u64 = if piece.cp_end > piece.cp_start { piece.cp_end - piece.cp_start } else { 0u64 }
         let remaining: u64 = total_cp - cp
         let len: u64 = if span < remaining { span } else { remaining }

@@ -219,6 +219,7 @@ fn strip_css_comments(css: str) -> str {
     out
 }
 
+@derive(Copy)
 struct DeclProps {
     normal: StyleProps
     important: StyleProps
