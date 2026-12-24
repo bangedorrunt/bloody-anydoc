@@ -2437,3 +2437,27 @@ test "detect: ole root entries are visited in sorted order" {
     ])
     assert anydoc.Format.from_bytes(custom) == .Some(anydoc.Format.Excel)
 }
+
+test "xls: mini stream reads only the requested mini sectors from the root chain" {
+    provide { std.sys.SystemFs } {
+        let base: Vec<u8> = std.sys.Fs.read("reference/anydoc/tests/fixtures/xls/sheet.xls")?
+        let first_dir: u32 = anydoc.shared.binary.get_u32(base.view_of(), 48u64) ?? 0u32
+        let dir_base: u64 = (first_dir.to_u64() + 1u64) * 512u64
+        let root_start: u32 = anydoc.shared.binary.get_u32(base.view_of(), dir_base + 116u64) ?? 0u32
+        // Root stream claims 8192 bytes (128 mini sectors) while its FAT chain holds 8 sectors.
+        let patched: Vec<u8> = base.clone()
+        put_u32(mut patched, dir_base + 120u64, 8192u32)
+        put_u32(mut patched, dir_base + 124u64, 0u32)
+        let doc: anydoc.model.Document = parse_xls(patched)
+        assert texts(first_table(doc))[0u64][0u64] == "Kind"
+        // With the root chain cut to one sector, mini sector 50 is out of range.
+        let cut: Vec<u8> = base.clone()
+        put_u32(mut cut, dir_base + 120u64, 8192u32)
+        put_u32(mut cut, dir_base + 124u64, 0u32)
+        put_u32(mut cut, 512u64 + root_start.to_u64() * 4u64, 0xFFFFFFFEu32)
+        match anydoc.formats.sheet.parse(cut) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message().contains("unreadable stream: invalid sector id"),
+        }
+    }
+}
