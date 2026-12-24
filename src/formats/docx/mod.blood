@@ -21,7 +21,7 @@ fn has_ole_magic(bytes: Vec<u8>) -> bool {
     true
 }
 
-pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+pub fn parse(move bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
     if has_ole_magic(bytes) {
         let probe: Option<anydoc.error.ConvertError> =
             anydoc.package.archive.probe_ole(bytes)
@@ -30,9 +30,9 @@ pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.Conve
             .None => {},
         }
     }
-    let pkg: anydoc.package.archive.Package = match anydoc.package.archive.Package.open(bytes) {
+    let pkg: anydoc.package.archive.Package = match anydoc.package.archive.Package.open(move bytes) {
         .Ok(p) => p,
-        .Err(e) => return .Err(normalize_open_error(e)),
+        .Err(e) => return .Err(e),
     }
 
     // OPC part discovery: the main part comes from the package-level
@@ -180,29 +180,6 @@ pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.Conve
 
     let assets: Vec<anydoc.model.Asset> = std.mem.take(mut ctx.assets.assets)
     .Ok(anydoc.model.Document { blocks, notes, assets })
-}
-
-/// The shared zip layer reports its own error names; the reference maps a
-/// missing EOCD to the zip crate's message. Normalize that one case so DOCX
-/// error text matches the reference snapshots.
-fn normalize_open_error(e: anydoc.error.ConvertError) -> anydoc.error.ConvertError {
-    match e {
-        anydoc.error.ConvertError.Malformed { part, detail } => {
-            let p: Option<str> = part.clone()
-            let d: str = detail.clone()
-            if d == "not a readable zip archive: Error.Truncated"
-                || d == "not a readable zip archive: Error.Malformed"
-            {
-                anydoc.error.ConvertError.Malformed {
-                    part: p,
-                    detail: "not a readable zip archive: invalid Zip archive: Could not find EOCD",
-                }
-            } else {
-                anydoc.error.ConvertError.Malformed { part: p, detail: d }
-            }
-        },
-        _ => e.clone(),
-    }
 }
 
 /// Path of a typed related part, resolved against the main part; falls back

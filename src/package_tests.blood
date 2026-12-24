@@ -600,3 +600,333 @@ test "xml: doctype with internal subset is skipped" {
     let r: u64 = dom.child_elems(0u64)[0]
     assert dom.text(r) == "ok"
 }
+
+priv fn put16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push(((v >> 8u8) & 255u16).to_u8())
+}
+
+priv fn put32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u8) & 255u32).to_u8())
+    out.push(((v >> 16u8) & 255u32).to_u8())
+    out.push(((v >> 24u8) & 255u32).to_u8())
+}
+
+priv fn push_all(mut out: Vec<u8>, bytes: [u8]) {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i = i + 1u64
+    }
+}
+
+struct RawEntry {
+    name: Vec<u8>
+    method: u16
+    flags: u16
+    crc: u32
+    csize: u32
+    usize: u32
+    local_magic: u32
+    local_name: Vec<u8>
+    local_extra: Vec<u8>
+    central_extra: Vec<u8>
+    offset_override: Option<u32>
+    payload: Vec<u8>
+    has_payload: bool
+}
+
+priv fn raw_entry(name: str, move data: Vec<u8>) -> RawEntry {
+    let nb: Vec<u8> = std.bytes.of_str(name)
+    RawEntry {
+        name: nb.clone(),
+        method: 0u16,
+        flags: 0u16,
+        crc: std.hash.crc32(data.view_of()),
+        csize: data.len().to_u32(),
+        usize: data.len().to_u32(),
+        local_magic: 0x04034b50u32,
+        local_name: nb,
+        local_extra: [],
+        central_extra: [],
+        offset_override: .None,
+        payload: data,
+        has_payload: true,
+    }
+}
+
+priv fn raw_zip(entries: Vec<RawEntry>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let central: Vec<u8> = []
+    let count: u16 = entries.len().to_u16()
+    for e in entries {
+        let lh_off: u32 = out.len().to_u32()
+        put32(mut out, e.local_magic)
+        put16(mut out, 20u16)
+        put16(mut out, e.flags)
+        put16(mut out, e.method)
+        put16(mut out, 0u16)
+        put16(mut out, 0u16)
+        put32(mut out, e.crc)
+        put32(mut out, e.csize)
+        put32(mut out, e.usize)
+        put16(mut out, e.local_name.len().to_u16())
+        put16(mut out, e.local_extra.len().to_u16())
+        push_all(mut out, e.local_name.view_of())
+        push_all(mut out, e.local_extra.view_of())
+        if e.has_payload {
+            push_all(mut out, e.payload.view_of())
+        }
+        put32(mut central, 0x02014b50u32)
+        put16(mut central, 20u16)
+        put16(mut central, 20u16)
+        put16(mut central, e.flags)
+        put16(mut central, e.method)
+        put16(mut central, 0u16)
+        put16(mut central, 0u16)
+        put32(mut central, e.crc)
+        put32(mut central, e.csize)
+        put32(mut central, e.usize)
+        put16(mut central, e.name.len().to_u16())
+        put16(mut central, e.central_extra.len().to_u16())
+        put16(mut central, 0u16)
+        put16(mut central, 0u16)
+        put16(mut central, 0u16)
+        put32(mut central, 0u32)
+        let off: u32 = match e.offset_override {
+            .Some(o) => o,
+            .None => lh_off,
+        }
+        put32(mut central, off)
+        push_all(mut central, e.name.view_of())
+        push_all(mut central, e.central_extra.view_of())
+    }
+    let cd_off: u32 = out.len().to_u32()
+    let cd_size: u32 = central.len().to_u32()
+    push_all(mut out, central.view_of())
+    put32(mut out, 0x06054b50u32)
+    put16(mut out, 0u16)
+    put16(mut out, 0u16)
+    put16(mut out, count)
+    put16(mut out, count)
+    put32(mut out, cd_size)
+    put32(mut out, cd_off)
+    put16(mut out, 0u16)
+    out
+}
+
+priv fn part_text(mut pkg: anydoc.package.archive.Package, name: str) -> str {
+    match pkg.part(name) {
+        .Ok(.Some(b)) => std.text.from_utf8_slice(b.view_of()) ?? "",
+        _ => "",
+    }
+}
+
+test "zip: duplicate names last wins" {
+    let e1: RawEntry = raw_entry("word/document.xml", std.bytes.of_str("first"))
+    let e2: RawEntry = raw_entry("word/document.xml", std.bytes.of_str("second"))
+    let data: Vec<u8> = raw_zip([e1, e2])
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    assert part_text(mut pkg, "word/document.xml") == "second"
+}
+
+test "zip: encrypted entry is per-entry malformed" {
+    let e: RawEntry = raw_entry("secret.xml", std.bytes.of_str("<x/>"))
+    e.flags = 1u16
+    let data: Vec<u8> = raw_zip([e])
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    match pkg.optional_part("secret.xml") {
+        .Ok(.None) => {},
+        _ => assert false,
+    }
+    match pkg.required_part("secret.xml") {
+        .Err(anydoc.error.ConvertError.Malformed { part, detail }) => {
+            match part {
+                .Some(p) => assert p == "secret.xml",
+                .None => assert false,
+            }
+            assert detail == "unreadable archive entry: unsupported Zip archive: Password required to decrypt file"
+        },
+        _ => assert false,
+    }
+}
+
+test "zip: local header name mismatch is ignored" {
+    let e: RawEntry = raw_entry("word/document.xml", std.bytes.of_str("hello"))
+    e.local_name = std.bytes.of_str("other/name.xml")
+    let data: Vec<u8> = raw_zip([e])
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    assert part_text(mut pkg, "word/document.xml") == "hello"
+}
+
+test "zip: cp437 name lookup" {
+    let e: RawEntry = raw_entry("placeholder", std.bytes.of_str("cafe"))
+    e.name = [99u8, 97u8, 102u8, 130u8, 46u8, 116u8, 120u8, 116u8]
+    e.local_name = e.name.clone()
+    let data: Vec<u8> = raw_zip([e])
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    assert pkg.has_part("caf\u{00e9}.txt")
+    assert part_text(mut pkg, "caf\u{00e9}.txt") == "cafe"
+}
+
+test "zip: unicode path extra field overrides name" {
+    let e: RawEntry = raw_entry("wrong.xml", std.bytes.of_str("payload"))
+    let orig: Vec<u8> = std.bytes.of_str("wrong.xml")
+    let content: Vec<u8> = std.bytes.of_str("right.xml")
+    let extra: Vec<u8> = []
+    put16(mut extra, 0x7075u16)
+    put16(mut extra, (5u64 + content.len()).to_u16())
+    extra.push(1u8)
+    put32(mut extra, std.hash.crc32(orig.view_of()))
+    push_all(mut extra, content.view_of())
+    e.central_extra = extra
+    let data: Vec<u8> = raw_zip([e])
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    assert pkg.has_part("right.xml")
+    assert part_text(mut pkg, "right.xml") == "payload"
+    assert !pkg.has_part("wrong.xml")
+}
+
+test "zip: unsupported method reports at read" {
+    let e: RawEntry = raw_entry("a.bin", std.bytes.of_str("hello"))
+    e.method = 12u16
+    let data: Vec<u8> = raw_zip([e])
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    match pkg.part("a.bin") {
+        .Err(anydoc.error.ConvertError.Malformed { detail, .. }) => {
+            assert detail == "corrupt archive entry: compression method not supported: 12"
+        },
+        _ => assert false,
+    }
+}
+
+test "zip: crc mismatch and declared size limit" {
+    let e: RawEntry = raw_entry("a.bin", std.bytes.of_str("hello"))
+    e.crc = 305419896u32
+    let data: Vec<u8> = raw_zip([e])
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    match pkg.part("a.bin") {
+        .Err(anydoc.error.ConvertError.Malformed { detail, .. }) => {
+            assert detail == "corrupt archive entry: Invalid checksum"
+        },
+        _ => assert false,
+    }
+    let e2: RawEntry = raw_entry("a.bin", std.bytes.of_str("hello"))
+    e2.usize = 3u32
+    let data2: Vec<u8> = raw_zip([e2])
+    let pkg2: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data2)?
+    match pkg2.part("a.bin") {
+        .Err(anydoc.error.ConvertError.Malformed { detail, .. }) => {
+            assert detail == "corrupt archive entry: File is larger than its declared uncompressed size"
+        },
+        _ => assert false,
+    }
+}
+
+test "zip: deflate trailing bytes, truncation, and declared size" {
+    let plain: Vec<u8> = std.bytes.of_str("hello world hello world hello world")
+    let comp: Vec<u8> = std.compress.deflate.deflate(plain.view_of())
+    let e: RawEntry = raw_entry("a.txt", plain.clone())
+    e.method = 8u16
+    e.payload = comp.clone()
+    e.csize = comp.len().to_u32()
+    let trailing: Vec<u8> = comp.clone()
+    trailing.push(153u8)
+    trailing.push(152u8)
+    e.payload = trailing
+    e.csize = e.payload.len().to_u32()
+    let data: Vec<u8> = raw_zip([e])
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    assert part_text(mut pkg, "a.txt") == "hello world hello world hello world"
+
+    let e2: RawEntry = raw_entry("a.txt", plain.clone())
+    e2.method = 8u16
+    let cut: u64 = comp.len() / 2u64
+    e2.payload = comp[0u64..cut].to_vec()
+    e2.csize = cut.to_u32()
+    let data2: Vec<u8> = raw_zip([e2])
+    let pkg2: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data2)?
+    match pkg2.part("a.txt") {
+        .Err(anydoc.error.ConvertError.Malformed { detail, .. }) => {
+            assert detail == "corrupt archive entry: Invalid checksum"
+        },
+        _ => assert false,
+    }
+
+    let e3: RawEntry = raw_entry("a.txt", plain.clone())
+    e3.method = 8u16
+    e3.payload = comp.clone()
+    e3.csize = comp.len().to_u32()
+    e3.usize = plain.len().to_u32() + 100u32
+    let data3: Vec<u8> = raw_zip([e3])
+    let pkg3: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data3)?
+    assert part_text(mut pkg3, "a.txt") == "hello world hello world hello world"
+}
+
+test "zip: malformed archives report Rust zip errors" {
+    let empty: Vec<u8> = []
+    match anydoc.package.archive.Package.open(empty) {
+        .Err(anydoc.error.ConvertError.Malformed { detail, .. }) => {
+            assert detail == "not a readable zip archive: invalid Zip archive: Could not find EOCD"
+        },
+        _ => assert false,
+    }
+    let e: RawEntry = raw_entry("a.txt", std.bytes.of_str("hello"))
+    let good: Vec<u8> = raw_zip([e])
+    let truncated: Vec<u8> = good[0u64..good.len() - 10u64].to_vec()
+    match anydoc.package.archive.Package.open(truncated) {
+        .Err(anydoc.error.ConvertError.Malformed { detail, .. }) => {
+            assert detail == "not a readable zip archive: invalid Zip archive: Unexpected end of zip::format::blocks::Zip32CDEBlock"
+        },
+        _ => assert false,
+    }
+    let e2: RawEntry = raw_entry("a.txt", std.bytes.of_str("hello"))
+    let mut_num: Vec<u8> = raw_zip([e2])
+    let eocd_at: u64 = mut_num.len() - 22u64
+    mut_num[eocd_at + 8u64] = 5u8
+    mut_num[eocd_at + 10u64] = 5u8
+    match anydoc.package.archive.Package.open(mut_num) {
+        .Err(anydoc.error.ConvertError.Malformed { detail, .. }) => {
+            assert detail == "not a readable zip archive: invalid Zip archive: Unexpected end of zip::format::blocks::ZipCentralEntryBlock"
+        },
+        _ => assert false,
+    }
+    let e3: RawEntry = raw_entry("a.txt", std.bytes.of_str("hello"))
+    e3.central_extra = [52u8, 18u8, 16u8, 0u8, 97u8, 98u8, 99u8]
+    let data3: Vec<u8> = raw_zip([e3])
+    match anydoc.package.archive.Package.open(data3) {
+        .Err(anydoc.error.ConvertError.Malformed { detail, .. }) => {
+            assert detail == "not a readable zip archive: invalid Zip archive: Extra field content truncated"
+        },
+        _ => assert false,
+    }
+    let e4: RawEntry = raw_entry("a.txt", std.bytes.of_str("hello"))
+    e4.central_extra = [1u8, 0u8, 5u8]
+    let data4: Vec<u8> = raw_zip([e4])
+    match anydoc.package.archive.Package.open(data4) {
+        .Err(anydoc.error.ConvertError.Malformed { detail, .. }) => {
+            assert detail == "not a readable zip archive: invalid Zip archive: Extra field 0x0001 header truncated"
+        },
+        _ => assert false,
+    }
+    let e5: RawEntry = raw_entry("a.txt", std.bytes.of_str("hello"))
+    let mut_disk: Vec<u8> = raw_zip([e5])
+    let eocd_at2: u64 = mut_disk.len() - 22u64
+    mut_disk[eocd_at2 + 4u64] = 1u8
+    match anydoc.package.archive.Package.open(mut_disk) {
+        .Err(anydoc.error.ConvertError.Malformed { detail, .. }) => {
+            assert detail == "not a readable zip archive: invalid Zip archive: Multi-disk ZIP files are not supported"
+        },
+        _ => assert false,
+    }
+}
+
+test "zip: prepended junk is detected" {
+    let e: RawEntry = raw_entry("a.txt", std.bytes.of_str("hello"))
+    let data: Vec<u8> = raw_zip([e])
+    let junk: Vec<u8> = [74u8, 85u8, 78u8, 75u8]
+    push_all(mut junk, data.view_of())
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(junk)?
+    assert part_text(mut pkg, "a.txt") == "hello"
+}

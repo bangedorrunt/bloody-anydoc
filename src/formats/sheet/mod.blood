@@ -8,7 +8,7 @@ namespace anydoc.formats.sheet
 
 const OLE_MAGIC: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
 
-pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+pub fn parse(move bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
     let is_ole: bool = bytes.len() >= 8u64
     if is_ole {
         let i: u64 = 0u64
@@ -38,7 +38,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.Conve
     // Failing to open as a ZIP means not a workbook; a resource limit
     // tripped by a valid archive still propagates.
     let pkg: anydoc.package.archive.Package =
-        match anydoc.package.archive.Package.open(bytes) {
+        match anydoc.package.archive.Package.open(move bytes) {
             .Ok(p) => p,
             .Err(e) => match e {
                 anydoc.error.ConvertError.Malformed { .. } => {

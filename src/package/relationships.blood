@@ -82,6 +82,11 @@ pub fn read_rels(mut pkg: anydoc.package.archive.Package, part: str) -> Result<R
         .Some(r) => r,
         .None => return .Ok(Relationships { map: Map.new<str, Relationship>() }),
     }
+    .Ok(parse_rels_dom(root))
+}
+
+/// Parse a relationships part DOM into typed relationships.
+pub fn parse_rels_dom(root: anydoc.package.xml.Dom) -> Relationships {
     let map: Map<str, Relationship> = Map.new<str, Relationship>()
     for rid in root.descendants(0u64, anydoc.package.xml.NS_PKG_RELS, "Relationship") {
         let id_opt: Option<str> = root.attr_any(rid, "Id")
@@ -114,7 +119,7 @@ pub fn read_rels(mut pkg: anydoc.package.archive.Package, part: str) -> Result<R
         }
         map.insert(id.clone(), Relationship { target, rel_type, mode })
     }
-    .Ok(Relationships { map })
+    Relationships { map }
 }
 
 /// Load an internal relationship target's bytes, resolved against the part

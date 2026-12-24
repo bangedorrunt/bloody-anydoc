@@ -77,14 +77,64 @@ fn detect_ole(bytes: Vec<u8>) -> Option<anydoc.Format> {
     .None
 }
 
-fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
-    let pkg_res: Result<anydoc.package.archive.Package, anydoc.error.ConvertError> = anydoc.package.archive.Package.open(bytes)
-    let pkg: anydoc.package.archive.Package = match pkg_res {
-        .Ok(p) => p,
+fn zip_part(data: [u8], archive: anydoc.package.zipread.Archive, name: str) -> Option<Vec<u8>> {
+    let idx: u64 = match anydoc.package.zipread.Archive.find(archive, name) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let op_res: Result<anydoc.package.zipread.Opened, anydoc.package.zipread.ZipError> = try {
+        .Ok(anydoc.package.zipread.Archive.open_entry(archive, data, idx)?)
+    } catch {
+        _ => return .None,
+    }
+    let op: anydoc.package.zipread.Opened = match op_res {
+        .Ok(o) => o,
         .Err(_) => return .None,
     }
-    match pkg.optional_part("mimetype") {
-        .Ok(.Some(mime_bytes)) => {
+    if op.uncompressed_size > anydoc.package.limits.MAX_ENTRY_BYTES {
+        return .None
+    }
+    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    let res: Result<Vec<u8>, anydoc.package.zipread.ReadFail> = try {
+        .Ok(anydoc.package.zipread.read_entry(data, op, anydoc.package.limits.MAX_ENTRY_BYTES, mut scratch)?)
+    } catch {
+        _ => return .None,
+    }
+    match res {
+        .Ok(b) => .Some(b),
+        .Err(_) => .None,
+    }
+}
+
+fn zip_xml_part(data: [u8], archive: anydoc.package.zipread.Archive, name: str) -> Option<anydoc.package.xml.Dom> {
+    let bytes: Vec<u8> = match zip_part(data, archive, name) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let res: Result<anydoc.package.xml.Dom, anydoc.error.ConvertError> = try {
+        .Ok(anydoc.package.xml.parse_xml(bytes)?)
+    } catch {
+        _ => return .None,
+    }
+    match res {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None,
+    }
+}
+
+fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
+    let data: [u8] = bytes.view_of()
+    let arch_res: Result<anydoc.package.zipread.Archive, anydoc.package.zipread.ZipError> = try {
+        .Ok(anydoc.package.zipread.Archive.open(data)?)
+    } catch {
+        _ => return .None,
+    }
+    let archive: anydoc.package.zipread.Archive = match arch_res {
+        .Ok(a) => a,
+        .Err(_) => return .None,
+    }
+    match zip_part(data, archive, "mimetype") {
+        .Some(mime_bytes) => {
             let mparsed: Option<str> = try { .Some(std.text.from_utf8_slice(mime_bytes.view_of())?) } catch { std.Malformed { .. } => .None }
             let mime: str = match mparsed {
                 .Some(s) => s,
@@ -92,17 +142,17 @@ fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
             }
             return mimetype_format(anydoc.shared.text.trim_unicode(mime))
         },
-        _ => {},
+        .None => {},
     }
-    let rels_res: Result<anydoc.package.relationships.Relationships, anydoc.error.ConvertError> = anydoc.package.relationships.read_rels(mut pkg, "_rels/.rels")
-    match rels_res {
-        .Ok(rels) => {
+    match zip_xml_part(data, archive, "_rels/.rels") {
+        .Some(rels_dom) => {
+            let rels: anydoc.package.relationships.Relationships = anydoc.package.relationships.parse_rels_dom(rels_dom)
             match rels.first_of_type(anydoc.package.relationships.REL_OFFICE_DOCUMENT) {
                 .Some(rel) => {
                     match anydoc.package.path.resolve("", rel.target) {
                         .Ok(target) => {
-                            match pkg.optional_xml_part("[Content_Types].xml") {
-                                .Ok(.Some(types)) => {
+                            match zip_xml_part(data, archive, "[Content_Types].xml") {
+                                .Some(types) => {
                                     match content_type_of(types, target.path) {
                                         .Some(ct) => {
                                             match opc_format(ct) {
@@ -113,10 +163,10 @@ fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
                                         .None => {},
                                     }
                                 },
-                                _ => {},
+                                .None => {},
                             }
-                            match pkg.optional_xml_part(target.path) {
-                                .Ok(.Some(tree)) => {
+                            match zip_xml_part(data, archive, target.path) {
+                                .Some(tree) => {
                                     let kids: Vec<u64> = tree.child_elems(0u64)
                                     if !kids.is_empty() {
                                         match root_element_format(tree, kids[0]) {
@@ -125,7 +175,7 @@ fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
                                         }
                                     }
                                 },
-                                _ => {},
+                                .None => {},
                             }
                             return opc_format_by_path(target.path)
                         },
@@ -135,7 +185,7 @@ fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
                 .None => {},
             }
         },
-        .Err(_) => {},
+        .None => {},
     }
     let conventional: [(str, anydoc.Format); 4] = [
         ("word/document.xml", anydoc.Format.Docx),
@@ -144,12 +194,12 @@ fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
         ("xl/workbook.bin", anydoc.Format.Excel),
     ]
     for (part, format) in conventional {
-        if pkg.has_part(part) {
+        if anydoc.package.zipread.Archive.find(archive, part).is_some() {
             return .Some(format)
         }
     }
-    match pkg.optional_xml_part("META-INF/manifest.xml") {
-        .Ok(.Some(manifest)) => {
+    match zip_xml_part(data, archive, "META-INF/manifest.xml") {
+        .Some(manifest) => {
             for fe in manifest.descendants(0u64, MANIFEST_NS, "file-entry") {
                 match manifest.attr(fe, MANIFEST_NS, "full-path") {
                     .Some(fp) => {
@@ -164,9 +214,9 @@ fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
                 }
             }
         },
-        _ => {},
+        .None => {},
     }
-    if pkg.has_part("META-INF/container.xml") {
+    if anydoc.package.zipread.Archive.find(archive, "META-INF/container.xml").is_some() {
         return .Some(anydoc.Format.Epub)
     }
     .None

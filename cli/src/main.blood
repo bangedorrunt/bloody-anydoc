@@ -130,7 +130,8 @@ pub fn main() -> u8 {
                 return 1u8
             },
         }
-        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(fmt))
+        let saved: Vec<u8> = if assets is .Some(_) { bytes.clone() } else { [] }
+        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(move bytes, .Some(fmt))
         match res {
             .Ok(md) => {
                 let write_ok: bool = true
@@ -160,7 +161,7 @@ pub fn main() -> u8 {
                     return 1u8
                 }
                 if assets is .Some(dir) {
-                    let doc_res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.to_document(bytes, .Some(fmt))
+                    let doc_res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.to_document(move saved, .Some(fmt))
                     let doc: anydoc.model.Document = match doc_res {
                         .Ok(d) => d,
                         .Err(e) => {

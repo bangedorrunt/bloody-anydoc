@@ -3,8 +3,8 @@ namespace anydoc.formats.epub
 // EPUB: XHTML chapters in spine order, concatenated into one document with
 // chapter-scoped anchors so intra-book navigation survives.
 
-pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
-    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(bytes)?
+pub fn parse(move bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(move bytes)?
     let container: anydoc.package.xml.Dom = pkg.required_xml_part("META-INF/container.xml")?
     let rootfiles: Vec<u64> = container.descendants_any(0u64, "rootfile")
     let opf_path: str = if rootfiles.is_empty() {

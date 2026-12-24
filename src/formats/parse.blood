@@ -11,21 +11,21 @@ fn is_rtf(bytes: Vec<u8>) -> bool {
         && bytes[4] == 102u8
 }
 
-pub fn parse(bytes: Vec<u8>, format: anydoc.Format) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+pub fn parse(move bytes: Vec<u8>, format: anydoc.Format) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
     match format {
         anydoc.Format.Csv => anydoc.formats.csv.parse(bytes),
-        anydoc.Format.Epub => anydoc.formats.epub.parse(bytes),
+        anydoc.Format.Epub => anydoc.formats.epub.parse(move bytes),
         anydoc.Format.Pdf => .Err(anydoc.error.ConvertError.Unsupported("PDF converts directly to Markdown; use to_markdown or to_markdown_bytes")),
-        anydoc.Format.Docx => anydoc.formats.docx.parse(bytes),
-        anydoc.Format.Odt => anydoc.formats.odf.parse(bytes),
-        anydoc.Format.Ods => anydoc.formats.odf.parse(bytes),
-        anydoc.Format.Odp => anydoc.formats.odf.parse(bytes),
-        anydoc.Format.Pptx => anydoc.formats.pptx.parse(bytes),
+        anydoc.Format.Docx => anydoc.formats.docx.parse(move bytes),
+        anydoc.Format.Odt => anydoc.formats.odf.parse(move bytes),
+        anydoc.Format.Ods => anydoc.formats.odf.parse(move bytes),
+        anydoc.Format.Odp => anydoc.formats.odf.parse(move bytes),
+        anydoc.Format.Pptx => anydoc.formats.pptx.parse(move bytes),
         anydoc.Format.Rtf => anydoc.formats.rtf.parse(bytes),
         // RTF files wearing a .doc extension are common in the wild.
         anydoc.Format.Doc if is_rtf(bytes) => anydoc.formats.rtf.parse(bytes),
         anydoc.Format.Doc => anydoc.formats.doc.parse(bytes),
         anydoc.Format.Ppt => anydoc.formats.ppt.parse(bytes),
-        anydoc.Format.Excel => anydoc.formats.sheet.parse(bytes),
+        anydoc.Format.Excel => anydoc.formats.sheet.parse(move bytes),
     }
 }

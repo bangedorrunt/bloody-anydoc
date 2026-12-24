@@ -2,8 +2,8 @@ namespace anydoc.formats.odf
 
 // OpenDocument Text (.odt), Spreadsheet (.ods), and Presentation (.odp).
 
-pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
-    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(bytes)?
+pub fn parse(move bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(move bytes)?
 
     if is_encrypted(mut pkg)? {
         return .Err(anydoc.error.ConvertError.Encrypted)
