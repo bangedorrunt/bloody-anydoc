@@ -564,7 +564,7 @@ pub fn CompoundFile.open(move data: Vec<u8>) -> Result<CompoundFile, str> {
             }
             let le: DirEntry = entries[de.left.to_u64()].clone()
             if compare_names(le.name, de.name) != -1i32 {
-                return .Err("Malformed directory (name ordering, \"${de.name}\" vs \"${le.name}\")")
+                return .Err("Malformed directory (name ordering, ${anydoc.shared.text.debug_quote(de.name)} vs ${anydoc.shared.text.debug_quote(le.name)})")
             }
             stack.push((de.left, node_is_red))
         }
@@ -574,7 +574,7 @@ pub fn CompoundFile.open(move data: Vec<u8>) -> Result<CompoundFile, str> {
             }
             let re: DirEntry = entries[de.right.to_u64()].clone()
             if compare_names(de.name, re.name) != -1i32 {
-                return .Err("Malformed directory (name ordering, \"${de.name}\" vs \"${re.name}\")")
+                return .Err("Malformed directory (name ordering, ${anydoc.shared.text.debug_quote(de.name)} vs ${anydoc.shared.text.debug_quote(re.name)})")
             }
             stack.push((de.right, node_is_red))
         }

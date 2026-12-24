@@ -347,3 +347,91 @@ pub fn trim_end_view_unicode(s: str) -> view str {
     }
     s[0u64..end]
 }
+
+const DEBUG_HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+fn debug_hex6(s: str, off: u64) -> u32 {
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let b: u8 = s.byte(off + i)
+        let d: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u32()
+        } else {
+            (b - 65u8 + 10u8).to_u32()
+        }
+        v = (v << 4u8) | d
+        i = i + 1u64
+    }
+    v
+}
+
+fn debug_printable(c: u32) -> bool {
+    let table: str = anydoc.shared.printable_tables.printable_ranges()
+    let n: u64 = table.len() / 12u64
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let start: u32 = debug_hex6(table, mid * 12u64)
+        let end: u32 = debug_hex6(table, mid * 12u64 + 6u64)
+        if c < start {
+            hi = mid
+        } else if c > end {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+fn debug_hex_lower(v: u32) -> str {
+    if v == 0u32 {
+        return "0"
+    }
+    let buf: Vec<u8> = []
+    let x: u32 = v
+    while x > 0u32 {
+        buf.push((x % 16u32).to_u8())
+        x = x / 16u32
+    }
+    let out: str = ""
+    let k: u64 = buf.len()
+    while k > 0u64 {
+        k = k - 1u64
+        out.push(DEBUG_HEX[buf[k].to_u64()])
+    }
+    out
+}
+
+/// Format a string the way Rust's `{:?}` Debug formatter does.
+pub fn debug_quote(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        let cu: u32 = c.to_u64().to_u32()
+        if cu == 34u32 {
+            out.push("\\\"")
+        } else if cu == 92u32 {
+            out.push("\\\\")
+        } else if cu == 10u32 {
+            out.push("\\n")
+        } else if cu == 13u32 {
+            out.push("\\r")
+        } else if cu == 9u32 {
+            out.push("\\t")
+        } else if cu == 0u32 {
+            out.push("\\0")
+        } else if debug_printable(cu) {
+            out.push(std.text.from_scalar(cu))
+        } else {
+            out.push("\\u{")
+            out.push(debug_hex_lower(cu))
+            out.push("}")
+        }
+    }
+    out.push("\"")
+    out
+}

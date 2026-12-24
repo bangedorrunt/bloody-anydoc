@@ -93,32 +93,6 @@ fn key(family: str, name: str) -> str {
     out
 }
 
-fn debug_str(s: str) -> str {
-    let out: str = "\""
-    for c in s.chars() {
-        let cu: u32 = c.to_u64().to_u32()
-        if cu == 34u32 {
-            out.push("\\\"")
-        } else if cu == 92u32 {
-            out.push("\\\\")
-        } else if cu == 10u32 {
-            out.push("\\n")
-        } else if cu == 13u32 {
-            out.push("\\r")
-        } else if cu == 9u32 {
-            out.push("\\t")
-        } else if cu == 0u32 {
-            out.push("\\0")
-        } else if cu < 32u32 || cu == 127u32 {
-            out.push("\\u{${cu}}")
-        } else {
-            out.push(std.text.from_scalar(cu))
-        }
-    }
-    out.push("\"")
-    out
-}
-
 /// Collect styles from one document tree (`styles.xml` or `content.xml`).
 /// Call for styles.xml first so content.xml definitions chain onto it.
 pub fn OdfStyles.collect(mut styles: OdfStyles, dom: anydoc.package.xml.Dom, root: u64) {
@@ -182,7 +156,7 @@ pub fn OdfStyles.delta(styles: OdfStyles, family: str, name: str) -> Result<anyd
             .None => break,
         }
         if !visited.insert(current.clone()) {
-            return .Err(anydoc.error.malformed("style inheritance cycle at ${debug_str(current)}"))
+            return .Err(anydoc.error.malformed("style inheritance cycle at ${anydoc.shared.text.debug_quote(current)}"))
         }
         chain.push(current.clone())
         cursor = match styles.raw.lookup(current) {
