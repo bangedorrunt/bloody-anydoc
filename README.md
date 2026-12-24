@@ -389,22 +389,17 @@ exactly-once span invariant).
   (half-away rounding) instead of Rust `{:.14e}` (ties-to-even); only exact
   15-significant-digit decimal ties could differ. `render_scientific` uses
   `std.f64.pow` vs Rust `powi`; all ported cases match.
-- **XML entity overflow and long entities**: numeric character references
-  accumulate with checked arithmetic and fall through to literal text on
-  overflow (`&#x100000000;`, `&#99999999999;`), matching Rust. Entity names
-  are capped at 40 characters, so a valid numeric reference with a long run
-  of leading zeros stays literal in Blood while Rust resolves it; `&#+65;`
-  is literal in Blood and accepted by Rust.
-- **XML parser leniency**: Blood's recovering DOM parser accepts malformed XML
-  that quick-xml rejects (unclosed tags/attributes) and keeps valueless
-  attributes as `""`; Rust returns `Malformed` on syntax errors and drops
-  valueless attributes. On corrupt main parts Blood reports format-specific
-  structural errors (`no office:body`, `no document body`, `presentation has
-  no slide list`, `main part is not a workbook`) where Rust reports
-  `unparseable xml: syntax error: …`. Blood's `<ol reversed>` renders
-  `2. a`/`1. b` (HTML-correct) while Rust drops the valueless attribute and
-  renders `1. a`/`2. b`. One invalid-UTF-8 namespace URI mutation differs in
-  stderr text only (lossy UTF-8 decode).
+- **XML entity overflow**: numeric character references accumulate with
+  checked arithmetic and fall through to literal text on overflow
+  (`&#x100000000;`, `&#99999999999;`), matching Rust. There is no entity
+  length cap, and a leading `+` is accepted in text references like Rust.
+- **XML parser strictness**: the DOM parser matches quick-xml's strictness —
+  syntax errors (unclosed tags/attributes, unclosed references, unmatched end
+  tags) return `Malformed` with quick-xml's error text, comments/CDATA/PI/
+  DOCTYPE are handled, duplicate and valueless attributes are dropped (so
+  `<ol reversed>` renders `1. a`/`2. b` like Rust), entity references count as
+  nodes, and `xmlns=""` undeclares the default namespace. One invalid-UTF-8
+  namespace URI mutation differs in stderr text only (lossy UTF-8 decode).
 - **XML namespaces and attributes**: the `xml:` prefix is implicitly bound to
   `http://www.w3.org/XML/1998/namespace`, so ODF `xml:id` list continuation
   and form checkbox anchors resolve without an explicit declaration. Literal
