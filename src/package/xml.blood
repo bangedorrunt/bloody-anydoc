@@ -544,13 +544,6 @@ fn normalize_attr_value(raw: view str) -> str {
     out
 }
 
-fn split_qname(name: str) -> (Option<str>, str) {
-    let colon: u64 = try { name.find(":")? } catch { NotFound => return (.None, name.clone()) }
-    let pv: view str = name[0u64..colon]
-    let lv: view str = name[colon + 1u64..]
-    (Option.Some(pv.to_owned()), lv.to_owned())
-}
-
 fn resolve_elem_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (Option<str>, str) {
     let colon: u64 = try { name.find(":")? } catch { NotFound => {
         let ns: Option<str> = match scopes[scope_id].get_view_str("") {
@@ -996,8 +989,8 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
     let dom: Dom = Dom { elems }
     let scopes: Vec<Map<str, str>> = Vec.with_capacity(32u64)
     let base: Map<str, str> = Map.new<str, str>()
-    base.insert("xml".clone(), NS_XML.clone())
-    base.insert("xmlns".clone(), "http://www.w3.org/2000/xmlns/".clone())
+    base.insert("xml", NS_XML.clone())
+    base.insert("xmlns", "http://www.w3.org/2000/xmlns/")
     scopes.push(base)
     let scope_ids: Vec<u64> = Vec.with_capacity(32u64)
     scope_ids.push(0u64)

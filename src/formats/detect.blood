@@ -6,23 +6,6 @@ const OLE_MAGIC: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8
 const CT_NS: str = "http://schemas.openxmlformats.org/package/2006/content-types"
 const MANIFEST_NS: str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"
 
-fn read_u16_le(bytes: Vec<u8>, off: u64) -> u16 {
-    if off + 1u64 >= bytes.len() {
-        return 0u16
-    }
-    bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u8)
-}
-
-fn read_u32_le(bytes: Vec<u8>, off: u64) -> u32 {
-    if off + 3u64 >= bytes.len() {
-        return 0u32
-    }
-    bytes[off].to_u32()
-        | (bytes[off + 1u64].to_u32() << 8u8)
-        | (bytes[off + 2u64].to_u32() << 16u8)
-        | (bytes[off + 3u64].to_u32() << 24u8)
-}
-
 pub fn from_bytes(bytes: Vec<u8>) -> Option<anydoc.Format> {
     if bytes.len() >= 5u64 && bytes[0] == 123u8 && bytes[1] == 92u8 && bytes[2] == 114u8 && bytes[3] == 116u8 && bytes[4] == 102u8 {
         return .Some(anydoc.Format.Rtf)
@@ -85,7 +68,12 @@ fn zip_part(data: [u8], archive: anydoc.package.zipread.Archive, name: str) -> O
     let op_res: Result<anydoc.package.zipread.Opened, anydoc.package.zipread.ZipError> = try {
         .Ok(anydoc.package.zipread.Archive.open_entry(archive, data, idx)?)
     } catch {
-        _ => return .None,
+        anydoc.package.zipread.ZipError.Invalid(_) => return .None,
+        anydoc.package.zipread.ZipError.Unsupported(_) => return .None,
+        anydoc.package.zipread.ZipError.Io(_) => return .None,
+        anydoc.package.zipread.ZipError.Method(_) => return .None,
+        anydoc.package.zipread.ZipError.NotFound => return .None,
+        anydoc.package.zipread.ZipError.Raw(_) => return .None,
     }
     let op: anydoc.package.zipread.Opened = match op_res {
         .Ok(o) => o,
@@ -98,7 +86,8 @@ fn zip_part(data: [u8], archive: anydoc.package.zipread.Archive, name: str) -> O
     let res: Result<Vec<u8>, anydoc.package.zipread.ReadFail> = try {
         .Ok(anydoc.package.zipread.read_entry(data, op, anydoc.package.limits.MAX_ENTRY_BYTES, mut scratch)?)
     } catch {
-        _ => return .None,
+        anydoc.package.zipread.ReadFail.Zip(_) => return .None,
+        anydoc.package.zipread.ReadFail.TooLarge => return .None,
     }
     match res {
         .Ok(b) => .Some(b),
@@ -111,11 +100,7 @@ fn zip_xml_part(data: [u8], archive: anydoc.package.zipread.Archive, name: str) 
         .Some(b) => b,
         .None => return .None,
     }
-    let res: Result<anydoc.package.xml.Dom, anydoc.error.ConvertError> = try {
-        .Ok(anydoc.package.xml.parse_xml(bytes)?)
-    } catch {
-        _ => return .None,
-    }
+    let res: Result<anydoc.package.xml.Dom, anydoc.error.ConvertError> = anydoc.package.xml.parse_xml(bytes)
     match res {
         .Ok(d) => .Some(d),
         .Err(_) => .None,
@@ -127,7 +112,12 @@ fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
     let arch_res: Result<anydoc.package.zipread.Archive, anydoc.package.zipread.ZipError> = try {
         .Ok(anydoc.package.zipread.Archive.open(data)?)
     } catch {
-        _ => return .None,
+        anydoc.package.zipread.ZipError.Invalid(_) => return .None,
+        anydoc.package.zipread.ZipError.Unsupported(_) => return .None,
+        anydoc.package.zipread.ZipError.Io(_) => return .None,
+        anydoc.package.zipread.ZipError.Method(_) => return .None,
+        anydoc.package.zipread.ZipError.NotFound => return .None,
+        anydoc.package.zipread.ZipError.Raw(_) => return .None,
     }
     let archive: anydoc.package.zipread.Archive = match arch_res {
         .Ok(a) => a,

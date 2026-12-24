@@ -446,17 +446,6 @@ struct XlsWb {
     sheets: Vec<(str, u8, Vec<u8>)> = []
 }
 
-priv fn xls_wb_default() -> XlsWb {
-    XlsWb {
-        date1904: false,
-        filepass: false,
-        formats: [],
-        xfs: [],
-        sst: [],
-        sheets: [],
-    }
-}
-
 priv fn build_xls_wb(wb: XlsWb) -> Vec<u8> {
     let stream: Vec<u8> = bof(0x0005u16, 0x0600u16)
     if wb.filepass {
@@ -1505,16 +1494,6 @@ struct XlsbWb {
     shared: Option<Vec<u8>> = .None
     date1904: bool = false
     extra: Vec<(str, Vec<u8>)> = []
-}
-
-priv fn xlsb_wb_default() -> XlsbWb {
-    XlsbWb {
-        sheets: [],
-        styles: .None,
-        shared: .None,
-        date1904: false,
-        extra: [],
-    }
 }
 
 priv fn build_xlsb_wb(wb: XlsbWb) -> Vec<u8> fails { zip.Error } {

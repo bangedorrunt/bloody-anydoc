@@ -208,10 +208,6 @@ pub struct List {
     pub items: Vec<ListItem>
 }
 
-pub fn List.ordered(l: List) -> bool {
-    l.marker.ordered()
-}
-
 /// One item of a `List`, which may hold nested blocks including further lists.
 pub struct ListItem {
     pub blocks: Vec<Block>
