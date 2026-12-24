@@ -73,8 +73,8 @@ pub fn page_ranges(pages: Vec<u32>) -> str {
     while i < pages.len() {
         let start: u32 = pages[i]
         let end: u32 = start
-        while i + 1u64 < pages.len() && pages[i + 1u64] == end + 1u32 {
-            end = end + 1u32
+        while i + 1u64 < pages.len() && pages[i + 1u64] == std.u32.wrapping_add(end, 1u32) {
+            end = std.u32.wrapping_add(end, 1u32)
             i = i + 1u64
         }
         if end > start {

@@ -60,7 +60,7 @@ pub fn to_markdown(bytes: Vec<u8>) -> Result<str, anydoc.error.ConvertError> {
     }
     let flagged: Vec<u32> = []
     for i in 0..result.pages_needing_ocr.len() {
-        flagged.push(result.pages_needing_ocr[i] - 1u32)
+        flagged.push(std.u32.wrapping_sub(result.pages_needing_ocr[i], 1u32))
     }
     let extracted: Vec<u32> = []
     if !flagged.is_empty() {

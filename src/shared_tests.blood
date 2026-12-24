@@ -359,3 +359,25 @@ test "cfb: compare_names uses the cfb uppercase exception table" {
     assert anydoc.shared.binary.compare_names(std.text.from_scalar(0x3B1u32), std.text.from_scalar(0x391u32)) == 0i32
     assert anydoc.shared.binary.compare_names(std.text.from_scalar(0xE9u32), std.text.from_scalar(0xC9u32)) == 0i32
 }
+
+test "list: max u64 numbering splits instead of overflowing" {
+    let run: Vec<anydoc.shared.list.ListEntry> = [
+        anydoc.shared.list.ListEntry {
+            level: 0u64,
+            key: anydoc.shared.list.ListKey { instance: 1u64, marker: anydoc.model.MarkerKind.Decimal },
+            number: 18446744073709551615u64,
+            label: .None,
+            blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a")])],
+        },
+        anydoc.shared.list.ListEntry {
+            level: 0u64,
+            key: anydoc.shared.list.ListKey { instance: 1u64, marker: anydoc.model.MarkerKind.Decimal },
+            number: 0u64,
+            label: .None,
+            blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("b")])],
+        },
+    ]
+    let blocks: Vec<anydoc.model.Block> = []
+    anydoc.shared.list.flush_list(mut blocks, mut run)
+    assert blocks.len() == 2u64
+}
