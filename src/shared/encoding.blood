@@ -203,3 +203,129 @@ pub fn decode_sequence(enc: Encoding, bytes: [u8], i: u64, seq: u64) -> Vec<u32>
     }
     [single_scalar(enc, bytes[i])]
 }
+
+/// `index gb18030 ranges code point` for a four-byte pointer.
+fn gb18030_range_decode(pointer: u64) -> u32 {
+    let pointers: str = anydoc.shared.encoding_tables.gb18030_range_pointers()
+    let offsets: str = anydoc.shared.encoding_tables.gb18030_range_offsets()
+    let count: u64 = pointers.len() / 4u64
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let p: u64 = parse_hex(pointers, mid * 4u64, 4u64).to_u64()
+        if p == pointer {
+            return parse_hex(offsets, mid * 4u64, 4u64)
+        }
+        if p < pointer {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let prev: u64 = lo - 1u64
+    let base_p: u64 = parse_hex(pointers, prev * 4u64, 4u64).to_u64()
+    let base_o: u64 = parse_hex(offsets, prev * 4u64, 4u64).to_u64()
+    (base_o + (pointer - base_p)).to_u32()
+}
+
+/// Decode a whole byte slice the way `encoding_rs::Encoding::decode_without_bom_handling`
+/// does. Only GBK differs from per-sequence stepping: its decoder is GB18030,
+/// which consumes four-byte sequences and reconsumes digits on error.
+pub fn decode_whole(enc: Encoding, bytes: [u8]) -> Vec<u32> {
+    if enc != Encoding.Gbk {
+        let out: Vec<u32> = []
+        let i: u64 = 0u64
+        while i < bytes.len() {
+            let seq: u64 = if is_lead_byte(enc, bytes[i]) && i + 1u64 < bytes.len() {
+                2u64
+            } else {
+                1u64
+            }
+            let scalars: Vec<u32> = decode_sequence(enc, bytes, i, seq)
+            for c in scalars {
+                out.push(c)
+            }
+            i = i + seq
+        }
+        return out
+    }
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            out.push(b.to_u32())
+            i = i + 1u64
+        } else if b == 0x80u8 {
+            out.push(0x20ACu32)
+            i = i + 1u64
+        } else if b == 0xFFu8 {
+            out.push(0xFFFDu32)
+            i = i + 1u64
+        } else if i + 1u64 >= bytes.len() {
+            out.push(0xFFFDu32)
+            i = i + 1u64
+        } else {
+            let b2: u8 = bytes[i + 1u64]
+            if b2 >= 0x30u8 && b2 <= 0x39u8 {
+                if i + 2u64 >= bytes.len() {
+                    out.push(0xFFFDu32)
+                    i = i + 2u64
+                } else {
+                    let b3: u8 = bytes[i + 2u64]
+                    if b3 < 0x81u8 || b3 > 0xFEu8 {
+                        out.push(0xFFFDu32)
+                        out.push(b2.to_u32())
+                        i = i + 2u64
+                    } else if i + 3u64 >= bytes.len() {
+                        out.push(0xFFFDu32)
+                        i = i + 3u64
+                    } else {
+                        let b4: u8 = bytes[i + 3u64]
+                        if b4 < 0x30u8 || b4 > 0x39u8 {
+                            out.push(0xFFFDu32)
+                            out.push(b2.to_u32())
+                            i = i + 2u64
+                        } else {
+                            let pointer: u64 = ((b - 0x81u8).to_u64() * 10u64
+                                + (b2 - 0x30u8).to_u64())
+                                * 1260u64
+                                + (b3 - 0x81u8).to_u64() * 10u64
+                                + (b4 - 0x30u8).to_u64()
+                            if pointer <= 39419u64 {
+                                if pointer == 7457u64 {
+                                    out.push(0xE7C7u32)
+                                } else {
+                                    out.push(gb18030_range_decode(pointer))
+                                }
+                            } else if pointer >= 189000u64 && pointer <= 1237575u64 {
+                                out.push((pointer - 123464u64).to_u32())
+                            } else {
+                                out.push(0xFFFDu32)
+                            }
+                            i = i + 4u64
+                        }
+                    }
+                }
+            } else {
+                let valid_trail: bool =
+                    (b2 >= 0x40u8 && b2 <= 0x7Eu8) || (b2 >= 0x80u8 && b2 <= 0xFEu8)
+                if valid_trail {
+                    match lookup_pair(Encoding.Gbk, b, b2) {
+                        .Some(scalar) => out.push(scalar),
+                        .None => out.push(0xFFFDu32),
+                    }
+                    i = i + 2u64
+                } else if b2 < 0x80u8 {
+                    out.push(0xFFFDu32)
+                    i = i + 1u64
+                } else {
+                    out.push(0xFFFDu32)
+                    i = i + 2u64
+                }
+            }
+        }
+    }
+    out
+}

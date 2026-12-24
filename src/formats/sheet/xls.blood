@@ -481,14 +481,9 @@ pub fn decode_codepage(cp: u16, bytes: Vec<u8>) -> str {
         _ => anydoc.shared.encoding.Encoding.Windows1252,
     }
     let out: str = ""
-    let i: u64 = 0u64
-    while i < bytes.len() {
-        let seq: u64 = if anydoc.shared.encoding.is_lead_byte(enc, bytes[i]) && i + 1u64 < bytes.len() { 2u64 } else { 1u64 }
-        let scalars: Vec<u32> = anydoc.shared.encoding.decode_sequence(enc, bytes.view_of(), i, seq)
-        for c in scalars {
-            out.push(std.text.from_scalar(c))
-        }
-        i = i + seq
+    let scalars: Vec<u32> = anydoc.shared.encoding.decode_whole(enc, bytes.view_of())
+    for c in scalars {
+        out.push(std.text.from_scalar(c))
     }
     out
 }
