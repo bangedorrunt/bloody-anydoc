@@ -81,7 +81,7 @@ fn control(mut l: Lexer) -> Option<Token> {
         }
         if b == 39u8 {
             if l.pos + 2u64 > l.bytes.len() {
-                return .Some(Token.Byte(39u8))
+                return .None
             }
             let hi_b: u8 = l.bytes[l.pos]
             let lo_b: u8 = l.bytes[l.pos + 1u64]

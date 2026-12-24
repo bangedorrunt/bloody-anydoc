@@ -97,22 +97,25 @@ fn walk_elem(dom: anydoc.package.xml.Dom, id: u64, mut tex: anydoc.shared.math.t
         "mo" => operator(dom, id, mut tex),
         "mtext" => {
             let text: str = dom.text(id)
-            if !text.trim().is_empty() {
-                tex.push_text_mode(trim_crlf(text.trim()))
+            if !anydoc.shared.text.trim_unicode(text).is_empty() {
+                tex.push_text_mode(trim_crlf(text))
             }
         },
         "ms" => {
             let text: str = dom.text(id)
             let lq: str = match dom.attr_any(id, "lquote") { .Some(v) => v, .None => "\"" }
             let rq: str = match dom.attr_any(id, "rquote") { .Some(v) => v, .None => "\"" }
-            let quoted: str = "${lq}${trim_crlf(text.trim())}${rq}"
+            let quoted: str = "${lq}${trim_crlf(text)}${rq}"
             tex.push_text_mode(quoted)
         },
         "mspace" => {
             let width_raw: str = match dom.attr_any(id, "width") { .Some(v) => v, .None => "0" }
-            let width: str = width_raw.trim()
+            let width: str = anydoc.shared.text.trim_unicode(width_raw)
             let negative: bool = width.starts_with("-") || width.starts_with("negative")
-            let stripped: str = try { width.strip_prefix("-")? } catch { NotFound => width.clone() }
+            let stripped: str = width.clone()
+            while stripped.starts_with("-") {
+                stripped = try { stripped.strip_prefix("-")? } catch { NotFound => stripped.clone() }
+            }
             let numstr: str = ""
             for ch in stripped.chars() {
                 let cu: u32 = ch.to_u64().to_u32()
@@ -141,7 +144,7 @@ fn walk_elem(dom: anydoc.package.xml.Dom, id: u64, mut tex: anydoc.shared.math.t
             let bevelled: bool = match dom.attr_any(id, "bevelled") { .Some(b) => b == "true", .None => false }
             let thin: bool = match dom.attr_any(id, "linethickness") {
                 .Some(t) => {
-                    let tt: str = t.trim()
+                    let tt: str = anydoc.shared.text.trim_unicode(t)
                     tt == "0" || tt == "0px"
                 },
                 .None => false,
@@ -229,7 +232,7 @@ fn walk_elem(dom: anydoc.package.xml.Dom, id: u64, mut tex: anydoc.shared.math.t
         "menclose" => {
             let notation: str = match dom.attr_any(id, "notation") { .Some(v) => v, .None => "longdiv" }
             let inner: anydoc.shared.math.tex.Tex = sub_children(dom, id)
-            let nparts: Vec<str> = notation.split_whitespace()
+            let nparts: Vec<str> = anydoc.shared.text.split_whitespace_unicode(notation)
             let first: str = if nparts.is_empty() { "" } else { nparts[0].clone() }
             if first == "box" || first == "roundedbox" {
                 tex.push_command("\\boxed", inner)
@@ -253,12 +256,13 @@ fn tex_annotation(dom: anydoc.package.xml.Dom, semantics: u64) -> Option<str> {
         if dom.elems[cid].local == "annotation" {
             match dom.attr_any(cid, "encoding") {
                 .Some(enc) => {
-                    let e: str = std.text.ascii_lower_str(enc.trim())
+                    let e: str = std.text.ascii_lower_str(anydoc.shared.text.trim_unicode(enc))
                     if e == "application/x-tex" || e == "tex" || e == "latex" || e == "application/x-latex" {
-                        let t: str = dom.text(cid).trim()
-                        if !t.is_empty() {
-                            return .Some(t)
+                        let t: str = anydoc.shared.text.trim_unicode(dom.text(cid))
+                        if t.is_empty() {
+                            return .None
                         }
+                        return .Some(t)
                     }
                 },
                 .None => {},
@@ -269,7 +273,7 @@ fn tex_annotation(dom: anydoc.package.xml.Dom, semantics: u64) -> Option<str> {
 }
 
 fn identifier(dom: anydoc.package.xml.Dom, id: u64, mut tex: anydoc.shared.math.tex.Tex) {
-    let text: str = dom.text(id).trim()
+    let text: str = anydoc.shared.text.trim_unicode(dom.text(id))
     if text.is_empty() {
         return
     }
@@ -320,7 +324,7 @@ fn identifier(dom: anydoc.package.xml.Dom, id: u64, mut tex: anydoc.shared.math.
 }
 
 fn operator(dom: anydoc.package.xml.Dom, id: u64, mut tex: anydoc.shared.math.tex.Tex) {
-    let text: str = dom.text(id).trim()
+    let text: str = anydoc.shared.text.trim_unicode(dom.text(id))
     if std.text.char_count(text) > 1u64 {
         let all_alpha: bool = true
         for ch in text.chars() {
@@ -425,7 +429,7 @@ fn under_over(dom: anydoc.package.xml.Dom, id: u64, mut tex: anydoc.shared.math.
 /// `body` with `mark` placed over or under it.
 fn decorate(dom: anydoc.package.xml.Dom, mark: u64, body: anydoc.shared.math.tex.Tex, over: bool, plain: bool) -> anydoc.shared.math.tex.Tex {
     let out: anydoc.shared.math.tex.Tex = anydoc.shared.math.tex.Tex.new()
-    let text: str = dom.text(mark).trim()
+    let text: str = anydoc.shared.text.trim_unicode(dom.text(mark))
     if !plain && std.text.char_count(text) == 1u64 {
         match first_char(text) {
             .Some(c) => match anydoc.shared.math.tex.accent(c) {
@@ -549,7 +553,7 @@ fn is_big_operator(dom: anydoc.package.xml.Dom, id: u64) -> bool {
         return false
     }
     let text: str = dom.text(id)
-    let trimmed: str = text.trim()
+    let trimmed: str = anydoc.shared.text.trim_unicode(text)
     if std.text.char_count(trimmed) != 1u64 {
         return false
     }
@@ -571,7 +575,7 @@ fn is_named_function(dom: anydoc.package.xml.Dom, id: u64) -> bool {
         return false
     }
     let text: str = dom.text(id)
-    let trimmed: str = text.trim()
+    let trimmed: str = anydoc.shared.text.trim_unicode(text)
     if std.text.char_count(trimmed) <= 1u64 {
         return false
     }

@@ -469,7 +469,7 @@ fn cell_text(
     match t {
         "s" => {
             let v: str = value
-            match parse_u64_opt(v.trim()) {
+            match parse_u64_opt(anydoc.shared.text.trim_unicode(v)) {
                 .Some(i) => {
                     if i < shared.len() {
                         format_as_text(fmt, shared[i])
@@ -494,7 +494,7 @@ fn cell_text(
             }
             format_as_text(fmt, text)
         },
-        "b" => match value.trim() {
+        "b" => match anydoc.shared.text.trim_unicode(value) {
             "1" => "TRUE",
             "true" => "TRUE",
             "0" => "FALSE",
@@ -504,7 +504,7 @@ fn cell_text(
         "e" => anydoc.shared.text.clean_text(value),
         "d" => anydoc.shared.text.clean_text(value),
         _ => {
-            let v: str = value.trim()
+            let v: str = anydoc.shared.text.trim_unicode(value)
             if v.is_empty() {
                 return ""
             }
@@ -1020,11 +1020,11 @@ fn parse_region(r: str) -> Option<(u32, u32, u32, u32)> {
         .Some(idx) => slice_owned(r, idx + 1u64, r.len()),
         .None => r.clone(),
     }
-    let (r1, c1) = match parse_ref(a.trim()) {
+    let (r1, c1) = match parse_ref(anydoc.shared.text.trim_unicode(a)) {
         .Some(x) => x,
         .None => return .None,
     }
-    let (r2, c2) = match parse_ref(b.trim()) {
+    let (r2, c2) = match parse_ref(anydoc.shared.text.trim_unicode(b)) {
         .Some(x) => x,
         .None => return .None,
     }
@@ -1037,6 +1037,6 @@ fn parse_region(r: str) -> Option<(u32, u32, u32, u32)> {
 
 /// XML schema boolean attribute.
 fn bool_attr(v: str) -> bool {
-    let t: str = v.trim()
+    let t: str = anydoc.shared.text.trim_unicode(v)
     t == "1" || t == "true"
 }

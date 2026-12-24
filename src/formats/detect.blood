@@ -90,7 +90,7 @@ fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
                 .Some(s) => s,
                 .None => return .None,
             }
-            return mimetype_format(mime.trim())
+            return mimetype_format(anydoc.shared.text.trim_unicode(mime))
         },
         _ => {},
     }
@@ -155,7 +155,7 @@ fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
                     .Some(fp) => {
                         if fp == "/" {
                             match manifest.attr(fe, MANIFEST_NS, "media-type") {
-                                .Some(mime) => return mimetype_format(mime.trim()),
+                                .Some(mime) => return mimetype_format(anydoc.shared.text.trim_unicode(mime)),
                                 .None => {},
                             }
                         }

@@ -562,7 +562,7 @@ pub fn walk_frame(
             .None => "",
         },
     }
-    let alt: str = anydoc.shared.text.clean_text(alt_raw.trim())
+    let alt: str = anydoc.shared.text.clean_text(anydoc.shared.text.trim_unicode(alt_raw))
     match dom.first_descendant(frame, anydoc.package.xml.NS_DRAW, "image") {
         .Some(image) => {
             let href: str = dom.attr(image, anydoc.package.xml.NS_XLINK, "href") ?? ""

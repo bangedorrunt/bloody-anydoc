@@ -23,7 +23,7 @@ pub fn normalize(inlines: Vec<anydoc.model.Inline>, rc: anydoc.render.ctx.Ctx) -
             if text.is_empty() {
                 continue
             }
-            let st: anydoc.model.Style = if text.trim_view().is_empty() { anydoc.model.Style.plain() } else { style }
+            let st: anydoc.model.Style = if anydoc.shared.text.trim_view_unicode(text).is_empty() { anydoc.model.Style.plain() } else { style }
             if !out.is_empty() {
                 let last_idx: u64 = out.len() - 1u64
                 let merged: Option<str> = .None
@@ -44,7 +44,7 @@ pub fn normalize(inlines: Vec<anydoc.model.Inline>, rc: anydoc.render.ctx.Ctx) -
                 let bridge: bool = false
                 let ws_text: str = ""
                 if out[last_idx] is .Text { text: ws, style: s } {
-                    if s == anydoc.model.Style.plain() && ws.trim_view().is_empty() {
+                    if s == anydoc.model.Style.plain() && anydoc.shared.text.trim_view_unicode(ws).is_empty() {
                         if out[prev_idx] is .Text { style: ps, .. } {
                             if ps == st {
                                 bridge = true
@@ -86,7 +86,7 @@ pub fn normalize(inlines: Vec<anydoc.model.Inline>, rc: anydoc.render.ctx.Ctx) -
         } else if inline is .LineBreak {
             out.push(Norm.LineBreak)
         } else if inline is .Math(tex) {
-            let tv: view str = tex.trim_view()
+            let tv: view str = anydoc.shared.text.trim_view_unicode(tex)
             if tv.is_empty() {
                 continue
             }
@@ -107,7 +107,7 @@ pub fn render_inlines_mode(inlines: Vec<anydoc.model.Inline>, ctx: anydoc.render
         if text.is_empty() {
             return ""
         }
-        let st: anydoc.model.Style = if text.trim_view().is_empty() { anydoc.model.Style.plain() } else { style }
+        let st: anydoc.model.Style = if anydoc.shared.text.trim_view_unicode(text).is_empty() { anydoc.model.Style.plain() } else { style }
         let out: str = ""
         render_text_run(text, st, ctx, anydoc.render.escape.EscapeOpts {
             at_line_start: false,
@@ -218,7 +218,7 @@ fn render_link(
             return
         }
     }
-    if label.trim().is_empty() {
+    if anydoc.shared.text.trim_unicode(label).is_empty() {
         if is_anchor {
             return
         }
@@ -236,11 +236,11 @@ fn render_image(
     mut out: str,
 ) {
     if source is .External(url) {
-        let alt_esc: str = anydoc.render.escape.escape_text(alt.trim_view(), ctx, anydoc.render.escape.EscapeOpts { in_label: true, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() })
+        let alt_esc: str = anydoc.render.escape.escape_text(anydoc.shared.text.trim_view_unicode(alt), ctx, anydoc.render.escape.EscapeOpts { in_label: true, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() })
         out.push("![${alt_esc}](${anydoc.render.escape.format_url(url)})")
     } else {
-        if !alt.trim_view().is_empty() {
-            out.push(anydoc.render.escape.escape_text(alt.trim_view(), ctx, anydoc.render.escape.EscapeOpts { in_label, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() }))
+        if !anydoc.shared.text.trim_view_unicode(alt).is_empty() {
+            out.push(anydoc.render.escape.escape_text(anydoc.shared.text.trim_view_unicode(alt), ctx, anydoc.render.escape.EscapeOpts { in_label, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() }))
         }
     }
 }
@@ -354,7 +354,7 @@ fn target_has_backtick(target: anydoc.model.LinkTarget) -> bool {
 fn emits_backtick(inlines: Vec<anydoc.model.Inline>) -> bool {
     for inline in inlines {
         if inline is .Text { text, style } {
-            if text.contains("`") || (style.code && !text.trim_view().is_empty()) {
+            if text.contains("`") || (style.code && !anydoc.shared.text.trim_view_unicode(text).is_empty()) {
                 return true
             }
         } else if inline is .Link { content, target } {
@@ -390,8 +390,8 @@ fn render_text_run(
         }))
         return
     }
-    let core_start: u64 = text.len() - text.trim_start_view().len()
-    let core_end: u64 = text.trim_end_view().len()
+    let core_start: u64 = text.len() - anydoc.shared.text.trim_start_view_unicode(text).len()
+    let core_end: u64 = anydoc.shared.text.trim_end_view_unicode(text).len()
     let leadv: view str = text[0u64..core_start]
     let corev: view str = text[core_start..core_end]
     let trailv: view str = text[core_end..]
@@ -444,7 +444,7 @@ fn render_text_run(
 pub fn push_math_span(tex: str, ctx: anydoc.render.escape.InlineContext, mut out: str) {
     let source: str = ""
     let backslashes: u64 = 0u64
-    for ch in tex.trim_view().chars() {
+    for ch in anydoc.shared.text.trim_view_unicode(tex).chars() {
         let c: u32 = ch.to_u64().to_u32()
         if c == 10u32 {
             source.push(" ")

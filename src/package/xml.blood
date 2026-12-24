@@ -331,12 +331,12 @@ fn to_utf8(bytes: Vec<u8>) -> str {
 fn declared_encoding(head: str) -> Option<str> {
     let idx: u64 = try { head.find("encoding")? } catch { NotFound => return .None }
     let rest: view str = head[idx + 8u64..]
-    let trimmed: view str = rest.trim_start_view()
+    let trimmed: view str = anydoc.shared.text.trim_start_view_unicode(rest)
     if !trimmed.starts_with("=") {
         return .None
     }
     let after_eq: view str = trimmed[1u64..]
-    let after: view str = after_eq.trim_start_view()
+    let after: view str = anydoc.shared.text.trim_start_view_unicode(after_eq)
     if after.is_empty() {
         return .None
     }

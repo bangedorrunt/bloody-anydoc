@@ -125,7 +125,7 @@ pub fn render_cell(cell: anydoc.model.Cell, rc: anydoc.render.ctx.Ctx) -> str {
     if cell.blocks.len() == 1u64 && cell.blocks[0] is .Paragraph(inlines) {
         let t: str = anydoc.render.inline.render_inlines(inlines, anydoc.render.escape.InlineContext.TableCell, rc)
         if !t.contains("\n") {
-            let trimmed: view str = t.trim_view()
+            let trimmed: view str = anydoc.shared.text.trim_view_unicode(t)
             if trimmed.is_empty() {
                 return ""
             }
@@ -142,7 +142,7 @@ pub fn render_cell(cell: anydoc.model.Cell, rc: anydoc.render.ctx.Ctx) -> str {
     let joined: str = std.text.join(parts, "<br>")
     let out_lines: Vec<str> = []
     for line in joined.lines() {
-        let tv: view str = line.trim_view()
+        let tv: view str = anydoc.shared.text.trim_view_unicode(line)
         if !tv.is_empty() {
             out_lines.push(tv.to_owned())
         }
@@ -153,13 +153,13 @@ pub fn render_cell(cell: anydoc.model.Cell, rc: anydoc.render.ctx.Ctx) -> str {
 fn cell_block_text(block: anydoc.model.Block, rc: anydoc.render.ctx.Ctx, mut parts: Vec<str>) {
     if block is .Heading { content, .. } {
         let t: str = anydoc.render.inline.render_inlines(content, anydoc.render.escape.InlineContext.TableCell, rc)
-        let tv: view str = t.trim_view()
+        let tv: view str = anydoc.shared.text.trim_view_unicode(t)
         if !tv.is_empty() {
             parts.push("**${tv}**")
         }
     } else if block is .Paragraph(inlines) {
         let t: str = anydoc.render.inline.render_inlines(inlines, anydoc.render.escape.InlineContext.TableCell, rc)
-        if !t.trim_view().is_empty() {
+        if !anydoc.shared.text.trim_view_unicode(t).is_empty() {
             parts.push(t)
         }
     } else if block is .List(list) {
@@ -207,14 +207,14 @@ fn cell_block_text(block: anydoc.model.Block, rc: anydoc.render.ctx.Ctx, mut par
             cell_block_text(b, rc, mut parts)
         }
     } else if block is .CodeBlock { text, .. } {
-        let t: str = text.trim()
+        let t: str = anydoc.shared.text.trim_unicode(text)
         if !t.is_empty() {
             let s: str = ""
             anydoc.render.inline.push_code_span(t, anydoc.render.escape.InlineContext.TableCell, mut s)
             parts.push(s)
         }
     } else if block is .Math(tex) {
-        if !tex.trim().is_empty() {
+        if !anydoc.shared.text.trim_unicode(tex).is_empty() {
             let s: str = ""
             anydoc.render.inline.push_math_span(tex, anydoc.render.escape.InlineContext.TableCell, mut s)
             parts.push(s)

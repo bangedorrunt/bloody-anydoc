@@ -781,7 +781,7 @@ priv fn bracket(
         } else {
             return .None
         }
-        let operand: Option<f64> = try { .Some(std.num.parse_f64(rest.trim())?) } catch { std.Malformed { .. } => .None }
+        let operand: Option<f64> = try { .Some(std.num.parse_f64(anydoc.shared.text.trim_unicode(rest))?) } catch { std.Malformed { .. } => .None }
         let v: f64 = match operand {
             .Some(x) => x,
             .None => return .None,
@@ -834,7 +834,7 @@ fn is_color(lower: str) -> bool {
     }
     if lower.starts_with("color") {
         let num: str = slice_owned(lower, 5u64, lower.len())
-        match parse_u32_trim(num.trim()) {
+        match parse_u32_trim(anydoc.shared.text.trim_unicode(num)) {
             .Some(n) => {
                 if n >= 1u32 && n <= 56u32 {
                     return true
