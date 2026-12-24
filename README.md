@@ -96,7 +96,7 @@ python3 scripts/bench.py --ref /tmp/anydoc-ref/target/release/examples/convert
 ```
 
 Latest results on Mikasa (macOS arm64, Apple M4 Max): Blood wins all 114
-benchmarks (99 individual + 14 format totals + total), 1.18x-1.75x faster;
+benchmarks (99 individual + 14 format totals + total), 1.05x-3.54x faster;
 full table in `reports/bench.md`.
 
 `scripts/diff.sh` builds `./anydoc` if needed and runs the differential tests
