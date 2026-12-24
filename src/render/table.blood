@@ -112,6 +112,20 @@ fn push_rendered_row(mut b: std.text.Builder, row: Vec<RenderedCell>) {
 
 /// Flatten arbitrary block content into a single table-cell line.
 pub fn render_cell(cell: anydoc.model.Cell, rc: anydoc.render.ctx.Ctx) -> str {
+    if cell.blocks.len() == 1u64 && cell.blocks[0] is .Paragraph(inlines) && inlines.len() == 1u64 && inlines[0] is .Text { text, style } && style == anydoc.model.Style.plain() && !text.contains("\n") {
+        let tv: view str = anydoc.shared.text.trim_view_unicode(text)
+        if tv.is_empty() {
+            return ""
+        }
+        return anydoc.render.escape.escape_text(tv, anydoc.render.escape.InlineContext.TableCell, anydoc.render.escape.EscapeOpts {
+            at_line_start: true,
+            styled: false,
+            trailing_active: false,
+            trailing_nonspace: false,
+            trailing_delims: anydoc.render.escape.Delims.empty(),
+            in_label: false,
+        })
+    }
     if cell.blocks.len() == 1u64 && cell.blocks[0] is .Paragraph(inlines) {
         let t: str = anydoc.render.inline.render_inlines(inlines, anydoc.render.escape.InlineContext.TableCell, rc)
         if !t.contains("\n") {

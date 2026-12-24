@@ -365,17 +365,16 @@ fn flush_paragraph(mut b: Builder) {
     if !b.inlines.is_empty() {
         let inlines: Vec<anydoc.model.Inline> = b.inlines.clone()
         b.inlines = []
-        if keeps_paragraph(inlines.clone()) {
+        if keeps_paragraph(inlines) {
             b.blocks.push(anydoc.model.Block.Paragraph(inlines))
         }
     }
     b.start_boundary = true
 }
 
-fn finish_builder(mut b: Builder) -> Vec<anydoc.model.Block> {
+fn finish_builder(move b: Builder) -> Vec<anydoc.model.Block> {
     flush_paragraph(mut b)
-    let out: Vec<anydoc.model.Block> = b.blocks.clone()
-    out
+    b.blocks
 }
 
 pub fn to_blocks(
@@ -387,7 +386,7 @@ pub fn to_blocks(
     let ctx: Ctx = Ctx { dom, css }
     let b: Builder = Builder { blocks: [], inlines: [], start_boundary: true }
     env = walk_children(ctx, move env, mut b, body, anydoc.shared.delta.StyleDelta.empty())?
-    let blocks: Vec<anydoc.model.Block> = finish_builder(mut b)
+    let blocks: Vec<anydoc.model.Block> = finish_builder(move b)
     .Ok((blocks, env))
 }
 
@@ -400,17 +399,19 @@ fn sub_blocks(
 ) -> Result<(Vec<anydoc.model.Block>, HtmlEnv), anydoc.error.ConvertError> {
     let b: Builder = Builder { blocks: [], inlines: [], start_boundary }
     env = walk_children(ctx, move env, mut b, elem, delta)?
-    let blocks: Vec<anydoc.model.Block> = finish_builder(mut b)
+    let blocks: Vec<anydoc.model.Block> = finish_builder(move b)
     .Ok((blocks, env))
 }
 
 fn element_props(ctx: Ctx, elem: u64) -> StyleProps {
+    if ctx.css.rules.is_empty() && !ctx.dom.has_attr(elem, "style") {
+        return StyleProps.empty()
+    }
     let classes: Vec<str> = match ctx.dom.attr_any(elem, "class") {
         .Some(c) => anydoc.shared.text.split_whitespace_unicode(c),
         .None => [],
     }
-    let local: str = ctx.dom.elems[elem].local.clone()
-    let matched: Vec<(u32, StyleProps)> = ctx.css.matching_rules(local, classes)
+    let matched: Vec<(u32, StyleProps)> = ctx.css.matching_rules(ctx.dom.elems[elem].local, classes)
     let entries: Vec<(u32, u64, StyleProps)> = []
     let idx: u64 = 0u64
     for (prio, props) in matched {
@@ -488,7 +489,7 @@ fn push_text(mut b: Builder, text: str, delta: anydoc.shared.delta.StyleDelta) {
     if collapsed.is_empty() {
         return
     }
-    let boundary: bool = at_space_boundary(b.inlines.clone(), b.start_boundary)
+    let boundary: bool = at_space_boundary(b.inlines, b.start_boundary)
     let final_text: str = if boundary {
         collapsed.trim_start().clone()
     } else {
@@ -513,7 +514,7 @@ fn walk_elem(
         _ => {},
     }
     let delta: anydoc.shared.delta.StyleDelta = merge_inline_tag(ctx.dom, elem, delta_in).merge(props.delta)
-    let local: str = ctx.dom.elems[elem].local.clone()
+    let local: str = ctx.dom.elems[elem].local
     if local == "h1" || local == "h2" || local == "h3" || local == "h4" || local == "h5" || local == "h6" {
         flush_paragraph(mut b)
         let lv: view str = local[1u64..]
@@ -521,21 +522,20 @@ fn walk_elem(
         let level: u8 = try { std.text.parse_u64(lv_owned)? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }.to_u8()
         let (content, env2) = inline_children(ctx, move env, mut b, elem, delta, true)?
         env = env2
-        let content2: Vec<anydoc.model.Inline> = content.clone()
-        anydoc.shared.delta.rebase_emphasis(mut content2, delta.resolve())
+        anydoc.shared.delta.rebase_emphasis(mut content, delta.resolve())
         let anchor: Option<str> = match ctx.dom.attr_any(elem, "id") {
             .Some(id) => .Some(env.anchor_id(id)),
             .None => .None,
         }
-        if !anydoc.model.inlines_are_empty(content2.clone()) {
-            b.blocks.push(anydoc.model.Block.Heading { level, anchor, content: content2 })
+        if !anydoc.model.inlines_are_empty(content) {
+            b.blocks.push(anydoc.model.Block.Heading { level, anchor, content })
         } else {
             let kept: Vec<anydoc.model.Inline> = []
             match anchor {
                 .Some(a) => kept.push(anydoc.model.Inline.Anchor(a)),
                 .None => {},
             }
-            for i in move content2 {
+            for i in move content {
                 match i {
                     anydoc.model.Inline.Anchor(_) => kept.push(i),
                     _ => {},
@@ -553,7 +553,7 @@ fn walk_elem(
         let (more, env2) = inline_children(ctx, move env, mut b, elem, delta, true)?
         env = env2
         content.append_move(move more)
-        if keeps_paragraph(content.clone()) {
+        if keeps_paragraph(content) {
             b.blocks.push(anydoc.model.Block.Paragraph(content))
         }
     } else if local == "ul" || local == "ol" {
@@ -567,7 +567,7 @@ fn walk_elem(
             if ctx.dom.elems[cid].local == "caption" {
                 let (content, env2) = inline_children(ctx, move env, mut b, cid, delta, true)?
                 env = env2
-                if keeps_paragraph(content.clone()) {
+                if keeps_paragraph(content) {
                     b.blocks.push(anydoc.model.Block.Paragraph(content))
                 }
                 break
@@ -657,7 +657,7 @@ fn walk_inline(
             .Some(href) => env.link_target(href),
             .None => .None,
         }
-        let boundary: bool = at_space_boundary(b.inlines.clone(), b.start_boundary)
+        let boundary: bool = at_space_boundary(b.inlines, b.start_boundary)
         let (content, env2) = inline_children(ctx, move env, mut b, elem, delta, boundary)?
         match target {
             .Some(t) => b.inlines.push(anydoc.model.Inline.Link { content, target: t }),

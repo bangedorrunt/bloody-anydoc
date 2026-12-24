@@ -373,7 +373,24 @@ fn escape_text_ascii(text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
 
 /// Escape Markdown syntax in document text.
 pub fn escape_text(text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
-    if anydoc.shared.text.is_ascii_str(text) {
+    let scan: u64 = 0u64
+    let ascii: bool = true
+    let special: bool = false
+    while scan < text.len() {
+        let c: u8 = text.byte(scan)
+        if c >= 128u8 {
+            ascii = false
+            break
+        }
+        if !special && (c == 92u8 || c == 36u8 || c == 96u8 || c == 42u8 || c == 95u8 || c == 126u8 || c == 91u8 || c == 60u8 || c == 38u8 || c == 33u8 || c == 35u8 || c == 45u8 || c == 43u8 || c == 62u8 || c == 61u8 || c == 10u8 || (c >= 48u8 && c <= 57u8 && opts.at_line_start && ctx == InlineContext.Block) || (c == 124u8 && ctx == InlineContext.TableCell) || (c == 93u8 && opts.in_label)) {
+            special = true
+        }
+        scan = scan + 1u64
+    }
+    if ascii && !special {
+        return std.text.concat(text, "")
+    }
+    if ascii {
         return escape_text_ascii(text, ctx, opts)
     }
     let chars: Vec<u32> = []

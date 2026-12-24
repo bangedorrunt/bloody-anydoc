@@ -72,20 +72,20 @@ fn Reader.new(delimiter: u8) -> Reader {
     Reader { at: 0u64, state: ST_START_RECORD, delimiter, done: false, buf: [] }
 }
 
-fn Reader.next_record(mut r: Reader, data: [u8]) -> Option<Vec<str>> {
+fn Reader.next_record(mut r: Reader, text: str) -> Option<Vec<str>> {
     if r.done {
         return .None
     }
     let fields: Vec<str> = []
     let delim: u8 = r.delimiter
-    let n: u64 = data.len()
+    let n: u64 = text.len()
     let at: u64 = r.at
     let state: u8 = r.state
     let fstart: u64 = at
     let quoted: bool = false
     let ended: bool = false
     while at < n {
-        let c: u8 = data[at]
+        let c: u8 = text.byte(at)
         if state == ST_START_RECORD {
             if c == 13u8 || c == 10u8 {
                 at = at + 1u64
@@ -116,7 +116,8 @@ fn Reader.next_record(mut r: Reader, data: [u8]) -> Option<Vec<str>> {
                     fields.push(bytes_to_str(r.buf.view_of()))
                     r.buf.clear()
                 } else {
-                    fields.push(bytes_to_str(data[fstart..at]))
+                    let fv: view str = text[fstart..at]
+                    fields.push(fv.to_owned())
                 }
                 state = ST_END_FIELD_DELIM
                 at = at + 1u64
@@ -127,7 +128,8 @@ fn Reader.next_record(mut r: Reader, data: [u8]) -> Option<Vec<str>> {
                     fields.push(bytes_to_str(r.buf.view_of()))
                     r.buf.clear()
                 } else {
-                    fields.push(bytes_to_str(data[fstart..at]))
+                    let fv: view str = text[fstart..at]
+                    fields.push(fv.to_owned())
                 }
                 state = if c == 13u8 { ST_CRLF } else { ST_END_RECORD }
                 at = at + 1u64
@@ -225,7 +227,8 @@ fn Reader.next_record(mut r: Reader, data: [u8]) -> Option<Vec<str>> {
             fields.push(bytes_to_str(r.buf.view_of()))
             r.buf.clear()
         } else {
-            fields.push(bytes_to_str(data[fstart..at]))
+            let fv: view str = text[fstart..at]
+                    fields.push(fv.to_owned())
         }
     } else {
         fields.push(bytes_to_str(r.buf.view_of()))
@@ -238,11 +241,6 @@ fn Reader.next_record(mut r: Reader, data: [u8]) -> Option<Vec<str>> {
 /// Trial-parse each candidate over the leading records and score by field
 /// consistency; comma wins ties.
 pub fn sniff_delimiter(text: str) -> u8 {
-    let data: Vec<u8> = std.bytes.of_str(text)
-    sniff_delimiter_bytes(data.view_of())
-}
-
-fn sniff_delimiter_bytes(data: [u8]) -> u8 {
     let candidates: [u8; 4] = [44u8, 59u8, 9u8, 124u8]
     let best_d: u8 = 44u8
     let best_score: u64 = 0u64
@@ -250,7 +248,7 @@ fn sniff_delimiter_bytes(data: [u8]) -> u8 {
         let r: Reader = Reader.new(d)
         let counts: Vec<u64> = []
         while counts.len() < 20u64 {
-            let rec: Option<Vec<str>> = Reader.next_record(mut r, data)
+            let rec: Option<Vec<str>> = Reader.next_record(mut r, text)
             let .Some(fields) = rec else { break }
             counts.push(fields.len())
         }
@@ -287,13 +285,11 @@ fn sniff_delimiter_bytes(data: [u8]) -> u8 {
 
 pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
     let text: str = decode(bytes)
-    let data_vec: Vec<u8> = std.bytes.of_str(text)
-    let data: [u8] = data_vec.view_of()
-    let delimiter: u8 = sniff_delimiter_bytes(data)
+    let delimiter: u8 = sniff_delimiter(text)
     let r: Reader = Reader.new(delimiter)
     let rows: Vec<Vec<anydoc.model.Cell>> = []
     while true {
-        let rec: Option<Vec<str>> = Reader.next_record(mut r, data)
+        let rec: Option<Vec<str>> = Reader.next_record(mut r, text)
         let .Some(fields) = rec else { break }
         let cells: Vec<anydoc.model.Cell> = []
         for f in move fields {

@@ -102,6 +102,15 @@ pub fn Dom.attr_unqualified(dom: Dom, id: u64, local: str) -> Option<str> {
 }
 
 /// Attribute by local name regardless of namespace.
+pub fn Dom.has_attr(dom: Dom, id: u64, local: str) -> bool {
+    for a in dom.elems[id].attrs {
+        if a.local == local {
+            return true
+        }
+    }
+    false
+}
+
 pub fn Dom.attr_any(dom: Dom, id: u64, local: str) -> Option<str> {
     for a in dom.elems[id].attrs {
         if a.local == local {
