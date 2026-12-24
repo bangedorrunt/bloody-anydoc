@@ -58,9 +58,14 @@ fn build_lists(entries: Vec<ListEntry>) -> Vec<anydoc.model.Block> {
         if level <= min_lvl {
             let entry: ListEntry = entries[i].clone()
             i = i + 1u64
+            let next_mismatch: bool = if cur_last == 18446744073709551615u64 {
+                true
+            } else {
+                cur_last + 1u64 != entry.number
+            }
             let split: bool = if has_current {
                 cur_key != entry.key
-                    || (entry.key.marker.ordered() && cur_last + 1u64 != entry.number)
+                    || (entry.key.marker.ordered() && next_mismatch)
             } else {
                 true
             }
