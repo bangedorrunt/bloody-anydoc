@@ -546,7 +546,7 @@ fn read_globals(
         return .Err(anydoc.error.malformed("workbook stream does not start with a BOF record"))
     }
     let mut_globals: Globals = Globals {
-        biff8: anydoc.shared.binary.get_u16(data, first.body_start) == .Some(0x0600u16),
+        biff8: body_u16(data, first.body_start, first.body_len, 0u64) == .Some(0x0600u16),
         date1904: false,
         encoding: 1252u16,
         sst: [],
@@ -577,20 +577,20 @@ fn read_globals(
                 } else if rec_type == FILEPASS {
                     return .Err(anydoc.error.ConvertError.Encrypted)
                 } else if rec_type == CODEPAGE {
-                    match anydoc.shared.binary.get_u16(data, rec.body_start) {
+                    match body_u16(data, rec.body_start, rec.body_len, 0u64) {
                         .Some(cp) => mut_globals.encoding = codepage_encoding(cp),
                         .None => {},
                     }
                 } else if rec_type == DATEMODE {
                     mut_globals.date1904 =
-                        anydoc.shared.binary.get_u16(data, rec.body_start) == .Some(1u16)
+                        body_u16(data, rec.body_start, rec.body_len, 0u64) == .Some(1u16)
                 } else if rec_type == BOUNDSHEET {
                     match read_boundsheet(data, rec.body_start, rec.body_len, mut_globals) {
                         .Some(sheet) => mut_globals.sheets.push(sheet),
                         .None => {},
                     }
                 } else if rec_type == FORMAT {
-                    match anydoc.shared.binary.get_u16(data, rec.body_start) {
+                    match body_u16(data, rec.body_start, rec.body_len, 0u64) {
                         .Some(ifmt) => {
                             let body_len: u64 = rec.body_len
                             if body_len >= 2u64 {
@@ -606,7 +606,7 @@ fn read_globals(
                     }
                 } else if rec_type == XF {
                     if xf_ifmts.len() <= 65535u64 {
-                        match anydoc.shared.binary.get_u16(data, rec.body_start + 2u64) {
+                        match body_u16(data, rec.body_start, rec.body_len, 2u64) {
                             .Some(ifmt) => xf_ifmts.push(ifmt),
                             .None => {},
                         }
@@ -655,10 +655,10 @@ fn read_boundsheet(
     body_len: u64,
     g: Globals,
 ) -> Option<BoundSheet> {
-    let offset: u64 = anydoc.shared.binary.get_u32(data, body_start)?.to_u64()
     if body_len < 6u64 {
         return .None
     }
+    let offset: u64 = anydoc.shared.binary.get_u32(data, body_start)?.to_u64()
     let state: u8 = data[body_start + 4u64] & 0x03u8
     if data[body_start + 5u64] == 0x06u8 {
         return .None
@@ -717,6 +717,29 @@ fn get_f64(data: [u8], off: u64) -> Option<f64> {
     .Some(std.f64.from_bits(lo | (hi << 32u64)))
 }
 
+/// Record-body-bounded fixed-field readers: a short body yields `None`
+/// instead of reading the next record's header bytes.
+fn body_u16(data: [u8], body_start: u64, body_len: u64, off: u64) -> Option<u16> {
+    if off > body_len || body_len - off < 2u64 {
+        return .None
+    }
+    anydoc.shared.binary.get_u16(data, body_start + off)
+}
+
+fn body_u32(data: [u8], body_start: u64, body_len: u64, off: u64) -> Option<u32> {
+    if off > body_len || body_len - off < 4u64 {
+        return .None
+    }
+    anydoc.shared.binary.get_u32(data, body_start + off)
+}
+
+fn body_f64(data: [u8], body_start: u64, body_len: u64, off: u64) -> Option<f64> {
+    if off > body_len || body_len - off < 8u64 {
+        return .None
+    }
+    get_f64(data, body_start + off)
+}
+
 /// What an OBJ needs from its shape: the cell the client anchor starts in,
 /// and whether the shape is hidden.
 @derive(Copy)
@@ -752,9 +775,9 @@ fn last_shape(data: [u8]) -> Option<Shape> {
                 } else {
                     if rec.rec_type == client_anchor {
                         let col_opt: Option<u16> =
-                            anydoc.shared.binary.get_u16(data, rec.body_start + 2u64)
+                            body_u16(data, rec.body_start, rec.body_len, 2u64)
                         let row_opt: Option<u16> =
-                            anydoc.shared.binary.get_u16(data, rec.body_start + 6u64)
+                            body_u16(data, rec.body_start, rec.body_len, 6u64)
                         match (col_opt, row_opt) {
                             (.Some(col), .Some(row)) => {
                                 anchor = .Some((row.to_u32(), col.to_u32()))
@@ -765,13 +788,17 @@ fn last_shape(data: [u8]) -> Option<Shape> {
                         let count: u64 = (rec.ver_inst >> 4u16).to_u64()
                         let i: u64 = 0u64
                         while i < count {
-                            let pid_opt: Option<u16> = anydoc.shared.binary.get_u16(
+                            let pid_opt: Option<u16> = body_u16(
                                 data,
-                                rec.body_start + i * 6u64,
+                                rec.body_start,
+                                rec.body_len,
+                                i * 6u64,
                             )
-                            let op_opt: Option<u32> = anydoc.shared.binary.get_u32(
+                            let op_opt: Option<u32> = body_u32(
                                 data,
-                                rec.body_start + i * 6u64 + 2u64,
+                                rec.body_start,
+                                rec.body_len,
+                                i * 6u64 + 2u64,
                             )
                             match (pid_opt, op_opt) {
                                 (.Some(pid), .Some(op)) => {
@@ -809,8 +836,8 @@ fn obj_checkbox(data: [u8], body_start: u64, body_len: u64) -> Option<bool> {
     let state: Option<u16> = .None
     let stop: bool = false
     while !stop {
-        let ft_opt: Option<u16> = anydoc.shared.binary.get_u16(data, body_start + off)
-        let cb_opt: Option<u16> = anydoc.shared.binary.get_u16(data, body_start + off + 2u64)
+        let ft_opt: Option<u16> = body_u16(data, body_start, body_len, off)
+        let cb_opt: Option<u16> = body_u16(data, body_start, body_len, off + 2u64)
         match (ft_opt, cb_opt) {
             (.Some(ft), .Some(cb)) => {
                 if ft == ft_end {
@@ -820,11 +847,13 @@ fn obj_checkbox(data: [u8], body_start: u64, body_len: u64) -> Option<bool> {
                     if off + 4u64 + cb_len > body_len {
                         return .None
                     }
-                    if ft == ft_cmo {
-                        is_checkbox = anydoc.shared.binary.get_u16(data, body_start + off + 4u64)
-                            == .Some(ot_checkbox)
-                    } else if ft == ft_cbls_data {
-                        state = anydoc.shared.binary.get_u16(data, body_start + off + 4u64)
+                    if cb_len >= 2u64 {
+                        if ft == ft_cmo {
+                            is_checkbox = body_u16(data, body_start, body_len, off + 4u64)
+                                == .Some(ot_checkbox)
+                        } else if ft == ft_cbls_data {
+                            state = body_u16(data, body_start, body_len, off + 4u64)
+                        }
                     }
                     off = off + 4u64 + cb_len
                 }
@@ -846,6 +875,9 @@ fn txo_text(data: [u8], segs: Vec<(u64, u64)>) -> Option<str> {
         return .None
     }
     let first: (u64, u64) = segs[0]
+    if first.1 < 12u64 {
+        return .None
+    }
     let remaining: u64 = anydoc.shared.binary.get_u16(data, first.0 + 10u64)?.to_u64()
     let units: Vec<u16> = []
     let rem: u64 = remaining
@@ -935,7 +967,7 @@ fn read_sheet(
         .None => return .Ok(.None),
     }
     if first.rec_type != BOF
-        || anydoc.shared.binary.get_u16(data, first.body_start + 2u64)
+        || body_u16(data, first.body_start, first.body_len, 2u64)
             != .Some(WORKSHEET_SUBSTREAM)
     {
         return .Ok(.None)
@@ -985,11 +1017,11 @@ fn read_sheet(
                     }
                 } else if rec_type == COLINFO {
                     let first_opt2: Option<u16> =
-                        anydoc.shared.binary.get_u16(data, body_start)
+                        body_u16(data, body_start, body_len, 0u64)
                     let last_opt: Option<u16> =
-                        anydoc.shared.binary.get_u16(data, body_start + 2u64)
+                        body_u16(data, body_start, body_len, 2u64)
                     let flags_opt: Option<u16> =
-                        anydoc.shared.binary.get_u16(data, body_start + 8u64)
+                        body_u16(data, body_start, body_len, 8u64)
                     match (first_opt2, last_opt, flags_opt) {
                         (.Some(first_c), .Some(last_c), .Some(flags)) => {
                             if flags & 0x01u16 != 0u16 && first_c <= last_c {
@@ -1000,8 +1032,7 @@ fn read_sheet(
                         _ => {},
                     }
                 } else if rec_type == MERGEDCELLS {
-                    let declared: u64 = anydoc.shared.binary
-                        .get_u16(data, body_start)
+                    let declared: u64 = body_u16(data, body_start, body_len, 0u64)
                         .unwrap_or(0u16)
                         .to_u64()
                     let avail: u64 = if body_len > 2u64 { (body_len - 2u64) / 8u64 } else { 0u64 }
@@ -1033,7 +1064,7 @@ fn read_sheet(
                 } else if rec_type == LABELSST {
                     match cell_ref(data, body_start, body_len) {
                         .Some((row, col, ixfe)) => {
-                            match anydoc.shared.binary.get_u32(data, body_start + 6u64) {
+                            match body_u32(data, body_start, body_len, 6u64) {
                                 .Some(isst) => {
                                     match globals.sst.get_view(isst.to_u64()) {
                                         .Some(text) => {
@@ -1097,7 +1128,7 @@ fn read_sheet(
                 } else if rec_type == NUMBER {
                     match cell_ref(data, body_start, body_len) {
                         .Some((row, col, ixfe)) => {
-                            match get_f64(data, body_start + 6u64) {
+                            match body_f64(data, body_start, body_len, 6u64) {
                                 .Some(n) => {
                                     let fmt: anydoc.formats.sheet.xlsx.CellFormat =
                                         globals_format(globals, ixfe)
@@ -1120,7 +1151,7 @@ fn read_sheet(
                 } else if rec_type == RK {
                     match cell_ref(data, body_start, body_len) {
                         .Some((row, col, ixfe)) => {
-                            match anydoc.shared.binary.get_u32(data, body_start + 6u64) {
+                            match body_u32(data, body_start, body_len, 6u64) {
                                 .Some(rk) => {
                                     let n: f64 = anydoc.formats.sheet.rk_number(rk)
                                     let fmt: anydoc.formats.sheet.xlsx.CellFormat =
@@ -1142,9 +1173,9 @@ fn read_sheet(
                         .None => {},
                     }
                 } else if rec_type == MULRK {
-                    let row_opt: Option<u16> = anydoc.shared.binary.get_u16(data, body_start)
+                    let row_opt: Option<u16> = body_u16(data, body_start, body_len, 0u64)
                     let col_first_opt: Option<u16> =
-                        anydoc.shared.binary.get_u16(data, body_start + 2u64)
+                        body_u16(data, body_start, body_len, 2u64)
                     match (row_opt, col_first_opt) {
                         (.Some(row), .Some(col_first)) => {
                             let pairs: u64 = if body_len > 6u64 {

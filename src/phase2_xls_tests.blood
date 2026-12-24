@@ -982,6 +982,357 @@ test "xls: form control checkboxes land in their anchor cell" {
     assert texts(first_table(doc)) == [["14", "", "", "[x] Roof", "[ ]"]]
 }
 
+priv fn sst1(s: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    put_u32(mut body, 0u64, 1u32)
+    put_u32(mut body, 4u64, 1u32)
+    for b in ustr(s) {
+        body.push(b)
+    }
+    rec(0x00FCu16, body)
+}
+
+priv fn biff5_stream(codepage_records: Vec<u8>, sheet_records: Vec<u8>) -> Vec<u8> {
+    let stream: Vec<u8> = bof(0x0005u16, 0x0500u16)
+    for b in codepage_records {
+        stream.push(b)
+    }
+    let xf: Vec<u8> = zeros(16u64)
+    put_u16(mut xf, 2u64, 0u16)
+    for b in rec(0x00E0u16, xf) {
+        stream.push(b)
+    }
+    let boundsheet: Vec<u8> = zeros(6u64)
+    boundsheet.push(1u8)
+    boundsheet.push(83u8)
+    let patch_at: u64 = stream.len() + 4u64
+    for b in rec(0x0085u16, boundsheet) {
+        stream.push(b)
+    }
+    for b in rec(0x000Au16, []) {
+        stream.push(b)
+    }
+    let offset: u32 = stream.len().to_u32()
+    put_u32(mut stream, patch_at, offset)
+    for b in bof(0x0010u16, 0x0500u16) {
+        stream.push(b)
+    }
+    for b in sheet_records {
+        stream.push(b)
+    }
+    for b in rec(0x000Au16, []) {
+        stream.push(b)
+    }
+    ole_with("Book", stream)
+}
+
+test "xls: short records do not read into the following record" {
+    // Short DATEMODE: the next record's type (1) must not switch to 1904.
+    let g1: Vec<u8> = rec(0x0022u16, [])
+    for b in rec(0x0001u16, []) {
+        g1.push(b)
+    }
+    let wb1: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [(164u16, "yyyy-mm-dd")],
+        xfs: [164u16],
+        sst: [g1],
+        sheets: [("S", 0u8, number(0u16, 0u16, 0u16, 100.0f64))],
+    }
+    let doc1: anydoc.model.Document = parse_xls(build_xls_wb(wb1))
+    assert texts(first_table(doc1)) == [["1900-04-09"]]
+
+    // Short XF: the next record's length (164) must not become its ifmt.
+    let g2: Vec<u8> = rec(0x00E0u16, [])
+    for b in rec(0x0000u16, zeros(164u64)) {
+        g2.push(b)
+    }
+    let wb2: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [(164u16, "yyyy-mm-dd")],
+        xfs: [0u16],
+        sst: [g2],
+        sheets: [("S", 0u8, number(0u16, 0u16, 1u16, 1.0f64))],
+    }
+    let doc2: anydoc.model.Document = parse_xls(build_xls_wb(wb2))
+    assert texts(first_table(doc2)) == [["1"]]
+
+    // Short COLINFO: the next record's header must not hide columns 0..6.
+    let s3: Vec<u8> = rec(0x007Du16, [])
+    for b in rec(0x0000u16, [0u8, 0u8, 0u8, 0u8, 1u8, 0u8]) {
+        s3.push(b)
+    }
+    for b in labelsst(0u16, 0u16, 0u16, 0u32) {
+        s3.push(b)
+    }
+    let wb3: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [sst1("X")],
+        sheets: [("S", 0u8, s3)],
+    }
+    let doc3: anydoc.model.Document = parse_xls(build_xls_wb(wb3))
+    assert texts(first_table(doc3)) == [["X"]]
+
+    // Short LABELSST: the next record's zero header must not become isst 0.
+    let s4: Vec<u8> = rec(0x00FDu16, cell6(0u16, 0u16, 0u16))
+    for b in rec(0x0000u16, []) {
+        s4.push(b)
+    }
+    for b in labelsst(0u16, 1u16, 0u16, 0u32) {
+        s4.push(b)
+    }
+    let wb4: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [sst1("X")],
+        sheets: [("S", 0u8, s4)],
+    }
+    let doc4: anydoc.model.Document = parse_xls(build_xls_wb(wb4))
+    assert texts(first_table(doc4)) == [["X"]]
+
+    // Short NUMBER: the next record's zero header must not become 0.0.
+    let s5: Vec<u8> = rec(0x0203u16, cell6(0u16, 0u16, 0u16))
+    for b in rec(0x0000u16, []) {
+        s5.push(b)
+    }
+    for b in rec(0x0000u16, []) {
+        s5.push(b)
+    }
+    for b in labelsst(0u16, 1u16, 0u16, 0u32) {
+        s5.push(b)
+    }
+    let wb5: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [sst1("X")],
+        sheets: [("S", 0u8, s5)],
+    }
+    let doc5: anydoc.model.Document = parse_xls(build_xls_wb(wb5))
+    assert texts(first_table(doc5)) == [["X"]]
+
+    // Short RK: the next record's zero header must not become rk 0.
+    let s6: Vec<u8> = rec(0x027Eu16, cell6(0u16, 0u16, 0u16))
+    for b in rec(0x0000u16, []) {
+        s6.push(b)
+    }
+    for b in labelsst(0u16, 1u16, 0u16, 0u32) {
+        s6.push(b)
+    }
+    let wb6: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [sst1("X")],
+        sheets: [("S", 0u8, s6)],
+    }
+    let doc6: anydoc.model.Document = parse_xls(build_xls_wb(wb6))
+    assert texts(first_table(doc6)) == [["X"]]
+
+    // Short OBJ: cb=1 fields must not read the following record's type byte.
+    let obj_body: Vec<u8> = [
+        0x15u8, 0x00u8, 0x01u8, 0x00u8, 0x0Bu8,
+        0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        0x12u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+    ]
+    let s7: Vec<u8> = msodrawing(0u16, 0u16, false)
+    for b in rec(0x005Du16, obj_body) {
+        s7.push(b)
+    }
+    for b in rec(0x0000u16, []) {
+        s7.push(b)
+    }
+    for b in txo("Box") {
+        s7.push(b)
+    }
+    for b in labelsst(0u16, 1u16, 0u16, 0u32) {
+        s7.push(b)
+    }
+    let wb7: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [sst1("X")],
+        sheets: [("S", 0u8, s7)],
+    }
+    let doc7: anydoc.model.Document = parse_xls(build_xls_wb(wb7))
+    assert texts(first_table(doc7)) == [["X"]]
+
+    // Short TXO: cchText at +10 must not read the CONTINUE body.
+    let s8: Vec<u8> = msodrawing(0u16, 0u16, false)
+    for b in obj(0x0Bu16, 1u16) {
+        s8.push(b)
+    }
+    for b in rec(0x01B6u16, []) {
+        s8.push(b)
+    }
+    for b in rec(0x003Cu16, [0x00u8, 66u8, 111u8, 120u8, 0u8, 0u8, 0x03u8, 0x00u8]) {
+        s8.push(b)
+    }
+    for b in labelsst(0u16, 1u16, 0u16, 0u32) {
+        s8.push(b)
+    }
+    let wb8: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [sst1("X")],
+        sheets: [("S", 0u8, s8)],
+    }
+    let doc8: anydoc.model.Document = parse_xls(build_xls_wb(wb8))
+    assert texts(first_table(doc8)) == [["[x]", "X"]]
+
+    // Short CLIENT_ANCHOR: row at +6 must not read the next OfficeArt record.
+    let children: Vec<u8> = []
+    put_u16(mut children, 0u64, 0u16)
+    put_u16(mut children, 2u64, 0xF010u16)
+    put_u32(mut children, 4u64, 4u32)
+    put_u16(mut children, 8u64, 0u16)
+    put_u16(mut children, 10u64, 3u16)
+    put_u16(mut children, 12u64, 0u16)
+    put_u16(mut children, 14u64, 0x0000u16)
+    put_u32(mut children, 16u64, 0u32)
+    let body9: Vec<u8> = []
+    put_u16(mut body9, 0u64, 0x000Fu16)
+    put_u16(mut body9, 2u64, 0xF004u16)
+    put_u32(mut body9, 4u64, children.len().to_u32())
+    for b in children {
+        body9.push(b)
+    }
+    let s9: Vec<u8> = rec(0x00ECu16, body9)
+    for b in obj(0x0Bu16, 1u16) {
+        s9.push(b)
+    }
+    for b in txo("Box") {
+        s9.push(b)
+    }
+    for b in label(0u16, 0u16, 0u16, "A") {
+        s9.push(b)
+    }
+    let wb9: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [],
+        sheets: [("S", 0u8, s9)],
+    }
+    let doc9: anydoc.model.Document = parse_xls(build_xls_wb(wb9))
+    assert texts(first_table(doc9)) == [["A"]]
+
+    // Short OPT: op at +2 must not read the next record's ver_inst.
+    let children2: Vec<u8> = []
+    put_u16(mut children2, 0u64, 0x0013u16)
+    put_u16(mut children2, 2u64, 0xF00Bu16)
+    put_u32(mut children2, 4u64, 4u32)
+    children2.push(0xBFu8)
+    children2.push(0x03u8)
+    children2.push(0x02u8)
+    children2.push(0x00u8)
+    let base: u64 = children2.len()
+    put_u16(mut children2, base, 0x0002u16)
+    put_u16(mut children2, base + 2u64, 0xF010u16)
+    put_u32(mut children2, base + 4u64, 18u32)
+    let anchor: Vec<u8> = zeros(18u64)
+    put_u16(mut anchor, 2u64, 0u16)
+    put_u16(mut anchor, 6u64, 0u16)
+    for b in anchor {
+        children2.push(b)
+    }
+    let body10: Vec<u8> = []
+    put_u16(mut body10, 0u64, 0x000Fu16)
+    put_u16(mut body10, 2u64, 0xF004u16)
+    put_u32(mut body10, 4u64, children2.len().to_u32())
+    for b in children2 {
+        body10.push(b)
+    }
+    let s10: Vec<u8> = rec(0x00ECu16, body10)
+    for b in obj(0x0Bu16, 1u16) {
+        s10.push(b)
+    }
+    for b in txo("Box") {
+        s10.push(b)
+    }
+    for b in label(0u16, 1u16, 0u16, "A") {
+        s10.push(b)
+    }
+    let wb10: XlsWb = XlsWb {
+        date1904: false,
+        filepass: false,
+        formats: [],
+        xfs: [0u16],
+        sst: [],
+        sheets: [("S", 0u8, s10)],
+    }
+    let doc10: anydoc.model.Document = parse_xls(build_xls_wb(wb10))
+    assert texts(first_table(doc10)) == [["[x] Box", "A"]]
+
+    // Short CODEPAGE: the next record's type (1250) must not switch decoding.
+    let cp_records: Vec<u8> = rec(0x0042u16, [])
+    for b in rec(0x04E2u16, []) {
+        cp_records.push(b)
+    }
+    let label_body: Vec<u8> = cell6(0u16, 0u16, 0u16)
+    put_u16(mut label_body, 6u64, 1u16)
+    label_body.push(0x8Cu8)
+    let sheet_cp: Vec<u8> = rec(0x0204u16, label_body)
+    let doc11: anydoc.model.Document = parse_xls(biff5_stream(cp_records, sheet_cp))
+    assert texts(first_table(doc11)) == [["\u{152}"]]
+
+    // Short BOF: the next record's type (0x0600) must not set biff8.
+    let stream12: Vec<u8> = rec(0x0809u16, [])
+    for b in rec(0x0600u16, []) {
+        stream12.push(b)
+    }
+    let xf12: Vec<u8> = zeros(20u64)
+    put_u16(mut xf12, 2u64, 0u16)
+    for b in rec(0x00E0u16, xf12) {
+        stream12.push(b)
+    }
+    let bs12: Vec<u8> = zeros(4u64)
+    bs12.push(0u8)
+    bs12.push(0u8)
+    for b in short_ustr("S") {
+        bs12.push(b)
+    }
+    let patch12: u64 = stream12.len() + 4u64
+    for b in rec(0x0085u16, bs12) {
+        stream12.push(b)
+    }
+    for b in rec(0x000Au16, []) {
+        stream12.push(b)
+    }
+    let offset12: u32 = stream12.len().to_u32()
+    put_u32(mut stream12, patch12, offset12)
+    for b in bof(0x0010u16, 0x0600u16) {
+        stream12.push(b)
+    }
+    let lb12: Vec<u8> = cell6(0u16, 0u16, 0u16)
+    put_u16(mut lb12, 6u64, 3u16)
+    lb12.push(97u8)
+    lb12.push(98u8)
+    lb12.push(99u8)
+    for b in rec(0x0204u16, lb12) {
+        stream12.push(b)
+    }
+    for b in rec(0x000Au16, []) {
+        stream12.push(b)
+    }
+    let doc12: anydoc.model.Document = parse_xls(ole_with("Workbook", stream12))
+    assert texts(first_table(doc12)) == [["abc"]]
+}
+
 // ---------------------------------------------------------------------------
 // XLSB helpers
 // ---------------------------------------------------------------------------
