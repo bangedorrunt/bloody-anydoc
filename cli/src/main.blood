@@ -7,6 +7,20 @@ fn write_stdout(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } 
     std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
 }
 
+priv fn write_file(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    let write_res: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write_all(fd, bytes.view_of())?) } catch { e => .Err(e) }
+    let close_res: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.close(move fd)?) } catch { e => .Err(e) }
+    match write_res {
+        .Err(e) => fail e,
+        .Ok(_) => {},
+    }
+    match close_res {
+        .Err(e) => fail e,
+        .Ok(_) => {},
+    }
+}
+
 priv fn file_stem(path: str) -> str {
     let base_start: u64 = 0u64
     if path.contains("/") {
@@ -104,7 +118,7 @@ pub fn main() -> u8 {
         }
         let chosen: Option<anydoc.Format> = match format {
             .Some(f) => .Some(f),
-            .None => match anydoc.Format.from_bytes(bytes.clone()) {
+            .None => match anydoc.Format.from_bytes(bytes) {
                 .Some(f) => .Some(f),
                 .None => anydoc.Format.from_path(input),
             },
@@ -116,13 +130,13 @@ pub fn main() -> u8 {
                 return 1u8
             },
         }
-        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes.clone(), .Some(fmt))
+        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(fmt))
         match res {
             .Ok(md) => {
                 let write_ok: bool = true
                 match output {
                     .Some(out) => {
-                        let w: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(out, std.bytes.of_str(md))?) } catch { e => .Err(e) }
+                        let w: Result<(), std.sys.IoError> = try { .Ok(write_file(out, std.bytes.of_str(md))?) } catch { e => .Err(e) }
                         match w {
                             .Ok(_) => {},
                             .Err(_) => {
@@ -168,7 +182,7 @@ pub fn main() -> u8 {
                         let ext: str = asset_extension(asset.media_type)
                         let name: str = "${stem}-${asset.id.index}.${ext}"
                         let target: str = std.path.join(dir, name)
-                        let w: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(target, asset.bytes.clone())?) } catch { e => .Err(e) }
+                        let w: Result<(), std.sys.IoError> = try { .Ok(write_file(target, asset.bytes)?) } catch { e => .Err(e) }
                         match w {
                             .Ok(_) => {},
                             .Err(_) => {

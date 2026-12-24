@@ -17,93 +17,82 @@ enum Norm {
 /// whitespace-only runs, merges adjacent same-style runs, and re-joins styled
 /// runs split only by whitespace.
 pub fn normalize(inlines: Vec<anydoc.model.Inline>, rc: anydoc.render.ctx.Ctx) -> Vec<Norm> {
-    let out: Vec<Norm> = []
-    let items: Vec<anydoc.model.Inline> = inlines.clone()
-    for inline in move items {
-        match inline {
-            anydoc.model.Inline.Text { text, style } => {
-                if text.is_empty() {
+    let out: Vec<Norm> = Vec.with_capacity(inlines.len())
+    for inline in inlines {
+        if inline is .Text { text, style } {
+            if text.is_empty() {
+                continue
+            }
+            let st: anydoc.model.Style = if text.trim_view().is_empty() { anydoc.model.Style.plain() } else { style }
+            if !out.is_empty() {
+                let last_idx: u64 = out.len() - 1u64
+                let merged: Option<str> = .None
+                if out[last_idx] is .Text { text: prev, style: prev_style } {
+                    if prev_style == st {
+                        merged = .Some("${prev}${text}")
+                    }
+                }
+                if merged is .Some(m) {
+                    out.truncate(last_idx)
+                    out.push(Norm.Text { text: m.clone(), style: st })
                     continue
                 }
-                let st: anydoc.model.Style = if text.trim().is_empty() { anydoc.model.Style.plain() } else { style }
-                if !out.is_empty() {
-                    let last_idx: u64 = out.len() - 1u64
-                    let last: Norm = out[last_idx].clone()
-                    match last {
-                        Norm.Text { text: prev, style: prev_style } => {
-                            if prev_style == st {
-                                let merged: str = "${prev}${text}"
-                                out[last_idx] = Norm.Text { text: merged, style: st }
-                                continue
+            }
+            if st != anydoc.model.Style.plain() && !st.code && out.len() >= 2u64 {
+                let last_idx: u64 = out.len() - 1u64
+                let prev_idx: u64 = out.len() - 2u64
+                let bridge: bool = false
+                let ws_text: str = ""
+                if out[last_idx] is .Text { text: ws, style: s } {
+                    if s == anydoc.model.Style.plain() && ws.trim_view().is_empty() {
+                        if out[prev_idx] is .Text { style: ps, .. } {
+                            if ps == st {
+                                bridge = true
+                                ws_text = ws.clone()
                             }
-                        },
-                        _ => {},
+                        }
                     }
                 }
-                if st != anydoc.model.Style.plain() && !st.code && out.len() >= 2u64 {
-                    let last_idx: u64 = out.len() - 1u64
-                    let prev_idx: u64 = out.len() - 2u64
-                    let last: Norm = out[last_idx].clone()
-                    let prev: Norm = out[prev_idx].clone()
-                    let bridge: bool = false
-                    let ws_text: str = ""
-                    match last {
-                        Norm.Text { text: ws, style: s } => {
-                            if s == anydoc.model.Style.plain() && ws.trim().is_empty() {
-                                match prev {
-                                    Norm.Text { style: ps, .. } => {
-                                        if ps == st {
-                                            bridge = true
-                                            ws_text = ws
-                                        }
-                                    },
-                                    _ => {},
-                                }
-                            }
-                        },
-                        _ => {},
+                if bridge {
+                    let merged2: Option<str> = .None
+                    if out[prev_idx] is .Text { text: prev_text, .. } {
+                        merged2 = .Some("${prev_text}${ws_text}${text}")
                     }
-                    if bridge {
+                    if merged2 is .Some(m2) {
                         out.truncate(last_idx)
-                        let prev2: Norm = out[prev_idx].clone()
-                        match prev2 {
-                            Norm.Text { text: prev_text, .. } => {
-                                let merged: str = "${prev_text}${ws_text}${text}"
-                                out[prev_idx] = Norm.Text { text: merged, style: st }
-                            },
-                            _ => {},
-                        }
+                        out[prev_idx] = Norm.Text { text: m2.clone(), style: st }
                         continue
                     }
                 }
-                out.push(Norm.Text { text, style: st })
-            },
-            anydoc.model.Inline.Link { content, target } => {
-                if target.is_empty() {
-                    if !anydoc.model.inlines_are_empty(content.clone()) {
-                        let sub: Vec<Norm> = normalize(content, rc)
-                        out.append_move(move sub)
-                    }
-                    continue
+            }
+            out.push(Norm.Text { text: text.clone(), style: st })
+        } else if inline is .Link { content, target } {
+            if target.is_empty() {
+                if !anydoc.model.inlines_are_empty(content) {
+                    let sub: Vec<Norm> = normalize(content, rc)
+                    out.append_move(move sub)
                 }
-                out.push(Norm.Link { content, target })
-            },
-            anydoc.model.Inline.Image { alt, source } => out.push(Norm.Image { alt, source }),
-            anydoc.model.Inline.Anchor(id) => {
-                match rc.anchors.html_id(id) {
-                    .None => continue,
-                    .Some(_) => out.push(Norm.Anchor(id)),
-                }
-            },
-            anydoc.model.Inline.NoteRef(id) => out.push(Norm.NoteRef(id)),
-            anydoc.model.Inline.LineBreak => out.push(Norm.LineBreak),
-            anydoc.model.Inline.Math(tex) => {
-                if tex.trim().is_empty() {
-                    continue
-                }
-                out.push(Norm.Math(tex.trim().clone()))
-            },
-            anydoc.model.Inline.Checkbox(checked) => out.push(Norm.Checkbox(checked)),
+                continue
+            }
+            out.push(Norm.Link { content: content.clone(), target: target.clone() })
+        } else if inline is .Image { alt, source } {
+            out.push(Norm.Image { alt: alt.clone(), source: source.clone() })
+        } else if inline is .Anchor(id) {
+            if rc.anchors.html_id(id) is .Some(_) {
+                out.push(Norm.Anchor(id.clone()))
+            }
+        } else if inline is .NoteRef(id) {
+            out.push(Norm.NoteRef(id.clone()))
+        } else if inline is .LineBreak {
+            out.push(Norm.LineBreak)
+        } else if inline is .Math(tex) {
+            let tv: view str = tex.trim_view()
+            if tv.is_empty() {
+                continue
+            }
+            out.push(Norm.Math(tv.to_owned()))
+        } else if inline is .Checkbox(checked) {
+            out.push(Norm.Checkbox(checked))
         }
     }
     out
@@ -114,77 +103,92 @@ pub fn render_inlines(inlines: Vec<anydoc.model.Inline>, ctx: anydoc.render.esca
 }
 
 pub fn render_inlines_mode(inlines: Vec<anydoc.model.Inline>, ctx: anydoc.render.escape.InlineContext, in_label: bool, rc: anydoc.render.ctx.Ctx) -> str {
+    if inlines.len() == 1u64 && inlines[0] is .Text { text, style } {
+        if text.is_empty() {
+            return ""
+        }
+        let st: anydoc.model.Style = if text.trim_view().is_empty() { anydoc.model.Style.plain() } else { style }
+        let out: str = ""
+        render_text_run(text, st, ctx, anydoc.render.escape.EscapeOpts {
+            at_line_start: false,
+            styled: false,
+            trailing_active: false,
+            trailing_nonspace: false,
+            trailing_delims: anydoc.render.escape.Delims.empty(),
+            in_label,
+        }, mut out)
+        return out
+    }
     let runs: Vec<Norm> = normalize(inlines, rc)
-    let suffix: Vec<anydoc.render.escape.Delims> = delims_ahead(runs.clone(), rc)
+    let suffix: Vec<anydoc.render.escape.Delims> = delims_ahead(runs, rc)
     let out: str = ""
     let idx: u64 = 0u64
     while idx < runs.len() {
-        let run: Norm = runs[idx].clone()
-        match run {
-            Norm.Text { text, style } => {
-                let next: Option<Norm> = if idx + 1u64 < runs.len() { .Some(runs[idx + 1u64].clone()) } else { .None }
-                let next_active: bool = false
-                match next {
-                    .Some(Norm.Link { .. }) | .Some(Norm.Image { .. }) | .Some(Norm.NoteRef(_)) | .Some(Norm.Math(_)) => next_active = true,
-                    .Some(Norm.Text { style: ns, .. }) => {
-                        if ns != anydoc.model.Style.plain() {
-                            next_active = true
-                        }
-                    },
-                    _ => {},
-                }
-                let next_nonspace: bool = false
-                match next {
-                    .Some(Norm.Anchor(_)) | .Some(Norm.Checkbox(_)) => next_nonspace = true,
-                    .Some(Norm.LineBreak) => {
-                        if ctx != anydoc.render.escape.InlineContext.Heading {
-                            next_nonspace = true
-                        }
-                    },
-                    _ => {},
-                }
-                let opts: anydoc.render.escape.EscapeOpts = anydoc.render.escape.EscapeOpts {
-                    trailing_active: next_active,
-                    trailing_nonspace: next_nonspace,
-                    trailing_delims: suffix[idx + 1u64],
-                    in_label,
-                    at_line_start: false,
-                    styled: false,
-                }
-                render_text_run(text, style, ctx, opts, mut out)
-            },
-            Norm.NoteRef(id) => {
-                match rc.nums.lookup(id) {
-                    .Some(num) => out.push("[^${num}]"),
-                    .None => {},
-                }
-            },
-            Norm.Link { content, target } => render_link(content, target, ctx, rc, mut out),
-            Norm.Image { alt, source } => render_image(alt, source, ctx, in_label, mut out),
-            Norm.Anchor(id) => {
-                match rc.anchors.html_id(id) {
-                    .Some(html_id) => out.push("<a id=\"${html_id}\"></a>"),
-                    .None => {},
-                }
-            },
-            Norm.LineBreak => {
-                if ctx == anydoc.render.escape.InlineContext.Block {
-                    out.push("\\\n")
-                } else if ctx == anydoc.render.escape.InlineContext.Heading {
-                    out.push(" ")
-                } else {
-                    out.push("\n")
-                }
-            },
-            Norm.Math(tex) => push_math_span(tex, ctx, mut out),
-            Norm.Checkbox(checked) => {
-                out.push(anydoc.model.checkbox_text(checked))
-                if idx + 1u64 < runs.len() {
-                    if !starts_with_space(runs[idx + 1u64].clone()) {
-                        out.push(" ")
+        if runs[idx] is .Text { text, style } {
+            let next_active: bool = false
+            let next_nonspace: bool = false
+            if idx + 1u64 < runs.len() {
+                if runs[idx + 1u64] is .Link { .. } {
+                    next_active = true
+                } else if runs[idx + 1u64] is .Image { .. } {
+                    next_active = true
+                } else if runs[idx + 1u64] is .NoteRef(_) {
+                    next_active = true
+                } else if runs[idx + 1u64] is .Math(_) {
+                    next_active = true
+                } else if runs[idx + 1u64] is .Text { style: ns, .. } {
+                    if ns != anydoc.model.Style.plain() {
+                        next_active = true
                     }
                 }
-            },
+                if runs[idx + 1u64] is .Anchor(_) {
+                    next_nonspace = true
+                } else if runs[idx + 1u64] is .Checkbox(_) {
+                    next_nonspace = true
+                } else if runs[idx + 1u64] is .LineBreak {
+                    if ctx != anydoc.render.escape.InlineContext.Heading {
+                        next_nonspace = true
+                    }
+                }
+            }
+            let opts: anydoc.render.escape.EscapeOpts = anydoc.render.escape.EscapeOpts {
+                trailing_active: next_active,
+                trailing_nonspace: next_nonspace,
+                trailing_delims: suffix[idx + 1u64],
+                in_label,
+                at_line_start: false,
+                styled: false,
+            }
+            render_text_run(text, style, ctx, opts, mut out)
+        } else if runs[idx] is .NoteRef(id) {
+            if rc.nums.lookup(id) is .Some(num) {
+                out.push("[^${num}]")
+            }
+        } else if runs[idx] is .Link { content, target } {
+            render_link(content, target, ctx, rc, mut out)
+        } else if runs[idx] is .Image { alt, source } {
+            render_image(alt, source, ctx, in_label, mut out)
+        } else if runs[idx] is .Anchor(id) {
+            if rc.anchors.html_id(id) is .Some(html_id) {
+                out.push("<a id=\"${html_id}\"></a>")
+            }
+        } else if runs[idx] is .LineBreak {
+            if ctx == anydoc.render.escape.InlineContext.Block {
+                out.push("\\\n")
+            } else if ctx == anydoc.render.escape.InlineContext.Heading {
+                out.push(" ")
+            } else {
+                out.push("\n")
+            }
+        } else if runs[idx] is .Math(tex) {
+            push_math_span(tex, ctx, mut out)
+        } else if runs[idx] is .Checkbox(checked) {
+            out.push(anydoc.model.checkbox_text(checked))
+            if idx + 1u64 < runs.len() {
+                if !starts_with_space(runs[idx + 1u64]) {
+                    out.push(" ")
+                }
+            }
         }
         idx = idx + 1u64
     }
@@ -198,24 +202,25 @@ fn render_link(
     rc: anydoc.render.ctx.Ctx,
     mut out: str,
 ) {
-    let label: str = render_inlines_mode(content.clone(), ctx, true, rc)
-    let url: str = match target {
-        anydoc.model.LinkTarget.External(u) => u,
-        anydoc.model.LinkTarget.Relative(u) => u,
-        anydoc.model.LinkTarget.Anchor(id) => {
-            match rc.anchors.fragment(id) {
-                .Some(fragment) => "#${fragment}",
-                .None => {
-                    out.push(render_inlines_mode(content, ctx, false, rc))
-                    return
-                },
-            }
-        },
+    let label: str = render_inlines_mode(content, ctx, true, rc)
+    let url: str = ""
+    let is_anchor: bool = false
+    if target is .External(u) {
+        url = u.clone()
+    } else if target is .Relative(u) {
+        url = u.clone()
+    } else if target is .Anchor(id) {
+        is_anchor = true
+        if rc.anchors.fragment(id) is .Some(fragment) {
+            url = "#${fragment}"
+        } else {
+            out.push(render_inlines_mode(content, ctx, false, rc))
+            return
+        }
     }
     if label.trim().is_empty() {
-        match target {
-            anydoc.model.LinkTarget.Anchor(_) => return,
-            _ => {},
+        if is_anchor {
+            return
         }
         out.push("[${anydoc.render.escape.escape_url_as_text(url, ctx)}](${anydoc.render.escape.format_url(url)})")
     } else {
@@ -230,23 +235,20 @@ fn render_image(
     in_label: bool,
     mut out: str,
 ) {
-    match source {
-        anydoc.model.ImageSource.External(url) => {
-            let alt_esc: str = anydoc.render.escape.escape_text(alt.trim(), ctx, anydoc.render.escape.EscapeOpts { in_label: true, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() })
-            out.push("![${alt_esc}](${anydoc.render.escape.format_url(url)})")
-        },
-        anydoc.model.ImageSource.Asset(_) | anydoc.model.ImageSource.Unavailable => {
-            if !alt.trim().is_empty() {
-                out.push(anydoc.render.escape.escape_text(alt.trim(), ctx, anydoc.render.escape.EscapeOpts { in_label, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() }))
-            }
-        },
+    if source is .External(url) {
+        let alt_esc: str = anydoc.render.escape.escape_text(alt.trim_view(), ctx, anydoc.render.escape.EscapeOpts { in_label: true, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() })
+        out.push("![${alt_esc}](${anydoc.render.escape.format_url(url)})")
+    } else {
+        if !alt.trim_view().is_empty() {
+            out.push(anydoc.render.escape.escape_text(alt.trim_view(), ctx, anydoc.render.escape.EscapeOpts { in_label, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() }))
+        }
     }
 }
 
 /// The delimiters each suffix of `runs` emits, indexed by where the suffix
 /// starts.
 fn delims_ahead(runs: Vec<Norm>, rc: anydoc.render.ctx.Ctx) -> Vec<anydoc.render.escape.Delims> {
-    let suffix: Vec<anydoc.render.escape.Delims> = []
+    let suffix: Vec<anydoc.render.escape.Delims> = Vec.with_capacity(runs.len() + 1u64)
     let i: u64 = 0u64
     while i <= runs.len() {
         suffix.push(anydoc.render.escape.Delims.empty())
@@ -256,7 +258,7 @@ fn delims_ahead(runs: Vec<Norm>, rc: anydoc.render.ctx.Ctx) -> Vec<anydoc.render
     while idx > 0u64 {
         let cur: u64 = idx - 1u64
         let delims: anydoc.render.escape.Delims = suffix[cur + 1u64]
-        delims.union(delims_of(runs[cur].clone(), rc))
+        delims.union(delims_of(runs[cur], rc))
         suffix[cur] = delims
         idx = cur
     }
@@ -266,125 +268,103 @@ fn delims_ahead(runs: Vec<Norm>, rc: anydoc.render.ctx.Ctx) -> Vec<anydoc.render
 /// What one run contributes to a later run's pairing partners.
 fn delims_of(run: Norm, rc: anydoc.render.ctx.Ctx) -> anydoc.render.escape.Delims {
     let delims: anydoc.render.escape.Delims = anydoc.render.escape.Delims.empty()
-    match run {
-        Norm.Text { style, .. } => {
-            if style.code {
+    if run is .Text { text, style } {
+        if style.code {
+            delims.insert(96u32)
+        } else if style == anydoc.model.Style.plain() {
+            delims.insert_closers(text)
+        } else {
+            if style.bold || style.italic {
+                delims.insert(42u32)
+            }
+            if style.strike {
+                delims.insert(126u32)
+            }
+            if text.contains("`") {
                 delims.insert(96u32)
-            } else if style == anydoc.model.Style.plain() {
-                let text: str = match run {
-                    Norm.Text { text, .. } => text,
-                    _ => "",
-                }
-                delims.insert_closers(text)
-            } else {
-                let text: str = match run {
-                    Norm.Text { text, .. } => text,
-                    _ => "",
-                }
-                if style.bold || style.italic {
-                    delims.insert(42u32)
-                }
-                if style.strike {
-                    delims.insert(126u32)
-                }
-                if text.contains("`") {
-                    delims.insert(96u32)
-                }
-                if text.contains("]") {
-                    delims.insert(93u32)
-                }
-                let masked: str = ""
-                for ch in text.chars() {
-                    let c: u32 = ch.to_u64().to_u32()
-                    if c != 36u32 && !anydoc.shared.text.is_whitespace(c) {
-                        masked.push("x")
-                    } else {
-                        masked.push(std.text.from_scalar(c))
-                    }
-                }
-                delims.insert_closers(masked)
             }
-        },
-        Norm.Link { content, target } => {
-            let unresolved: bool = false
-            match target {
-                anydoc.model.LinkTarget.Anchor(id) => {
-                    match rc.anchors.fragment(id) {
-                        .None => unresolved = true,
-                        .Some(_) => {},
-                    }
-                },
-                _ => {},
+            if text.contains("]") {
+                delims.insert(93u32)
             }
-            if unresolved {
-                let sub: Vec<Norm> = normalize(content, rc)
-                for r in move sub {
-                    delims.union(delims_of(r, rc))
-                }
-            } else {
-                if emits_backtick(content.clone()) || target_has_backtick(target) {
-                    delims.insert(96u32)
+            let masked: str = ""
+            for ch in text.chars() {
+                let c: u32 = ch.to_u64().to_u32()
+                if c != 36u32 && !anydoc.shared.text.is_whitespace(c) {
+                    masked.push("x")
+                } else {
+                    std.text.push_char(mut masked, ch)
                 }
             }
-        },
-        Norm.Image { alt, source } => {
-            match source {
-                anydoc.model.ImageSource.External(_) => {
-                    if alt.contains("`") {
-                        delims.insert(96u32)
-                    }
-                },
-                anydoc.model.ImageSource.Asset(_) | anydoc.model.ImageSource.Unavailable => delims.insert_closers(alt),
+            delims.insert_closers(masked)
+        }
+    } else if run is .Link { content, target } {
+        let unresolved: bool = false
+        if target is .Anchor(id) {
+            if rc.anchors.fragment(id) is .None {
+                unresolved = true
             }
-        },
-        _ => {},
+        }
+        if unresolved {
+            let sub: Vec<Norm> = normalize(content, rc)
+            for r in move sub {
+                delims.union(delims_of(r, rc))
+            }
+        } else {
+            if emits_backtick(content) || target_has_backtick(target) {
+                delims.insert(96u32)
+            }
+        }
+    } else if run is .Image { alt, source } {
+        if source is .External(_) {
+            if alt.contains("`") {
+                delims.insert(96u32)
+            }
+        } else {
+            delims.insert_closers(alt)
+        }
     }
     delims
 }
 
 fn starts_with_space(run: Norm) -> bool {
-    match run {
-        Norm.Text { text, .. } => {
-            for ch in text.chars() {
-                return anydoc.shared.text.is_whitespace(ch.to_u64().to_u32())
-            }
-            false
-        },
-        Norm.LineBreak => true,
-        _ => false,
+    if run is .Text { text, .. } {
+        for ch in text.chars() {
+            return anydoc.shared.text.is_whitespace(ch.to_u64().to_u32())
+        }
+        false
+    } else if run is .LineBreak {
+        true
+    } else {
+        false
     }
 }
 
 fn target_has_backtick(target: anydoc.model.LinkTarget) -> bool {
-    match target {
-        anydoc.model.LinkTarget.External(url) => url.contains("`"),
-        anydoc.model.LinkTarget.Relative(url) => url.contains("`"),
-        anydoc.model.LinkTarget.Anchor(_) => false,
+    if target is .External(url) {
+        url.contains("`")
+    } else if target is .Relative(url) {
+        url.contains("`")
+    } else {
+        false
     }
 }
 
 /// True when rendering `inlines` inside a link label emits a backtick an
 /// earlier raw one can pair with.
 fn emits_backtick(inlines: Vec<anydoc.model.Inline>) -> bool {
-    let items: Vec<anydoc.model.Inline> = inlines.clone()
-    for inline in move items {
-        match inline {
-            anydoc.model.Inline.Text { text, style } => {
-                if text.contains("`") || (style.code && !text.trim().is_empty()) {
-                    return true
-                }
-            },
-            anydoc.model.Inline.Link { content, target } => {
-                if emits_backtick(content) || target_has_backtick(target) {
-                    return true
-                }
-            },
-            anydoc.model.Inline.Image { alt, .. } => {
-                if alt.contains("`") {
-                    return true
-                }
-            },
-            _ => {},
+    for inline in inlines {
+        if inline is .Text { text, style } {
+            if text.contains("`") || (style.code && !text.trim_view().is_empty()) {
+                return true
+            }
+        } else if inline is .Link { content, target } {
+            if emits_backtick(content) || target_has_backtick(target) {
+                return true
+            }
+        } else if inline is .Image { alt, .. } {
+            if alt.contains("`") {
+                return true
+            }
         }
     }
     false
@@ -410,8 +390,8 @@ fn render_text_run(
         }))
         return
     }
-    let core_start: u64 = text.len() - text.trim_start().len()
-    let core_end: u64 = text.trim_end().len()
+    let core_start: u64 = text.len() - text.trim_start_view().len()
+    let core_end: u64 = text.trim_end_view().len()
     let leadv: view str = text[0u64..core_start]
     let corev: view str = text[core_start..core_end]
     let trailv: view str = text[core_end..]
@@ -464,14 +444,14 @@ fn render_text_run(
 pub fn push_math_span(tex: str, ctx: anydoc.render.escape.InlineContext, mut out: str) {
     let source: str = ""
     let backslashes: u64 = 0u64
-    for ch in tex.trim().chars() {
+    for ch in tex.trim_view().chars() {
         let c: u32 = ch.to_u64().to_u32()
         if c == 10u32 {
             source.push(" ")
         } else if c == 36u32 && backslashes % 2u64 == 0u64 {
             source.push("\\$")
         } else {
-            source.push(std.text.from_scalar(c))
+            std.text.push_char(mut source, ch)
         }
         if c == 92u32 {
             backslashes = backslashes + 1u64
@@ -488,7 +468,7 @@ pub fn push_math_span(tex: str, ctx: anydoc.render.escape.InlineContext, mut out
             if c == 124u32 && bs % 2u64 == 0u64 {
                 escaped.push("\\")
             }
-            escaped.push(std.text.from_scalar(c))
+            std.text.push_char(mut escaped, ch)
             if c == 92u32 {
                 bs = bs + 1u64
             } else {

@@ -59,16 +59,39 @@ blood test               # 499 tests (unit, fixture snapshot, property, verify m
 blood lint src cli/src   # 0 warnings (advice only)
 blood build              # builds ./anydoc
 ./anydoc reference/anydoc/tests/fixtures/csv/sheet.csv
+
+# Optimized release build: full LTO, or PGO + full LTO with PGO=1
+scripts/build-release.sh
+PGO=1 scripts/build-release.sh
 ```
 
 Gated differential test against the Rust reference binary:
 
 ```bash
-# Build the reference example from a full firecrawl/anydoc checkout:
-#   cargo build --example convert
-ANYDOC_DIFF=1 ANYDOC_REF_BIN=/path/to/anydoc/target/debug/examples/convert \
+# Build the release reference example from a full firecrawl/anydoc checkout:
+#   cargo build --release --example convert
+ANYDOC_DIFF=1 ANYDOC_REF_BIN=/path/to/anydoc/target/release/examples/convert \
   scripts/diff.sh
 ```
+
+## Benchmarks
+
+`scripts/bench.py` compares release builds of Blood `./anydoc` and the Rust
+reference `examples/convert` on the same machine: interleaved runs, multiple
+samples, median reported. It covers every fixture (per-format and total), the
+biggest corpus files, generated large fixtures (`scripts/gen_bench_fixtures.py`),
+repeated conversions, CLI startup, and `--assets`, and checks output parity for
+every benchmarked fixture.
+
+```bash
+(cd /tmp/anydoc-ref && cargo build --release --example convert)
+PGO=1 scripts/build-release.sh
+python3 scripts/bench.py --ref /tmp/anydoc-ref/target/release/examples/convert
+```
+
+Latest results on Mikasa (macOS arm64, Apple M4 Max): Blood wins all 114
+benchmarks (99 individual + 14 format totals + total), 1.18x-1.75x faster;
+full table in `reports/bench.md`.
 
 `scripts/diff.sh` builds `./anydoc` if needed and runs the 67-case
 differential test (`src/differential_tests.blood`). It compares stdout, exit

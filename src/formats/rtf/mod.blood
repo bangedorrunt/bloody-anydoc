@@ -247,7 +247,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.Conve
         bytes.clone(),
         default_encoding,
     )
-    let parser: Parser = Parser.new(bytes, prelude, default_encoding)
+    let parser: Parser = Parser.new(bytes.clone(), prelude, default_encoding)
     parser.run()?
     parser.finish()
 }
@@ -256,7 +256,8 @@ fn scan_codepage(bytes: Vec<u8>) -> anydoc.formats.rtf.encoding.Encoding {
     // \ansicpg sits in the header, but generator comments and extra header
     // words can push it past any fixed prefix; the lexer scan is linear and
     // stops at the first match.
-    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(bytes)
+    let owned: Vec<u8> = bytes.clone()
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(move owned)
     while true {
         let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
         let token: anydoc.formats.rtf.lexer.Token = match tok_opt {
@@ -511,12 +512,13 @@ fn TextDecoder.take_pending(
     if d.pending.is_empty() {
         return .None
     }
-    let bytes: Vec<u8> = std.mem.take(mut d.pending)
     let enc: anydoc.formats.rtf.encoding.Encoding = match encoding {
         .Some(e) => e,
         .None => d.default_encoding,
     }
-    .Some(anydoc.formats.rtf.encoding.decode(enc, bytes.view_of()))
+    let decoded: str = anydoc.formats.rtf.encoding.decode(enc, d.pending.view_of())
+    d.pending.clear()
+    .Some(decoded)
 }
 
 /// `\uN`: the completed scalar (surrogate pairs are held and combined),
@@ -925,12 +927,12 @@ struct Parser {
 }
 
 fn Parser.new(
-    bytes: Vec<u8>,
+    move bytes: Vec<u8>,
     prelude: anydoc.formats.rtf.tables.Prelude,
     default_encoding: anydoc.formats.rtf.encoding.Encoding,
 ) -> Parser {
     Parser {
-        lexer: anydoc.formats.rtf.lexer.Lexer.new(bytes),
+        lexer: anydoc.formats.rtf.lexer.Lexer.new(move bytes),
         stack: [],
         state: CharState.default(),
         prelude: prelude.clone(),
@@ -1107,7 +1109,7 @@ fn Parser.text_control(
         if p.accepts_text() {
             p.flush_pending()
             match p.decoder.unicode(param, p.state.uc_skip) {
-                .Some(s) => p.push_text(s),
+                .Some(s) => p.push_text(move s),
                 .None => {},
             }
         }
@@ -1503,7 +1505,8 @@ fn Parser.push_char(mut p: Parser, c: u32) {
         return
     }
     p.flush_pending()
-    p.push_text(std.text.from_scalar(c))
+    let ch: str = std.text.from_scalar(c)
+    p.push_text(move ch)
 }
 
 fn Parser.flush_pending(mut p: Parser) {
@@ -1512,13 +1515,13 @@ fn Parser.flush_pending(mut p: Parser) {
         .None => .None,
     }
     match p.decoder.take_pending(encoding) {
-        .Some(text) => p.push_text(text),
+        .Some(text) => p.push_text(move text),
         .None => {},
     }
 }
 
-fn Parser.push_text(mut p: Parser, text: str) {
-    let cleaned: str = anydoc.shared.text.clean_text(text)
+fn Parser.push_text(mut p: Parser, move text: str) {
+    let cleaned: str = anydoc.shared.text.clean_text_owned(move text)
     if cleaned.is_empty() {
         return
     }
@@ -1655,11 +1658,11 @@ fn Parser.end_paragraph(mut p: Parser) -> Result<(), anydoc.error.ConvertError> 
 fn trimmed_label(listtext: Option<str>) -> Option<str> {
     match listtext {
         .Some(t) => {
-            let trimmed: str = t.trim()
+            let trimmed: view str = t.trim_view()
             if trimmed.is_empty() {
                 .None
             } else {
-                .Some(trimmed.clone())
+                .Some(trimmed.to_owned())
             }
         },
         .None => .None,

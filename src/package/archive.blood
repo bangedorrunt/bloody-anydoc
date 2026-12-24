@@ -8,13 +8,23 @@ pub struct Package {
     cache: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
 }
 
-fn zip_options() -> zip.Options {
+fn open_options() -> zip.Options {
     zip.Options {
         max_entries: anydoc.package.limits.MAX_ENTRY_COUNT,
         max_archive_bytes: 1073741824u64,
-        max_entry_bytes: anydoc.package.limits.MAX_ENTRY_BYTES,
-        max_inflated_bytes: anydoc.package.limits.MAX_TOTAL_BYTES,
-        max_inflate_bytes: anydoc.package.limits.MAX_ENTRY_BYTES,
+        max_entry_bytes: 1099511627776u64,
+        max_inflated_bytes: 1099511627776u64,
+        max_inflate_bytes: 1099511627776u64,
+    }
+}
+
+fn read_options(cap: u64) -> zip.Options {
+    zip.Options {
+        max_entries: anydoc.package.limits.MAX_ENTRY_COUNT,
+        max_archive_bytes: 1073741824u64,
+        max_entry_bytes: cap,
+        max_inflated_bytes: cap,
+        max_inflate_bytes: cap,
     }
 }
 
@@ -32,17 +42,17 @@ fn map_zip_error(e: zip.Error, part: str) -> anydoc.error.ConvertError {
             limit: "max_archive_bytes",
             detail: "archive is ${size} bytes (limit ${limit})",
         },
-        zip.Error.EntryTooLarge { size, limit } => anydoc.error.ConvertError.ResourceLimit {
+        zip.Error.EntryTooLarge { size, .. } => anydoc.error.ConvertError.ResourceLimit {
             limit: "max_entry_bytes",
-            detail: "${part} declares ${size} decompressed bytes (limit ${limit})",
+            detail: "${part} declares ${size} decompressed bytes",
         },
-        zip.Error.AggregateTooLarge { used, size, limit } => anydoc.error.ConvertError.ResourceLimit {
+        zip.Error.AggregateTooLarge { .. } => anydoc.error.ConvertError.ResourceLimit {
             limit: "max_total_bytes",
-            detail: "archive declares ${used} + ${size} bytes (limit ${limit})",
+            detail: "${part} exceeds the archive's remaining decompression budget",
         },
-        zip.Error.InflatedTooLarge { limit } => anydoc.error.ConvertError.ResourceLimit {
+        zip.Error.InflatedTooLarge { .. } => anydoc.error.ConvertError.ResourceLimit {
             limit: "max_entry_bytes",
-            detail: "${part} exceeds the decompression cap (${limit})",
+            detail: "${part} exceeds the decompression cap",
         },
         _ => anydoc.error.malformed_part(part, "unreadable archive entry: ${std.text.show(e)}"),
     }
@@ -50,7 +60,7 @@ fn map_zip_error(e: zip.Error, part: str) -> anydoc.error.ConvertError {
 
 pub fn Package.open(bytes: Vec<u8>) -> Result<Package, anydoc.error.ConvertError> {
     let res: Result<zip.Archive, zip.Error> = try {
-        .Ok(zip.Archive.from_bytes_with(bytes.view_of(), zip_options())?)
+        .Ok(zip.Archive.from_bytes_with(bytes.view_of(), open_options())?)
     } catch {
         e => .Err(e),
     }
@@ -122,7 +132,7 @@ pub fn Package.part(mut pkg: Package, name: str) -> Result<Option<Vec<u8>>, anyd
         })
     }
     let decoded: Result<Vec<u8>, zip.Error> = try {
-        .Ok(zip.Archive.bytes_at(pkg.archive, index, zip_options())?)
+        .Ok(zip.Archive.bytes_at(pkg.archive, index, read_options(cap))?)
     } catch {
         e => .Err(e),
     }
