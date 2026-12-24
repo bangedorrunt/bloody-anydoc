@@ -110,16 +110,6 @@ fn push_rendered_row(mut b: std.text.Builder, row: Vec<RenderedCell>) {
     }
 }
 
-fn format_row(cells: Vec<str>) -> str {
-    let s: str = "|"
-    for cell in cells {
-        s.push(" ")
-        s.push(cell)
-        s.push(" |")
-    }
-    s
-}
-
 /// Flatten arbitrary block content into a single table-cell line.
 pub fn render_cell(cell: anydoc.model.Cell, rc: anydoc.render.ctx.Ctx) -> str {
     if cell.blocks.len() == 1u64 && cell.blocks[0] is .Paragraph(inlines) {

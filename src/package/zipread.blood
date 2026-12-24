@@ -32,7 +32,6 @@ pub enum ReadFail {
 
 const SIG_LOCAL: u32 = 0x04034b50u32
 const SIG_CENTRAL: u32 = 0x02014b50u32
-const SIG_EOCD: u32 = 0x06054b50u32
 const SIG_ZIP64_EOCD: u32 = 0x06064b50u32
 const SIG_ZIP64_LOCATOR: u32 = 0x07064b50u32
 

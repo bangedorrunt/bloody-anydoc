@@ -301,17 +301,6 @@ fn has_truncated(s: PptState) -> bool {
     false
 }
 
-fn first_truncated_index(s: PptState) -> u8 {
-    let i: u64 = 0u64
-    while i < s.count.to_u64() {
-        if s.kind[i] == 3u8 {
-            return i.to_u8()
-        }
-        i = i + 1u64
-    }
-    s.count
-}
-
 fn model_step(m: PptModel, s: PptState, a: PptAct) -> Option<PptState> {
     match a {
         PptAct.Walk => {

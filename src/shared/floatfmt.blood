@@ -4,10 +4,6 @@ namespace anydoc.shared.floatfmt
 // round-trip decimal, no exponent) and the spreadsheet 15-significant-digit
 // rounding used by anydoc.
 
-fn is_digit(c: u32) -> bool {
-    c >= 48u32 && c <= 57u32
-}
-
 fn parse_i64_or(s: str, fallback: i64) -> i64 {
     try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
 }
