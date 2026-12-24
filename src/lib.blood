@@ -62,7 +62,7 @@ pub fn Format.from_path(path: str) -> Option<Format> {
 /// Convert a document file to Markdown.
 pub fn to_markdown(path: str) -> Result<str, anydoc.error.ConvertError> needs { std.sys.Fs } {
     let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err(anydoc.error.ConvertError.Io("failed to read ${path}")) }
-    let format: Option<Format> = match Format.from_bytes(bytes.clone()) {
+    let format: Option<Format> = match Format.from_bytes(bytes) {
         .Some(f) => .Some(f),
         .None => Format.from_path(path),
     }
@@ -75,7 +75,7 @@ pub fn to_markdown(path: str) -> Result<str, anydoc.error.ConvertError> needs { 
 
 /// Convert an in-memory document to Markdown.
 pub fn to_markdown_bytes(bytes: Vec<u8>, format: Option<Format>) -> Result<str, anydoc.error.ConvertError> {
-    let fmt: Format = resolve_format(bytes.clone(), format)?
+    let fmt: Format = resolve_format(bytes, format)?
     if fmt == Format.Pdf {
         return anydoc.formats.pdf.to_markdown(bytes)
     }
@@ -85,7 +85,7 @@ pub fn to_markdown_bytes(bytes: Vec<u8>, format: Option<Format>) -> Result<str, 
 
 /// Parse an in-memory document into the document model.
 pub fn to_document(bytes: Vec<u8>, format: Option<Format>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
-    let fmt: Format = resolve_format(bytes.clone(), format)?
+    let fmt: Format = resolve_format(bytes, format)?
     anydoc.formats.parse.parse(bytes, fmt)
 }
 

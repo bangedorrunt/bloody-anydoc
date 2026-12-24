@@ -7,7 +7,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.blood/bin:$PATH"
 
-REF_BIN="${ANYDOC_REF_BIN:-/tmp/anydoc-ref/target/debug/examples/convert}"
+REF_BIN="${ANYDOC_REF_BIN:-}"
+if [ -z "$REF_BIN" ]; then
+  if [ -x /tmp/anydoc-ref/target/release/examples/convert ]; then
+    REF_BIN=/tmp/anydoc-ref/target/release/examples/convert
+  else
+    REF_BIN=/tmp/anydoc-ref/target/debug/examples/convert
+  fi
+fi
 if [ ! -x "$REF_BIN" ]; then
   echo "reference binary not found: $REF_BIN" >&2
   exit 2

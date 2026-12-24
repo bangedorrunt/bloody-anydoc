@@ -38,10 +38,14 @@ pub enum LinkTarget {
 }
 
 pub fn LinkTarget.is_empty(t: LinkTarget) -> bool {
-    match t {
-        LinkTarget.External(s) => s.is_empty(),
-        LinkTarget.Relative(s) => s.is_empty(),
-        LinkTarget.Anchor(s) => s.is_empty(),
+    if t is .External(s) {
+        s.is_empty()
+    } else if t is .Relative(s) {
+        s.is_empty()
+    } else if t is .Anchor(s) {
+        s.is_empty()
+    } else {
+        false
     }
 }
 
@@ -84,14 +88,18 @@ pub fn inlines_to_plain_text(inlines: Vec<Inline>) -> str {
 
 fn collect_plain_text(inlines: Vec<Inline>, mut out: str) {
     for inline in inlines {
-        match inline {
-            Inline.Text { text, .. } => out.push(text),
-            Inline.Link { content, .. } => collect_plain_text(content, mut out),
-            Inline.Image { alt, .. } => out.push(alt),
-            Inline.Math(tex) => out.push(tex),
-            Inline.Checkbox(checked) => out.push(checkbox_text(checked)),
-            Inline.Anchor(_) | Inline.NoteRef(_) => {}
-            Inline.LineBreak => out.push("\n"),
+        if inline is .Text { text, .. } {
+            out.push(text)
+        } else if inline is .Link { content, .. } {
+            collect_plain_text(content, mut out)
+        } else if inline is .Image { alt, .. } {
+            out.push(alt)
+        } else if inline is .Math(tex) {
+            out.push(tex)
+        } else if inline is .Checkbox(checked) {
+            out.push(checkbox_text(checked))
+        } else if inline is .LineBreak {
+            out.push("\n")
         }
     }
 }
@@ -99,24 +107,24 @@ fn collect_plain_text(inlines: Vec<Inline>, mut out: str) {
 /// True when nothing here would render as visible content.
 pub fn inlines_are_empty(inlines: Vec<Inline>) -> bool {
     for inline in inlines {
-        match inline {
-            Inline.Text { text, .. } => {
-                if !text.trim().is_empty() {
-                    return false
-                }
-            },
-            Inline.Link { content, target } => {
-                if !(target.is_empty() && inlines_are_empty(content)) {
-                    return false
-                }
-            },
-            Inline.Image { .. } | Inline.NoteRef(_) | Inline.Checkbox(_) => return false,
-            Inline.Math(tex) => {
-                if !tex.trim().is_empty() {
-                    return false
-                }
-            },
-            Inline.Anchor(_) | Inline.LineBreak => {}
+        if inline is .Text { text, .. } {
+            if !text.trim().is_empty() {
+                return false
+            }
+        } else if inline is .Link { content, target } {
+            if !(target.is_empty() && inlines_are_empty(content)) {
+                return false
+            }
+        } else if inline is .Image { .. } {
+            return false
+        } else if inline is .NoteRef(_) {
+            return false
+        } else if inline is .Checkbox(_) {
+            return false
+        } else if inline is .Math(tex) {
+            if !tex.trim().is_empty() {
+                return false
+            }
         }
     }
     true
@@ -263,13 +271,12 @@ pub fn Cell.spanning(move blocks: Vec<Block>, col_span: u32, row_span: u32) -> C
 /// True when the cell holds nothing that would render.
 pub fn Cell.is_empty(c: Cell) -> bool {
     for b in c.blocks {
-        match b {
-            Block.Paragraph(inlines) => {
-                if !inlines_are_empty(inlines) {
-                    return false
-                }
-            },
-            _ => return false,
+        if b is .Paragraph(inlines) {
+            if !inlines_are_empty(inlines) {
+                return false
+            }
+        } else {
+            return false
         }
     }
     true
@@ -300,10 +307,7 @@ pub fn Table.is_single_cell(t: Table) -> bool {
     if t.grid.len() != 1u64 || t.grid[0].len() != 1u64 {
         return false
     }
-    match t.grid[0][0] {
-        CellSlot.Origin(_) => true,
-        _ => false,
-    }
+    t.grid[0][0] is .Origin(_)
 }
 
 /// Sole constructor for `Table` grids.
@@ -451,26 +455,21 @@ pub fn GridBuilder.finish(move b: GridBuilder, kind: TableKind) -> Table {
         }
     }
     while !b.grid.is_empty() {
-        let last: Vec<CellSlot> = b.grid[b.grid.len() - 1u64].clone()
+        let last_idx: u64 = b.grid.len() - 1u64
         let all_empty: bool = true
-        for slot in last {
-            match slot {
-                CellSlot.Origin(c) => {
-                    if !c.is_empty() {
-                        all_empty = false
-                        break
-                    }
-                },
-                CellSlot.Covered { .. } => {
-                    if b.keep_covered_tail {
-                        all_empty = false
-                        break
-                    }
-                },
+        for slot in b.grid[last_idx] {
+            if slot is .Origin(c) {
+                if !c.is_empty() {
+                    all_empty = false
+                    break
+                }
+            } else if b.keep_covered_tail {
+                all_empty = false
+                break
             }
         }
         if all_empty {
-            b.grid.truncate(b.grid.len() - 1u64)
+            b.grid.truncate(last_idx)
         } else {
             break
         }
@@ -481,15 +480,24 @@ pub fn GridBuilder.finish(move b: GridBuilder, kind: TableKind) -> Table {
         let width: u64 = b.grid[r].len()
         let c: u64 = 0u64
         while c < width {
-            match b.grid[r][c] {
-                CellSlot.Origin(cell) => {
-                    let max_rs: u32 = (rows - r).to_u32()
-                    let max_cs: u32 = (width - c).to_u32()
-                    let rs: u32 = if cell.row_span > max_rs { max_rs } else { cell.row_span }
-                    let cs: u32 = if cell.col_span > max_cs { max_cs } else { cell.col_span }
-                    b.grid[r][c] = CellSlot.Origin(Cell { blocks: cell.blocks.clone(), col_span: cs, row_span: rs })
-                },
-                _ => {}
+            let max_rs: u32 = (rows - r).to_u32()
+            let max_cs: u32 = (width - c).to_u32()
+            let needs: bool = false
+            let rs: u32 = 0u32
+            let cs: u32 = 0u32
+            if b.grid[r][c] is .Origin(cell) {
+                if cell.row_span > max_rs || cell.col_span > max_cs {
+                    needs = true
+                    rs = if cell.row_span > max_rs { max_rs } else { cell.row_span }
+                    cs = if cell.col_span > max_cs { max_cs } else { cell.col_span }
+                }
+            }
+            if needs {
+                let blocks: Vec<Block> = []
+                if b.grid[r][c] is .Origin(cell) {
+                    blocks = cell.blocks.clone()
+                }
+                b.grid[r][c] = CellSlot.Origin(Cell { blocks, col_span: cs, row_span: rs })
             }
             c = c + 1u64
         }

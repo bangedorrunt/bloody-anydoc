@@ -26,15 +26,35 @@ pub fn is_ascii_punctuation(c: u32) -> bool {
 }
 
 pub fn is_whitespace(c: u32) -> bool {
+    if c < 128u32 {
+        return c == 32u32 || (c >= 9u32 && c <= 13u32)
+    }
     std.text.is_whitespace(std.text.Char(c))
 }
 
 pub fn is_alphanumeric(c: u32) -> bool {
+    if c < 128u32 {
+        return is_ascii_alphanumeric(c)
+    }
     std.text.is_alphanumeric(std.text.Char(c))
 }
 
 pub fn is_alphabetic(c: u32) -> bool {
+    if c < 128u32 {
+        return is_ascii_alphabetic(c)
+    }
     std.text.is_alphabetic(std.text.Char(c))
+}
+
+pub fn is_ascii_str(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) >= 128u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
 }
 
 /// Full Unicode lowercase of one scalar (may expand to several scalars).
@@ -60,6 +80,36 @@ pub fn lowercase_chars(c: u32) -> Vec<u32> {
 /// CRLF pair is one break. U+200C (ZWNJ) and U+200D (ZWJ) are preserved.
 pub fn clean_text(text: str) -> str {
     let out: str = ""
+    if is_ascii_str(text) {
+        let i: u64 = 0u64
+        let run_start: u64 = 0u64
+        while i < text.len() {
+            let b: u8 = text.byte(i)
+            if b < 32u8 || b == 127u8 {
+                if i > run_start {
+                    out.push(text[run_start..i])
+                }
+                if b == 9u8 {
+                    out.push("\t")
+                } else if b == 13u8 {
+                    if i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 {
+                        i = i + 1u64
+                    }
+                    out.push(" ")
+                } else if b == 10u8 {
+                    out.push(" ")
+                }
+                i = i + 1u64
+                run_start = i
+            } else {
+                i = i + 1u64
+            }
+        }
+        if i > run_start {
+            out.push(text[run_start..i])
+        }
+        return out
+    }
     let chars: Vec<u32> = []
     for c in text.chars() {
         chars.push(c.to_u64().to_u32())
@@ -83,25 +133,71 @@ pub fn clean_text(text: str) -> str {
         } else if is_control(c) {
             // drop
         } else {
-            out.push(std.text.from_scalar(c.to_u64().to_u32()))
+            std.text.push_char(mut out, std.text.Char(c))
         }
         i = i + 1u64
     }
     out
 }
 
+/// Like `clean_text`, but reuses the owned input when nothing needs cleaning.
+pub fn clean_text_owned(move text: str) -> str {
+    if is_ascii_str(text) {
+        let needs: bool = false
+        let i: u64 = 0u64
+        while i < text.len() {
+            let b: u8 = text.byte(i)
+            if b < 32u8 || b == 127u8 {
+                needs = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !needs {
+            return text
+        }
+    }
+    clean_text(text)
+}
+
 /// Collapse whitespace runs to single spaces.
 pub fn collapse_ws(text: str) -> str {
     let out: str = ""
     let prev_space: bool = false
+    if is_ascii_str(text) {
+        let i: u64 = 0u64
+        let run_start: u64 = 0u64
+        while i < text.len() {
+            let b: u8 = text.byte(i)
+            if b == 32u8 || (b >= 9u8 && b <= 13u8) {
+                if i > run_start {
+                    out.push(text[run_start..i])
+                }
+                if !prev_space {
+                    out.push(" ")
+                }
+                prev_space = true
+                i = i + 1u64
+                run_start = i
+            } else {
+                prev_space = false
+                i = i + 1u64
+            }
+        }
+        if i > run_start {
+            out.push(text[run_start..i])
+        }
+        return out
+    }
     for c in text.chars() {
-        if is_whitespace(c) {
+        let cu: u32 = c.to_u64().to_u32()
+        if is_whitespace(cu) {
             if !prev_space {
                 out.push(" ")
             }
             prev_space = true
         } else {
-            out.push(std.text.from_scalar(c.to_u64().to_u32()))
+            std.text.push_char(mut out, c)
             prev_space = false
         }
     }
