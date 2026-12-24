@@ -724,3 +724,22 @@ test "property: rtf list pattern parsing builds level placeholders" {
         }
     }
 }
+
+test "rtf: bom is sniffed and stripped like encoding_rs decode" {
+    let utf8: Vec<u8> = [239u8, 187u8, 191u8, 65u8]
+    let le: Vec<u8> = [255u8, 254u8, 65u8, 0u8]
+    let be: Vec<u8> = [254u8, 255u8, 0u8, 65u8]
+    let enc: anydoc.formats.rtf.encoding.Encoding = anydoc.formats.rtf.encoding.Encoding.Windows1252
+    assert anydoc.formats.rtf.encoding.decode(enc, utf8.view_of()) == "A"
+    assert anydoc.formats.rtf.encoding.decode(enc, le.view_of()) == "A"
+    assert anydoc.formats.rtf.encoding.decode(enc, be.view_of()) == "A"
+    let md: str = anydoc.to_markdown_bytes(std.bytes.of_str("{\\rtf1 \\'ef\\'bb\\'bfA\\par}"), .Some(anydoc.Format.Rtf))?
+    assert md == "A\n"
+}
+
+test "rtf lexer: truncated hex escape at eof ends lexing" {
+    let md: str = anydoc.to_markdown_bytes(std.bytes.of_str("{\\rtf1 hi\\'}"), .Some(anydoc.Format.Rtf))?
+    assert md == "hi\n"
+    let md2: str = anydoc.to_markdown_bytes(std.bytes.of_str("{\\rtf1 hi\\'A}"), .Some(anydoc.Format.Rtf))?
+    assert md2 == "hi'A\n"
+}
