@@ -1419,7 +1419,7 @@ fn read_sheet(
 fn workbook_stream(
     ole: anydoc.shared.binary.CompoundFile,
 ) -> Result<Vec<u8>, anydoc.error.ConvertError> {
-    let names: Vec<str> = ole.root_children()
+    let names: Vec<str> = ole.root_streams()
     let chosen: Option<str> = .None
     for name in names {
         let lower: str = std.text.ascii_lower_str(name)
