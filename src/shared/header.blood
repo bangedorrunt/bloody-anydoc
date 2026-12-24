@@ -22,23 +22,21 @@ pub fn resolve_header_rows(table: anydoc.model.Table, declared: u64) -> u64 {
         let n: u64 = table.grid.len()
         return if declared < n { declared } else { n }
     }
-    let grid: Vec<Vec<anydoc.model.CellSlot>> = table.grid.clone()
+    let grid: Vec<Vec<anydoc.model.CellSlot>> = table.grid
     if grid.len() < 2u64 {
         return 0u64
     }
     for slot in grid[0] {
-        match slot {
-            anydoc.model.CellSlot.Origin(c) => {
-                if !(c.col_span == 1u32 && c.row_span == 1u32) {
-                    return 0u64
-                }
-            },
-            anydoc.model.CellSlot.Covered { .. } => return 0u64,
+        if slot is .Origin(c) {
+            if !(c.col_span == 1u32 && c.row_span == 1u32) {
+                return 0u64
+            }
+        } else {
+            return 0u64
         }
     }
     let sample_end: u64 = if grid.len() < SAMPLE_ROWS + 1u64 { grid.len() } else { SAMPLE_ROWS + 1u64 }
-    let sample: Vec<Vec<anydoc.model.CellSlot>> = grid[1u64..sample_end].to_vec()
-    if grid[0].len() != modal_width(sample) {
+    if grid[0].len() != modal_width(grid, 1u64, sample_end) {
         return 0u64
     }
     let head: Vec<str> = []
@@ -46,12 +44,14 @@ pub fn resolve_header_rows(table: anydoc.model.Table, declared: u64) -> u64 {
         head.push(slot_text(slot))
     }
     let body: Vec<Vec<str>> = []
-    for row in sample {
+    let ri: u64 = 1u64
+    while ri < sample_end {
         let texts: Vec<str> = []
-        for slot in row {
+        for slot in grid[ri] {
             texts.push(slot_text(slot))
         }
         body.push(texts)
+        ri = ri + 1u64
     }
     let width: u64 = content_width(head)
     for row in body {
@@ -67,7 +67,7 @@ pub fn resolve_header_rows(table: anydoc.model.Table, declared: u64) -> u64 {
     let c: u64 = 0u64
     while c < width {
         let value: str = head[c].clone()
-        if value.trim().is_empty() {
+        if value.trim_view().is_empty() {
             if c == 0u64 {
                 c = c + 1u64
                 continue
@@ -87,13 +87,13 @@ pub fn resolve_header_rows(table: anydoc.model.Table, declared: u64) -> u64 {
     let repeat_votes: u64 = 0u64
     let c2: u64 = 0u64
     while c2 < width {
-        let label: str = head[c2].trim()
+        let label: view str = head[c2].trim_view()
         let values: Vec<str> = []
         for row in body {
             if c2 < row.len() {
-                let v: str = row[c2].trim()
+                let v: view str = row[c2].trim_view()
                 if !v.is_empty() {
-                    values.push(v.clone())
+                    values.push(v.to_owned())
                 }
             }
         }
@@ -156,14 +156,17 @@ fn content_width(row: Vec<str>) -> u64 {
 }
 
 /// The field count most sampled body rows agree on.
-fn modal_width(rows: Vec<Vec<anydoc.model.CellSlot>>) -> u64 {
+fn modal_width(grid: Vec<Vec<anydoc.model.CellSlot>>, from: u64, to: u64) -> u64 {
     let tally: Map<u64, u64> = Map.new<u64, u64>()
-    for row in rows {
-        let w: u64 = row.len()
-        match tally.lookup(w) {
-            .Some(n) => tally.insert(w, n + 1u64),
-            .None => tally.insert(w, 1u64),
+    let ri: u64 = from
+    while ri < to {
+        let w: u64 = grid[ri].len()
+        if tally.lookup(w) is .Some(n) {
+            tally.insert(w, n + 1u64)
+        } else {
+            tally.insert(w, 1u64)
         }
+        ri = ri + 1u64
     }
     let best_w: u64 = 0u64
     let best_n: u64 = 0u64
@@ -179,29 +182,28 @@ fn modal_width(rows: Vec<Vec<anydoc.model.CellSlot>>) -> u64 {
 /// A slot's text. Covered positions and cells holding anything but paragraphs
 /// yield nothing.
 fn slot_text(slot: anydoc.model.CellSlot) -> str {
-    let cell: anydoc.model.Cell = match slot {
-        anydoc.model.CellSlot.Origin(c) => c,
-        anydoc.model.CellSlot.Covered { .. } => return "",
-    }
-    let out: str = ""
-    for block in cell.blocks {
-        match block {
-            anydoc.model.Block.Paragraph(inlines) => {
+    if slot is .Origin(cell) {
+        let out: str = ""
+        for block in cell.blocks {
+            if block is .Paragraph(inlines) {
                 if !out.is_empty() {
                     out.push("\n")
                 }
                 out.push(anydoc.model.inlines_to_plain_text(inlines))
-            },
-            _ => return "",
+            } else {
+                return ""
+            }
         }
+        out
+    } else {
+        ""
     }
-    out
 }
 
 /// Case- and padding-insensitive form used to compare a label against the
 /// values below it.
 fn fold(value: str) -> str {
-    std.text.lower(value.trim())
+    std.text.lower(value.trim_view())
 }
 
 /// The kind at least 9/10 of the values share, if any.
@@ -228,7 +230,7 @@ fn dominant_kind(values: Vec<str>) -> Option<Kind> {
 
 /// Classify one value; `None` when it is blank and carries no type at all.
 fn classify(value: str) -> Option<Kind> {
-    let v: str = value.trim()
+    let v: view str = value.trim_view()
     if v.is_empty() {
         return .None
     }

@@ -80,13 +80,26 @@ pub fn decode(enc: Encoding, bytes: [u8]) -> str {
 }
 
 fn decode_single(bytes: [u8], table: [u32]) -> str {
+    let ascii: bool = true
+    for b in bytes {
+        if b >= 128u8 {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        let parsed: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+        if parsed is .Some(s) {
+            return s.clone()
+        }
+    }
     let out: str = ""
     for b in bytes {
         if b < 128u8 {
-            out.push(std.text.from_scalar(b.to_u32()))
+            std.text.push_char(mut out, std.text.Char(b.to_u32()))
         } else {
             let cp: u32 = table[(b - 128u8).to_u64()]
-            out.push(std.text.from_scalar(cp))
+            std.text.push_char(mut out, std.text.Char(cp))
         }
     }
     out

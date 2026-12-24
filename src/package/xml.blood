@@ -62,13 +62,13 @@ pub struct Dom {
 }
 
 pub fn Dom.is(dom: Dom, id: u64, ns: str, local: str) -> bool {
-    let e: DomElem = dom.elems[id].clone()
-    if e.local != local {
+    if dom.elems[id].local != local {
         return false
     }
-    match e.ns {
-        .Some(n) => n == ns,
-        .None => false,
+    if dom.elems[id].ns is .Some(n) {
+        n == ns
+    } else {
+        false
     }
 }
 
@@ -83,14 +83,9 @@ pub fn Dom.attr(dom: Dom, id: u64, ns: str, local: str) -> Option<str> {
 
 pub fn Dom.attr_qualified(dom: Dom, id: u64, ns: str, local: str) -> Option<str> {
     for a in dom.elems[id].attrs {
-        if a.local == local {
-            match a.ns {
-                .Some(n) => {
-                    if n == ns {
-                        return .Some(a.value.clone())
-                    }
-                },
-                .None => {},
+        if a.local == local && a.ns is .Some(n) {
+            if n == ns {
+                return .Some(a.value.clone())
             }
         }
     }
@@ -99,11 +94,8 @@ pub fn Dom.attr_qualified(dom: Dom, id: u64, ns: str, local: str) -> Option<str>
 
 pub fn Dom.attr_unqualified(dom: Dom, id: u64, local: str) -> Option<str> {
     for a in dom.elems[id].attrs {
-        if a.local == local {
-            match a.ns {
-                .None => return .Some(a.value.clone()),
-                .Some(_) => {},
-            }
+        if a.local == local && a.ns is .None {
+            return .Some(a.value.clone())
         }
     }
     .None
@@ -122,18 +114,19 @@ pub fn Dom.attr_any(dom: Dom, id: u64, local: str) -> Option<str> {
 pub fn Dom.child_elems(dom: Dom, id: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for c in dom.elems[id].children {
-        match c {
-            Child.Elem(eid) => out.push(eid),
-            Child.Text(_) => {},
+        if c is .Elem(eid) {
+            out.push(eid)
         }
     }
     out
 }
 
 pub fn Dom.find(dom: Dom, id: u64, ns: str, local: str) -> Option<u64> {
-    for cid in dom.child_elems(id) {
-        if dom.is(cid, ns, local) {
-            return .Some(cid)
+    for c in dom.elems[id].children {
+        if c is .Elem(cid) {
+            if dom.is(cid, ns, local) {
+                return .Some(cid)
+            }
         }
     }
     .None
@@ -141,9 +134,11 @@ pub fn Dom.find(dom: Dom, id: u64, ns: str, local: str) -> Option<u64> {
 
 pub fn Dom.find_all(dom: Dom, id: u64, ns: str, local: str) -> Vec<u64> {
     let out: Vec<u64> = []
-    for cid in dom.child_elems(id) {
-        if dom.is(cid, ns, local) {
-            out.push(cid)
+    for c in dom.elems[id].children {
+        if c is .Elem(cid) {
+            if dom.is(cid, ns, local) {
+                out.push(cid)
+            }
         }
     }
     out
@@ -153,19 +148,23 @@ pub fn Dom.find_all(dom: Dom, id: u64, ns: str, local: str) -> Vec<u64> {
 pub fn Dom.descendant_elems(dom: Dom, id: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let stack: Vec<u64> = []
-    let kids: Vec<u64> = dom.child_elems(id)
+    let kids: [Child] = dom.elems[id].children.view_of()
     let i: u64 = kids.len()
     while i > 0u64 {
-        stack.push(kids[i - 1u64])
+        if kids[i - 1u64] is .Elem(eid) {
+            stack.push(eid)
+        }
         i = i - 1u64
     }
     while !stack.is_empty() {
         let cur: u64 = stack.pop() ?? 0u64
         out.push(cur)
-        let ck: Vec<u64> = dom.child_elems(cur)
+        let ck: [Child] = dom.elems[cur].children.view_of()
         let j: u64 = ck.len()
         while j > 0u64 {
-            stack.push(ck[j - 1u64])
+            if ck[j - 1u64] is .Elem(eid) {
+                stack.push(eid)
+            }
             j = j - 1u64
         }
     }
@@ -201,30 +200,20 @@ pub fn Dom.descendants_any(dom: Dom, id: u64, local: str) -> Vec<u64> {
     out
 }
 
+fn text_into(dom: Dom, id: u64, mut out: str) {
+    for c in dom.elems[id].children {
+        if c is .Text(t) {
+            out.push(t)
+        } else if c is .Elem(eid) {
+            text_into(dom, eid, mut out)
+        }
+    }
+}
+
 /// Concatenated text of all descendant text nodes.
 pub fn Dom.text(dom: Dom, id: u64) -> str {
     let out: str = ""
-    let stack: Vec<Child> = []
-    let kids: Vec<Child> = dom.elems[id].children.clone()
-    let i: u64 = kids.len()
-    while i > 0u64 {
-        stack.push(kids[i - 1u64].clone())
-        i = i - 1u64
-    }
-    while !stack.is_empty() {
-        let cur: Child = stack.pop() ?? Child.Text("")
-        match cur {
-            Child.Text(t) => out.push(t),
-            Child.Elem(eid) => {
-                let ck: Vec<Child> = dom.elems[eid].children.clone()
-                let j: u64 = ck.len()
-                while j > 0u64 {
-                    stack.push(ck[j - 1u64].clone())
-                    j = j - 1u64
-                }
-            },
-        }
-    }
+    text_into(dom, id, mut out)
     out
 }
 
@@ -479,29 +468,25 @@ fn split_qname(name: str) -> (Option<str>, str) {
 }
 
 fn resolve_prefix(scopes: Vec<Map<str, str>>, scope_id: u64, prefix: str) -> Option<str> {
-    let scope: Map<str, str> = scopes[scope_id].clone()
-    match scope.lookup(prefix) {
-        .Some(v) => .Some(v.clone()),
+    match scopes[scope_id].get_view_str(prefix) {
+        .Some(v) => .Some(v.to_owned()),
         .None => .None,
     }
 }
 
 fn resolve_elem_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (Option<str>, str) {
     let colon: u64 = try { name.find(":")? } catch { NotFound => {
-        let scope: Map<str, str> = scopes[scope_id].clone()
-        let ns: Option<str> = match scope.lookup("") {
-            .Some(v) => .Some(v.clone()),
+        let ns: Option<str> = match scopes[scope_id].get_view_str("") {
+            .Some(v) => .Some(v.to_owned()),
             .None => .None,
         }
         return (ns, name.clone())
     } }
     let pv: view str = name[0u64..colon]
     let lv: view str = name[colon + 1u64..]
-    let prefix: str = pv.to_owned()
     let local: str = lv.to_owned()
-    let scope: Map<str, str> = scopes[scope_id].clone()
-    let ns: Option<str> = match scope.lookup(prefix) {
-        .Some(v) => .Some(v.clone()),
+    let ns: Option<str> = match scopes[scope_id].get_view_str(pv) {
+        .Some(v) => .Some(v.to_owned()),
         .None => .None,
     }
     (ns, local)
@@ -511,11 +496,9 @@ fn resolve_attr_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (O
     let colon: u64 = try { name.find(":")? } catch { NotFound => return (.None, name.clone()) }
     let pv: view str = name[0u64..colon]
     let lv: view str = name[colon + 1u64..]
-    let prefix: str = pv.to_owned()
     let local: str = lv.to_owned()
-    let scope: Map<str, str> = scopes[scope_id].clone()
-    let ns: Option<str> = match scope.lookup(prefix) {
-        .Some(v) => .Some(v.clone()),
+    let ns: Option<str> = match scopes[scope_id].get_view_str(pv) {
+        .Some(v) => .Some(v.to_owned()),
         .None => .None,
     }
     (ns, local)
@@ -533,16 +516,13 @@ fn bump_nodes(nodes: u64) -> Result<u64, anydoc.error.ConvertError> {
 }
 
 fn push_text(mut dom: Dom, parent: u64, text: str) {
-    let kids: Vec<Child> = dom.elems[parent].children.clone()
-    if !kids.is_empty() {
-        let last_idx: u64 = kids.len() - 1u64
-        match kids[last_idx] {
-            Child.Text(prev) => {
-                let merged: str = "${prev}${text}"
-                dom.elems[parent].children[last_idx] = Child.Text(merged)
-                return
-            },
-            Child.Elem(_) => {},
+    let n: u64 = dom.elems[parent].children.len()
+    if n > 0u64 {
+        let last_idx: u64 = n - 1u64
+        if dom.elems[parent].children[last_idx] is .Text(prev) {
+            let merged: str = "${prev}${text}"
+            dom.elems[parent].children[last_idx] = Child.Text(merged)
+            return
         }
     }
     dom.elems[parent].children.push(Child.Text(text.clone()))
@@ -552,10 +532,16 @@ fn push_text(mut dom: Dom, parent: u64, text: str) {
 /// nodes.
 pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
     let s: str = to_utf8(bytes)
-    let dom: Dom = Dom { elems: [DomElem { ns: .None, local: "", attrs: [], children: [] }] }
-    let scopes: Vec<Map<str, str>> = [Map.new<str, str>()]
-    let scope_ids: Vec<u64> = [0u64]
-    let stack: Vec<u64> = [0u64]
+    let est_elems: u64 = s.len() / 64u64 + 16u64
+    let elems: Vec<DomElem> = Vec.with_capacity(est_elems)
+    elems.push(DomElem { ns: .None, local: "", attrs: [], children: [] })
+    let dom: Dom = Dom { elems }
+    let scopes: Vec<Map<str, str>> = Vec.with_capacity(32u64)
+    scopes.push(Map.new<str, str>())
+    let scope_ids: Vec<u64> = Vec.with_capacity(32u64)
+    scope_ids.push(0u64)
+    let stack: Vec<u64> = Vec.with_capacity(32u64)
+    stack.push(0u64)
     let nodes: u64 = 0u64
     let recovered: bool = false
     let i: u64 = 0u64
@@ -656,7 +642,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
         }
         let namev: view str = s[name_start..j]
         let tag_name: str = namev.to_owned()
-        let raw_attrs: Vec<RawAttr> = []
+        let raw_attrs: Vec<RawAttr> = Vec.with_capacity(4u64)
         let self_closing: bool = false
         let closed: bool = false
         while j < s.len() {
@@ -734,11 +720,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
             }
         }
         let my_scope: u64 = if has_ns_decl {
-            let base: Map<str, str> = scopes[parent_scope].clone()
-            let new_scope: Map<str, str> = Map.new<str, str>()
-            for (k, v) in base.into_entries() {
-                new_scope.insert(k.clone(), v.clone())
-            }
+            let new_scope: Map<str, str> = scopes[parent_scope].clone()
             for ra in raw_attrs {
                 if ra.name == "xmlns" {
                     new_scope.insert("", ra.value.clone())
@@ -761,7 +743,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
             },
             .None => .None,
         }
-        let attrs: Vec<Attr> = []
+        let attrs: Vec<Attr> = Vec.with_capacity(raw_attrs.len())
         for ra in raw_attrs {
             if ra.name == "xmlns" || ra.name.starts_with("xmlns:") {
                 continue

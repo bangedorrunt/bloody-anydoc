@@ -46,6 +46,17 @@ pub fn Delims.contains(d: Delims, slot: u64) -> bool {
 
 /// Record the partners `text` contributes when emitted as document text.
 pub fn Delims.insert_closers(mut d: Delims, text: str) {
+    if anydoc.shared.text.is_ascii_str(text) {
+        let j: u64 = 0u64
+        while j < text.len() {
+            let end: u64 = run_end_b(text, j)
+            if partner_slot_b(text, j, end) is .Some(slot) {
+                d.bits = d.bits | (1u8 << slot.to_u8())
+            }
+            j = end
+        }
+        return
+    }
     let chars: Vec<u32> = []
     for ch in text.chars() {
         chars.push(ch.to_u64().to_u32())
@@ -136,8 +147,235 @@ fn can_close(chars: Vec<u32>, j: u64, end: u64) -> bool {
     true
 }
 
+fn is_ws_b(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+fn is_alnum_b(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_alpha_b(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn slot_of_byte(b: u8) -> Option<u64> {
+    match b {
+        42u8 => .Some(0u64),
+        95u8 => .Some(1u64),
+        126u8 => .Some(2u64),
+        96u8 => .Some(3u64),
+        93u8 => .Some(4u64),
+        36u8 => .Some(5u64),
+        _ => .None,
+    }
+}
+
+fn run_end_b(text: str, j: u64) -> u64 {
+    let end: u64 = j + 1u64
+    while end < text.len() && text.byte(end) == text.byte(j) {
+        end = end + 1u64
+    }
+    end
+}
+
+fn can_close_math_b(text: str, j: u64, end: u64) -> bool {
+    let prev_ws: bool = if j > 0u64 { is_ws_b(text.byte(j - 1u64)) } else { false }
+    let next_digit: bool = if end < text.len() {
+        let n: u8 = text.byte(end)
+        n >= 48u8 && n <= 57u8
+    } else {
+        false
+    }
+    !prev_ws && !next_digit
+}
+
+fn can_close_b(text: str, j: u64, end: u64) -> bool {
+    let prev_ws: bool = if j > 0u64 { is_ws_b(text.byte(j - 1u64)) } else { false }
+    if prev_ws {
+        return false
+    }
+    let prev_punct: bool = if j > 0u64 {
+        let p: u8 = text.byte(j - 1u64)
+        (p >= 33u8 && p <= 47u8) || (p >= 58u8 && p <= 64u8) || (p >= 91u8 && p <= 96u8) || (p >= 123u8 && p <= 126u8)
+    } else {
+        false
+    }
+    let next_alnum: bool = if end < text.len() { is_alnum_b(text.byte(end)) } else { false }
+    if prev_punct && next_alnum {
+        return false
+    }
+    if text.byte(j) == 95u8 {
+        let prev_alnum: bool = if j > 0u64 { is_alnum_b(text.byte(j - 1u64)) } else { false }
+        if prev_alnum && next_alnum {
+            return false
+        }
+    }
+    true
+}
+
+fn partner_slot_b(text: str, j: u64, end: u64) -> Option<u64> {
+    let slot: u64 = match slot_of_byte(text.byte(j)) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let c: u8 = text.byte(j)
+    let closes: bool = if c == 96u8 || c == 93u8 {
+        true
+    } else if c == 36u8 {
+        can_close_math_b(text, j, end)
+    } else {
+        can_close_b(text, j, end)
+    };
+    if closes { .Some(slot) } else { .None }
+}
+
+fn line_is_only_b(text: str, from: u64, c: u8) -> bool {
+    let i: u64 = from
+    while i < text.len() {
+        let ch: u8 = text.byte(i)
+        if ch == 10u8 {
+            return true
+        }
+        if ch != c && ch != 32u8 && ch != 9u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn entity_ahead_b(text: str, from: u64) -> bool {
+    let i: u64 = from + 1u64
+    if i < text.len() && text.byte(i) == 35u8 {
+        return true
+    }
+    let seen: u64 = 0u64
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+            i = i + 1u64
+            seen = seen + 1u64
+        } else {
+            break
+        }
+    }
+    seen > 0u64 && i < text.len() && text.byte(i) == 59u8
+}
+
+fn escape_text_ascii(text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
+    let last: [i64; 6] = [-1i64, -1i64, -1i64, -1i64, -1i64, -1i64]
+    let j: u64 = 0u64
+    while j < text.len() {
+        let end: u64 = run_end_b(text, j)
+        if partner_slot_b(text, j, end) is .Some(slot) {
+            last[slot] = (end - 1u64).to_i64()
+        }
+        j = end
+    }
+    let out: str = ""
+    let line_has_content: bool = !(opts.at_line_start && ctx == InlineContext.Block)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c == 10u8 {
+            out.push("\n")
+            if ctx == InlineContext.Block {
+                line_has_content = false
+            }
+            i = i + 1u64
+            continue
+        }
+        let start_of_line: bool = !line_has_content
+        if !is_ws_b(c) {
+            line_has_content = true
+        }
+        let next_nonspace: bool = if i + 1u64 < text.len() {
+            !is_ws_b(text.byte(i + 1u64))
+        } else {
+            opts.trailing_active || opts.trailing_nonspace
+        }
+        let escape: bool = false
+        if c == 92u8 {
+            escape = true
+        } else if c == 36u8 {
+            escape = next_nonspace && (opts.trailing_active || opts.trailing_delims.contains(5u64) || last[5] > i.to_i64())
+        } else if c == 93u8 && opts.in_label {
+            escape = true
+        } else if c == 96u8 {
+            escape = opts.styled || opts.trailing_active || opts.trailing_delims.contains(3u64) || last[3] > i.to_i64()
+        } else if c == 42u8 {
+            escape = opts.styled || start_of_line || (next_nonspace && (opts.trailing_active || opts.trailing_delims.contains(0u64) || last[0] > i.to_i64()))
+        } else if c == 95u8 {
+            let prev_alnum: bool = i > 0u64 && is_alnum_b(text.byte(i - 1u64))
+            let next_alnum: bool = i + 1u64 < text.len() && is_alnum_b(text.byte(i + 1u64))
+            escape = opts.styled || (next_nonspace && !(prev_alnum && next_alnum) && (opts.trailing_active || opts.trailing_delims.contains(1u64) || last[1] > i.to_i64()))
+        } else if c == 126u8 {
+            escape = opts.styled || (next_nonspace && (opts.trailing_active || opts.trailing_delims.contains(2u64) || last[2] > i.to_i64()))
+        } else if c == 91u8 {
+            escape = opts.in_label || opts.trailing_active || opts.trailing_delims.contains(4u64) || last[4] > i.to_i64()
+        } else if c == 60u8 {
+            escape = if i + 1u64 < text.len() {
+                let n: u8 = text.byte(i + 1u64)
+                is_alpha_b(n) || n == 47u8 || n == 33u8 || n == 63u8
+            } else {
+                false
+            }
+        } else if c == 33u8 {
+            escape = i + 1u64 >= text.len() && opts.trailing_active
+        } else if c == 124u8 && ctx == InlineContext.TableCell {
+            escape = true
+        } else if c == 38u8 {
+            if entity_ahead_b(text, i) {
+                out.push("&amp;")
+                i = i + 1u64
+                continue
+            }
+        } else if c == 35u8 && start_of_line {
+            let jj: u64 = i
+            while jj < text.len() && text.byte(jj) == 35u8 {
+                jj = jj + 1u64
+            }
+            escape = jj >= text.len() || is_ws_b(text.byte(jj))
+        } else if c == 45u8 && start_of_line {
+            escape = !next_nonspace || line_is_only_b(text, i, 45u8)
+        } else if c == 43u8 && start_of_line {
+            escape = !next_nonspace
+        } else if c == 62u8 && start_of_line {
+            escape = true
+        } else if c == 61u8 && start_of_line {
+            escape = line_is_only_b(text, i, 61u8)
+        } else if c >= 48u8 && c <= 57u8 && start_of_line {
+            let jj: u64 = i
+            while jj < text.len() && text.byte(jj) >= 48u8 && text.byte(jj) <= 57u8 {
+                jj = jj + 1u64
+            }
+            if jj < text.len() && (text.byte(jj) == 46u8 || text.byte(jj) == 41u8) && (jj + 1u64 >= text.len() || is_ws_b(text.byte(jj + 1u64))) {
+                let k: u64 = i
+                while k < jj {
+                    std.text.push_char(mut out, std.text.Char(text.byte(k).to_u32()))
+                    k = k + 1u64
+                }
+                out.push("\\")
+                std.text.push_char(mut out, std.text.Char(text.byte(jj).to_u32()))
+                i = jj + 1u64
+                continue
+            }
+        }
+        if escape {
+            out.push("\\")
+        }
+        std.text.push_char(mut out, std.text.Char(c.to_u32()))
+        i = i + 1u64
+    }
+    out
+}
+
 /// Escape Markdown syntax in document text.
 pub fn escape_text(text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
+    if anydoc.shared.text.is_ascii_str(text) {
+        return escape_text_ascii(text, ctx, opts)
+    }
     let chars: Vec<u32> = []
     for ch in text.chars() {
         chars.push(ch.to_u64().to_u32())
@@ -230,11 +468,11 @@ pub fn escape_text(text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
             if jj < chars.len() && (chars[jj] == 46u32 || chars[jj] == 41u32) && (jj + 1u64 >= chars.len() || anydoc.shared.text.is_whitespace(chars[jj + 1u64])) {
                 let k: u64 = i
                 while k < jj {
-                    out.push(std.text.from_scalar(chars[k]))
+                    std.text.push_char(mut out, std.text.Char(chars[k]))
                     k = k + 1u64
                 }
                 out.push("\\")
-                out.push(std.text.from_scalar(chars[jj]))
+                std.text.push_char(mut out, std.text.Char(chars[jj]))
                 i = jj + 1u64
                 continue
             }
@@ -242,7 +480,7 @@ pub fn escape_text(text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
         if escape {
             out.push("\\")
         }
-        out.push(std.text.from_scalar(c))
+        std.text.push_char(mut out, std.text.Char(c))
         i = i + 1u64
     }
     out
@@ -306,7 +544,7 @@ pub fn format_url(url: str) -> str {
                 k = k + 1u64
             }
         } else {
-            escaped.push(std.text.from_scalar(c))
+            std.text.push_char(mut escaped, ch)
         }
     }
     let needs_angle: bool = false
@@ -339,7 +577,7 @@ pub fn escape_url_as_text(url: str, ctx: InlineContext) -> str {
         if anydoc.shared.text.is_control(c) {
             cleaned.push(" ")
         } else {
-            cleaned.push(std.text.from_scalar(c))
+            std.text.push_char(mut cleaned, ch)
         }
     }
     escape_text(cleaned, ctx, EscapeOpts { trailing_active: true, in_label: true, ..EscapeOpts.empty() })
@@ -363,7 +601,7 @@ pub fn escape_cell_code_span(text: str) -> str {
         } else {
             backslashes = 0u64
         }
-        out.push(std.text.from_scalar(c))
+        std.text.push_char(mut out, ch)
     }
     out
 }
@@ -396,7 +634,7 @@ pub fn escape_marker_label(label: str, ctx: InlineContext) -> str {
         if anydoc.shared.text.is_control(c) {
             cleaned.push(" ")
         } else {
-            cleaned.push(std.text.from_scalar(c))
+            std.text.push_char(mut cleaned, ch)
         }
     }
     escape_text(cleaned, ctx, EscapeOpts {
