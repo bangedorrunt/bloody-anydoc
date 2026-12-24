@@ -2440,3 +2440,11 @@ test "xls: mini stream reads only the requested mini sectors from the root chain
         }
     }
 }
+
+test "detect: ole streams designate the binary format" {
+    assert anydoc.Format.from_bytes(ole_with_streams([("WordDocument", [1u8, 2u8, 3u8, 4u8])])) == .Some(anydoc.Format.Doc)
+    assert anydoc.Format.from_bytes(ole_with_streams([("PowerPoint Document", [1u8, 2u8, 3u8, 4u8])])) == .Some(anydoc.Format.Ppt)
+    assert anydoc.Format.from_bytes(ole_with_streams([("Workbook", [1u8, 2u8, 3u8, 4u8])])) == .Some(anydoc.Format.Excel)
+    assert anydoc.Format.from_bytes(ole_with_streams([("BOOK", [1u8, 2u8, 3u8, 4u8])])) == .Some(anydoc.Format.Excel)
+    assert anydoc.Format.from_bytes(ole_with_streams([("EncryptedPackage", [1u8, 2u8, 3u8, 4u8]), ("EncryptionInfo", [1u8, 2u8, 3u8, 4u8])])) == .None
+}

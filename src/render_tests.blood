@@ -485,3 +485,17 @@ test "render: cell edge whitespace is trimmed" {
     let md: str = doc([table_from([[anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("  padded\t")]), anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("plain")])]], 0u64)])
     assert md == "|  |  |\n| --- | --- |\n| padded | plain |\n"
 }
+
+test "render: duplicate slug suffixes advance without reprobing" {
+    let blocks: Vec<anydoc.model.Block> = []
+    let i: u64 = 0u64
+    while i < 10000u64 {
+        blocks.push(anydoc.model.Block.Heading { level: 1u8, anchor: .Some("h${i}"), content: [anydoc.model.Inline.plain("Same")] })
+        i = i + 1u64
+    }
+    blocks.push(anydoc.model.Block.Paragraph([anydoc.model.Inline.Link { content: [anydoc.model.Inline.plain("last")], target: anydoc.model.LinkTarget.Anchor("h9999") }]))
+    let md: str = doc(blocks)
+    assert md.starts_with("# Same\n\n# Same\n\n")
+    assert md.ends_with("[last](#same-9999)\n")
+    assert !md.contains("same-10000")
+}

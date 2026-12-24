@@ -81,7 +81,16 @@ test "differential: every fixture matches Rust anydoc (ANYDOC_DIFF=1)" {
                     failures.push(msg)
                 }
             }
-            let abuse_cases: [str; 1] = ["deepnest--errors.ppt"]
+            let abuse_cases: [str; 8] = [
+                "deepnest--errors.ppt",
+                "deepxml--errors.docx",
+                "emptyrowrepeat--errors.ods",
+                "hugerepeat--errors.ods",
+                "hugespan--errors.ods",
+                "hugespan--errors.pptx",
+                "imagebomb--errors.docx",
+                "zipbomb--errors.docx",
+            ]
             for name in abuse_cases {
                 let path: str = "reference/anydoc/tests/fixtures/abuse/${name}"
                 let msg: str = compare_case("abuse/${name}", ref_bin, our_bin, path)

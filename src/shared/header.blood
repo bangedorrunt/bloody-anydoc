@@ -8,7 +8,7 @@ const DOMINANCE_DEN: u64 = 10u64
 const MAX_LABEL: u64 = 64u64
 
 @derive(Copy, Eq)
-enum Kind {
+pub enum Kind {
     Number
     Bool
     Date
@@ -229,7 +229,7 @@ fn dominant_kind(values: Vec<str>) -> Option<Kind> {
 }
 
 /// Classify one value; `None` when it is blank and carries no type at all.
-fn classify(value: str) -> Option<Kind> {
+pub fn classify(value: str) -> Option<Kind> {
     let v: view str = anydoc.shared.text.trim_view_unicode(value)
     if v.is_empty() {
         return .None
