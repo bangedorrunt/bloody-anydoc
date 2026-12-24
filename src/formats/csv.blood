@@ -1,6 +1,18 @@
 namespace anydoc.formats.csv
 
 // CSV and friends (semicolon, tab, pipe delimited).
+//
+// Parsing follows the Rust `csv` crate (csv-core's permissive NFA): no field
+// or field-count limits, quotes unescaped as `""`, and malformed quoting
+// recovered rather than rejected.
+
+const ST_START_RECORD: u8 = 0u8
+const ST_IN_FIELD: u8 = 1u8
+const ST_IN_QUOTED: u8 = 2u8
+const ST_IN_DOUBLE_QUOTED: u8 = 3u8
+const ST_END_FIELD_DELIM: u8 = 4u8
+const ST_END_RECORD: u8 = 5u8
+const ST_CRLF: u8 = 6u8
 
 fn decode(bytes: Vec<u8>) -> str {
     if bytes.len() >= 2u64 && bytes[0] == 255u8 && bytes[1] == 254u8 {
@@ -10,6 +22,9 @@ fn decode(bytes: Vec<u8>) -> str {
             units.push(bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u8))
             i = i + 2u64
         }
+        if i < bytes.len() {
+            units.push(65533u16)
+        }
         return std.utf16.utf16_to_utf8_lossy(units.view_of())
     }
     if bytes.len() >= 2u64 && bytes[0] == 254u8 && bytes[1] == 255u8 {
@@ -18,6 +33,9 @@ fn decode(bytes: Vec<u8>) -> str {
         while i + 1u64 < bytes.len() {
             units.push((bytes[i].to_u16() << 8u8) | bytes[i + 1u64].to_u16())
             i = i + 2u64
+        }
+        if i < bytes.len() {
+            units.push(65533u16)
         }
         return std.utf16.utf16_to_utf8_lossy(units.view_of())
     }
@@ -36,15 +54,185 @@ fn decode(bytes: Vec<u8>) -> str {
     std.text.from_windows_1252(bytes.view_of())
 }
 
-fn csv_opts(delimiter: u8) -> csv.Options {
-    csv.Options {
-        delimiter,
-        quote: 34u8,
-        strict_quotes: false,
-        max_field_bytes: 16777216u64,
-        max_fields_per_row: 65536u64,
-        track_lines: false,
+fn bytes_to_str(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+/// Streaming record reader matching csv-core's NFA with quoting, doubled
+/// quotes, and CRLF terminators.
+struct Reader {
+    at: u64,
+    state: u8,
+    delimiter: u8,
+    done: bool,
+    buf: Vec<u8>,
+}
+
+fn Reader.new(delimiter: u8) -> Reader {
+    Reader { at: 0u64, state: ST_START_RECORD, delimiter, done: false, buf: [] }
+}
+
+fn Reader.next_record(mut r: Reader, data: [u8]) -> Option<Vec<str>> {
+    if r.done {
+        return .None
     }
+    let fields: Vec<str> = []
+    let delim: u8 = r.delimiter
+    let n: u64 = data.len()
+    let at: u64 = r.at
+    let state: u8 = r.state
+    let fstart: u64 = at
+    let quoted: bool = false
+    let ended: bool = false
+    while at < n {
+        let c: u8 = data[at]
+        if state == ST_START_RECORD {
+            if c == 13u8 || c == 10u8 {
+                at = at + 1u64
+                continue
+            }
+            if c == 34u8 {
+                state = ST_IN_QUOTED
+                quoted = true
+                r.buf.clear()
+                at = at + 1u64
+                continue
+            }
+            if c == delim {
+                fields.push("")
+                state = ST_END_FIELD_DELIM
+                at = at + 1u64
+                continue
+            }
+            state = ST_IN_FIELD
+            quoted = false
+            fstart = at
+            at = at + 1u64
+            continue
+        }
+        if state == ST_IN_FIELD {
+            if c == delim {
+                if quoted {
+                    fields.push(bytes_to_str(r.buf.view_of()))
+                    r.buf.clear()
+                } else {
+                    fields.push(bytes_to_str(data[fstart..at]))
+                }
+                state = ST_END_FIELD_DELIM
+                at = at + 1u64
+                continue
+            }
+            if c == 13u8 || c == 10u8 {
+                if quoted {
+                    fields.push(bytes_to_str(r.buf.view_of()))
+                    r.buf.clear()
+                } else {
+                    fields.push(bytes_to_str(data[fstart..at]))
+                }
+                state = if c == 13u8 { ST_CRLF } else { ST_END_RECORD }
+                at = at + 1u64
+                ended = true
+                break
+            }
+            if quoted {
+                r.buf.push(c)
+            }
+            at = at + 1u64
+            continue
+        }
+        if state == ST_IN_QUOTED {
+            if c == 34u8 {
+                state = ST_IN_DOUBLE_QUOTED
+            } else {
+                r.buf.push(c)
+            }
+            at = at + 1u64
+            continue
+        }
+        if state == ST_IN_DOUBLE_QUOTED {
+            if c == 34u8 {
+                r.buf.push(c)
+                state = ST_IN_QUOTED
+            } else if c == delim {
+                fields.push(bytes_to_str(r.buf.view_of()))
+                r.buf.clear()
+                state = ST_END_FIELD_DELIM
+            } else if c == 13u8 || c == 10u8 {
+                fields.push(bytes_to_str(r.buf.view_of()))
+                r.buf.clear()
+                state = if c == 13u8 { ST_CRLF } else { ST_END_RECORD }
+                at = at + 1u64
+                ended = true
+                break
+            } else {
+                r.buf.push(c)
+                state = ST_IN_FIELD
+            }
+            at = at + 1u64
+            continue
+        }
+        if state == ST_END_FIELD_DELIM {
+            if c == 34u8 {
+                state = ST_IN_QUOTED
+                quoted = true
+                r.buf.clear()
+                at = at + 1u64
+                continue
+            }
+            if c == delim {
+                fields.push("")
+                at = at + 1u64
+                continue
+            }
+            if c == 13u8 || c == 10u8 {
+                fields.push("")
+                state = if c == 13u8 { ST_CRLF } else { ST_END_RECORD }
+                at = at + 1u64
+                ended = true
+                break
+            }
+            state = ST_IN_FIELD
+            quoted = false
+            fstart = at
+            at = at + 1u64
+            continue
+        }
+        if state == ST_END_RECORD {
+            state = ST_START_RECORD
+            continue
+        }
+        if c == 10u8 {
+            state = ST_START_RECORD
+            at = at + 1u64
+            continue
+        }
+        state = ST_START_RECORD
+        continue
+    }
+    r.at = at
+    r.state = state
+    if ended {
+        return .Some(fields)
+    }
+    if state == ST_START_RECORD || state == ST_END_RECORD || state == ST_CRLF {
+        r.done = true
+        return .None
+    }
+    if state == ST_END_FIELD_DELIM {
+        fields.push("")
+    } else if state == ST_IN_FIELD {
+        if quoted {
+            fields.push(bytes_to_str(r.buf.view_of()))
+            r.buf.clear()
+        } else {
+            fields.push(bytes_to_str(data[fstart..at]))
+        }
+    } else {
+        fields.push(bytes_to_str(r.buf.view_of()))
+        r.buf.clear()
+    }
+    r.done = true
+    .Some(fields)
 }
 
 /// Trial-parse each candidate over the leading records and score by field
@@ -59,21 +247,12 @@ fn sniff_delimiter_bytes(data: [u8]) -> u8 {
     let best_d: u8 = 44u8
     let best_score: u64 = 0u64
     for d in candidates {
-        let opts: csv.Options = csv_opts(d)
-        let c: csv.Cursor = csv.Cursor.new(0u64, 1u64)
-        let rec: csv.OwnedRecord = csv.OwnedRecord.new()
+        let r: Reader = Reader.new(d)
         let counts: Vec<u64> = []
         while counts.len() < 20u64 {
-            let step: Result<Option<csv.Row>, csv.Error> = try {
-                .Ok(csv.Cursor.next_record(mut c, data, opts, mut rec)?)
-            } catch {
-                e => .Err(e),
-            }
-            match step {
-                .Ok(.Some(row)) => counts.push(row.fields),
-                .Ok(.None) => break,
-                .Err(_) => break,
-            }
+            let rec: Option<Vec<str>> = Reader.next_record(mut r, data)
+            let .Some(fields) = rec else { break }
+            counts.push(fields.len())
         }
         if counts.is_empty() {
             continue
@@ -111,61 +290,17 @@ pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.Conve
     let data_vec: Vec<u8> = std.bytes.of_str(text)
     let data: [u8] = data_vec.view_of()
     let delimiter: u8 = sniff_delimiter_bytes(data)
-    let opts: csv.Options = csv_opts(delimiter)
-    let c: csv.Cursor = csv.Cursor.new(0u64, 1u64)
-    let rec: csv.OwnedRecord = csv.OwnedRecord.new()
+    let r: Reader = Reader.new(delimiter)
     let rows: Vec<Vec<anydoc.model.Cell>> = []
     while true {
-        let step: Result<Option<csv.Row>, csv.Error> = try {
-            .Ok(csv.Cursor.next_record(mut c, data, opts, mut rec)?)
-        } catch {
-            e => .Err(e),
+        let rec: Option<Vec<str>> = Reader.next_record(mut r, data)
+        let .Some(fields) = rec else { break }
+        let cells: Vec<anydoc.model.Cell> = []
+        for f in move fields {
+            let cleaned: str = anydoc.shared.text.clean_text_owned(f)
+            cells.push(anydoc.model.Cell.from_inlines([anydoc.model.Inline.Text { text: cleaned, style: anydoc.model.Style.plain() }]))
         }
-        match step {
-            .Ok(.None) => break,
-            .Ok(.Some(row)) => {
-                let cells: Vec<anydoc.model.Cell> = []
-                let valid_utf8: bool = true
-                let fi: u64 = 0u64
-                while fi < row.fields {
-                    let field: [u8] = csv.OwnedRecord.field(rec, fi)
-                    let fparsed: Option<str> = try { .Some(std.text.from_utf8_slice(field)?) } catch { std.Malformed { .. } => .None }
-                    match fparsed {
-                        .Some(f) => {
-                            let cleaned: str = anydoc.shared.text.clean_text_owned(f)
-                            cells.push(anydoc.model.Cell.from_inlines([anydoc.model.Inline.Text { text: cleaned, style: anydoc.model.Style.plain() }]))
-                        },
-                        .None => {
-                            valid_utf8 = false
-                            break
-                        },
-                    }
-                    fi = fi + 1u64
-                }
-                if valid_utf8 {
-                    rows.push(cells)
-                }
-            },
-            .Err(_) => {
-                // Skip the unreadable record: advance past the next line break.
-                let at: u64 = c.at
-                let found: bool = false
-                while at < data.len() {
-                    if data[at] == 10u8 {
-                        at = at + 1u64
-                        found = true
-                        break
-                    }
-                    at = at + 1u64
-                }
-                if !found {
-                    break
-                }
-                c.at = at
-                c.line = c.line + 1u64
-                rec.clear()
-            },
-        }
+        rows.push(cells)
     }
     let doc: anydoc.model.Document = anydoc.model.Document { blocks: [], notes: [], assets: [] }
     let table: anydoc.model.Table = anydoc.model.Table.from_rows(move rows, 0u64, anydoc.model.TableKind.Data)
