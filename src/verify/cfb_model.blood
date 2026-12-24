@@ -518,6 +518,7 @@ pub fn build_cfb_named(names: Vec<str>) -> Vec<u8> {
 // SUT wrapping the real CompoundFile reader
 // ---------------------------------------------------------------------------
 
+@derive(Copy)
 pub struct CfbSut {
     pub fat: [u8; 2]
     pub start: u8

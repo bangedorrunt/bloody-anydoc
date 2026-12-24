@@ -282,6 +282,7 @@ impl verify.Model<PdfState, PdfAct> for PdfModel {
 // SUT wrapping the real PDF seam helpers
 // ---------------------------------------------------------------------------
 
+@derive(Copy)
 pub struct PdfSut {
     pub state: PdfState,
     pub bug: u8,

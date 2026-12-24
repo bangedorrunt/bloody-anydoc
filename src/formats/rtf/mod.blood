@@ -340,6 +340,7 @@ struct FieldFrame {
     start: u64
 }
 
+@derive(Copy)
 struct NoteFrame {
     depth: u64
     start: u64

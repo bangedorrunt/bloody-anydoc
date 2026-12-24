@@ -606,6 +606,7 @@ enum AttrState {
     Done
 }
 
+@derive(Copy)
 struct AttrSpan {
     ok: bool
     key_start: u64
