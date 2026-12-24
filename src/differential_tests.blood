@@ -127,3 +127,71 @@ test "differential: every fixture matches Rust anydoc (ANYDOC_DIFF=1)" {
         }
     }
 }
+
+priv fn compare_args(label: str, ref_bin: str, our_bin: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let r_res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(run_bin(ref_bin, args.clone())?) } catch { e => .Err(e) }
+    let r: std.sys.Output = match r_res {
+        .Ok(o) => o,
+        .Err(_) => return "io error running reference on ${label}",
+    }
+    let b_res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(run_bin(our_bin, args.clone())?) } catch { e => .Err(e) }
+    let b: std.sys.Output = match b_res {
+        .Ok(o) => o,
+        .Err(_) => return "io error running blood on ${label}",
+    }
+    let rc: i32 = exit_code(r)
+    let bc: i32 = exit_code(b)
+    let stderr_ok: bool = if rc != 0i32 {
+        r.stderr == b.stderr
+    } else {
+        r.stderr.starts_with("converted ") && b.stderr.starts_with("converted ") && r.stderr.ends_with("ms\n") && b.stderr.ends_with("ms\n")
+    }
+    if rc != bc || r.stdout != b.stdout || !stderr_ok {
+        return "CLI mismatch for ${label}: exit ${rc} vs ${bc}\n--- rust stdout ---\n${r.stdout}\n--- blood stdout ---\n${b.stdout}\n--- rust stderr ---\n${r.stderr}\n--- blood stderr ---\n${b.stderr}\n"
+    }
+    ""
+}
+
+test "differential: CLI edge cases match Rust (ANYDOC_DIFF=1)" {
+    provide { std.sys.Host } {
+        let gate: Option<str> = std.sys.Env.var("ANYDOC_DIFF")
+        if gate == .Some("1") {
+            let ref_bin: str = std.sys.Env.var("ANYDOC_REF_BIN") ?? "reference/anydoc/target/debug/examples/convert"
+            let our_bin: str = std.sys.Env.var("ANYDOC_BLOOD_BIN") ?? "./anydoc"
+            let fixture: str = "reference/anydoc/tests/fixtures/docx/handmade-rich.docx"
+            let failures: Vec<str> = []
+            let cases: [(str, Vec<str>); 6] = [
+                ("missing file", ["/tmp/anydoc-diff-missing-xyz.docx"]),
+                ("directory input", ["reference/anydoc/tests/fixtures/docx"]),
+                ("dangling -o", [fixture.clone(), "-o", "/tmp/anydoc-diff-dangling.md", "-o"]),
+                ("dangling --assets", [fixture.clone(), "--assets", "/tmp/anydoc-diff-assets", "--assets"]),
+                ("unknown format", [fixture.clone(), "-f", "bogus"]),
+                ("dangling -f", [fixture.clone(), "-f"]),
+            ]
+            for (label, args) in cases {
+                let msg: str = compare_args(label, ref_bin, our_bin, args)
+                if !msg.is_empty() {
+                    failures.push(msg)
+                }
+            }
+            let help_out: std.sys.Output = run_bin(our_bin, ["--help"])?
+            let exts: [str; 21] = ["doc", "docx", "docm", "odt", "pdf", "ppt", "pps", "pot", "pptx", "pptm", "ppsx", "ppsm", "rtf", "epub", "xlsx", "xlsm", "xlsb", "xls", "ods", "odp", "csv"]
+            for ext in exts {
+                if !help_out.stdout.contains(ext) {
+                    failures.push("--help omits format extension ${ext}")
+                }
+            }
+            if !failures.is_empty() {
+                let msg: str = ""
+                for f in failures {
+                    msg.push(f)
+                    msg.push("\n")
+                }
+                let _ = dbg(msg.clone())
+                assert false
+            }
+        } else {
+            assert gate != .Some("1")
+        }
+    }
+}

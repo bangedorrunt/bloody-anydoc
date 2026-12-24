@@ -403,3 +403,19 @@ test "path: resolve errors quote the raw segment like Rust Debug" {
         .Err(e) => assert e.message() == "malformed document: percent-encoded traversal in package reference segment \"%2E%2E\"",
     }
 }
+
+test "io_error: os_error_text matches Rust io::Error Display" {
+    assert anydoc.shared.io_error.os_error_text(std.sys.IoKind.NotFound) == "No such file or directory (os error 2)"
+    assert anydoc.shared.io_error.os_error_text(std.sys.IoKind.Denied) == "Permission denied (os error 13)"
+    assert anydoc.shared.io_error.os_error_text(std.sys.IoKind.IsDir) == "Is a directory (os error 21)"
+    assert anydoc.shared.io_error.os_error_text(std.sys.IoKind.Other { code: 42i32 }) == "${std.sys.IoKind.message(std.sys.IoKind.Other { code: 42i32 })} (os error 42)"
+}
+
+test "to_markdown: missing file reports the OS error" {
+    provide { std.sys.SystemFs } {
+        match anydoc.to_markdown("/tmp/anydoc-missing-file-xyz.docx") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message() == "io error: No such file or directory (os error 2)",
+        }
+    }
+}

@@ -61,7 +61,7 @@ pub fn Format.from_path(path: str) -> Option<Format> {
 
 /// Convert a document file to Markdown.
 pub fn to_markdown(path: str) -> Result<str, anydoc.error.ConvertError> needs { std.sys.Fs } {
-    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err(anydoc.error.ConvertError.Io("failed to read ${path}")) }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => return .Err(anydoc.error.ConvertError.Io(anydoc.shared.io_error.os_error_text(kind))) }
     let format: Option<Format> = match Format.from_bytes(bytes) {
         .Some(f) => .Some(f),
         .None => Format.from_path(path),
