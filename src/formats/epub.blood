@@ -92,17 +92,18 @@ pub fn parse(move bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.
             .Some(b) => b,
             .None => continue,
         }
-        let css: anydoc.shared.html.Stylesheet = chapter_stylesheet(tree.clone(), chapter_path, mut pkg, mut css_cache)?
+        let css: anydoc.shared.html.Stylesheet = chapter_stylesheet(tree, chapter_path, mut pkg, mut css_cache)?
         let env: anydoc.shared.html.HtmlEnv = anydoc.shared.html.HtmlEnv {
             pkg,
             assets,
             chapter_path: chapter_path.clone(),
-            spine_parts: spine_parts.clone(),
+            spine_parts: move spine_parts,
         }
         doc.blocks.push(anydoc.model.Block.Paragraph([anydoc.model.Inline.Anchor(chapter_path.clone())]))
         let (blocks, env2) = anydoc.shared.html.to_blocks(move tree, bid, move css, move env)?
         pkg = env2.pkg
         assets = env2.assets
+        spine_parts = env2.spine_parts
         doc.blocks.append_move(move blocks)
         converted = converted + 1u64
     }
@@ -122,12 +123,16 @@ fn chapter_stylesheet(
     mut cache: Map<str, Option<str>>,
 ) -> Result<anydoc.shared.html.Stylesheet, anydoc.error.ConvertError> {
     let css: anydoc.shared.html.Stylesheet = anydoc.shared.html.Stylesheet.new()
-    let stack: Vec<u64> = tree.child_elems(0u64)
-    stack.reverse()
+    let stack: Vec<u64> = []
+    let roots: Vec<u64> = tree.child_elems(0u64)
+    let ri: u64 = roots.len()
+    while ri > 0u64 {
+        ri = ri - 1u64
+        stack.push(roots[ri])
+    }
     while !stack.is_empty() {
         let elem: u64 = stack.pop() ?? 0u64
-        let local: str = tree.elems[elem].local.clone()
-        if local == "link" {
+        if tree.elems[elem].local == "link" {
             let rel: str = match tree.attr_any(elem, "rel") { .Some(v) => v, .None => "" }
             let is_sheet: bool = false
             for r in anydoc.shared.text.split_whitespace_unicode(rel) {
@@ -163,23 +168,18 @@ fn chapter_stylesheet(
                     .None => {},
                 }
             }
-        } else if local == "style" {
+        } else if tree.elems[elem].local == "style" {
             css.add(tree.text(elem))
         } else {
-            let start: u64 = stack.len()
-            for cid in tree.child_elems(elem) {
-                stack.push(cid)
-            }
-            let lo: u64 = start
-            let hi: u64 = stack.len()
-            while lo < hi {
-                hi = hi - 1u64
-                if lo < hi {
-                    let tmp: u64 = stack[lo]
-                    stack[lo] = stack[hi]
-                    stack[hi] = tmp
+            let ci: u64 = tree.elems[elem].children.len()
+            let k: u64 = ci
+            let j: u64 = 0u64
+            while j < k {
+                let idx: u64 = k - 1u64 - j
+                if tree.elems[elem].children[idx] is .Elem(cid) {
+                    stack.push(cid)
                 }
-                lo = lo + 1u64
+                j = j + 1u64
             }
         }
     }

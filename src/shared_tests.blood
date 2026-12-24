@@ -505,10 +505,7 @@ test "chain: cycle is hard error" {
     chains.insert("a", 0u64, .Some("b"))
     chains.insert("b", 0u64, .Some("a"))
     let res: Result<Vec<u64>, anydoc.error.ConvertError> = chains.walk("a")
-    match res {
-        .Err(_) => {},
-        .Ok(_) => assert false,
-    }
+    assert res.is_err()
 }
 
 test "chain: dangling parent ends the walk" {
@@ -592,10 +589,7 @@ test "fields: argless switch does not swallow following switch" {
 }
 
 test "fields: non hyperlink fields ignored" {
-    match anydoc.shared.fields.hyperlink_target("PAGEREF _Toc123 \\h") {
-        .Some(_) => assert false,
-        .None => {},
-    }
+    assert anydoc.shared.fields.hyperlink_target("PAGEREF _Toc123 \\h").is_none()
 }
 
 priv fn omml(body: str) -> str fails { anydoc.error.ConvertError } {
