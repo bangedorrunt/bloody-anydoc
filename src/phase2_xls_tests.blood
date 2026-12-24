@@ -2270,3 +2270,170 @@ test "xls: gbk codepage decodes gb18030 four-byte sequences like encoding_rs" {
     assert anydoc.formats.sheet.xls.decode_codepage(936u16, [0x81u8, 0x30u8, 0x81u8, 0x30u8, 0x81u8, 0x30u8, 0x81u8, 0x30u8]) == "\u{80}\u{80}"
     assert anydoc.formats.sheet.xls.decode_codepage(936u16, [0x81u8, 0x30u8, 0x81u8, 0x30u8, 0xD6u8, 0xD0u8]) == "\u{80}中"
 }
+
+priv struct CfbNode {
+    name: str
+    obj_type: u8
+    left: u32
+    right: u32
+    child: u32
+    data: Vec<u8>
+}
+
+/// A CFB v3 file with an explicit sibling tree; streams are padded to 4096
+/// bytes so they live in the regular FAT.
+priv fn ole_tree(nodes: Vec<CfbNode>) -> Vec<u8> {
+    let padded_lens: Vec<u64> = []
+    let sector_counts: Vec<u64> = []
+    let mut_total_sectors: u64 = 2u64
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].obj_type == 2u8 {
+            let raw: u64 = nodes[i].data.len()
+            let padded: u64 = if raw <= 4096u64 {
+                4096u64
+            } else {
+                ((raw + 511u64) / 512u64) * 512u64
+            }
+            padded_lens.push(padded)
+            let secs: u64 = padded / 512u64
+            sector_counts.push(secs)
+            mut_total_sectors = mut_total_sectors + secs
+        } else {
+            padded_lens.push(0u64)
+            sector_counts.push(0u64)
+        }
+        i = i + 1u64
+    }
+    let total_len: u64 = 512u64 + mut_total_sectors * 512u64
+    let buf: Vec<u8> = zeros(total_len)
+    let magic: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
+    let m: u64 = 0u64
+    while m < 8u64 {
+        buf[m] = magic[m]
+        m = m + 1u64
+    }
+    put_u16(mut buf, 26u64, 3u16)
+    put_u16(mut buf, 28u64, 0xFFFEu16)
+    put_u16(mut buf, 30u64, 9u16)
+    put_u16(mut buf, 32u64, 6u16)
+    put_u32(mut buf, 44u64, 1u32)
+    put_u32(mut buf, 48u64, 1u32)
+    put_u32(mut buf, 56u64, 4096u32)
+    put_u32(mut buf, 60u64, 0xFFFFFFFEu32)
+    put_u32(mut buf, 68u64, 0xFFFFFFFFu32)
+    put_u32(mut buf, 76u64, 0u32)
+    let d: u64 = 1u64
+    while d < 109u64 {
+        put_u32(mut buf, 76u64 + d * 4u64, 0xFFFFFFFFu32)
+        d = d + 1u64
+    }
+    let f: u64 = 0u64
+    while f < 128u64 {
+        put_u32(mut buf, 512u64 + f * 4u64, 0xFFFFFFFFu32)
+        f = f + 1u64
+    }
+    put_u32(mut buf, 512u64, 0xFFFFFFFDu32)
+    put_u32(mut buf, 516u64, 0xFFFFFFFEu32)
+    let mut_next_sector: u64 = 2u64
+    let starts: Vec<u64> = []
+    let s: u64 = 0u64
+    while s < sector_counts.len() {
+        let start: u64 = mut_next_sector
+        starts.push(start)
+        let secs: u64 = sector_counts[s]
+        let k: u64 = 0u64
+        while k < secs {
+            let cur: u64 = start + k
+            let next: u32 = if k + 1u64 < secs {
+                (cur + 1u64).to_u32()
+            } else {
+                0xFFFFFFFEu32
+            }
+            put_u32(mut buf, 512u64 + cur * 4u64, next)
+            k = k + 1u64
+        }
+        mut_next_sector = mut_next_sector + secs
+        s = s + 1u64
+    }
+    let e: u64 = 0u64
+    while e < nodes.len() {
+        let base: u64 = 1024u64 + e * 128u64
+        let chars: Vec<u32> = []
+        for ch in nodes[e].name.chars() {
+            chars.push(ch.to_u64().to_u32())
+        }
+        let ci: u64 = 0u64
+        while ci < chars.len() {
+            put_u16(mut buf, base + ci * 2u64, chars[ci].to_u16())
+            ci = ci + 1u64
+        }
+        put_u16(mut buf, base + 64u64, ((chars.len() + 1u64) * 2u64).to_u16())
+        buf[base + 66u64] = nodes[e].obj_type
+        buf[base + 67u64] = 1u8
+        put_u32(mut buf, base + 68u64, nodes[e].left)
+        put_u32(mut buf, base + 72u64, nodes[e].right)
+        put_u32(mut buf, base + 76u64, nodes[e].child)
+        let start: u32 = if nodes[e].obj_type == 2u8 {
+            starts[e].to_u32()
+        } else {
+            0xFFFFFFFEu32
+        }
+        put_u32(mut buf, base + 116u64, start)
+        put_u32(mut buf, base + 120u64, (padded_lens[e] & 0xFFFFFFFFu64).to_u32())
+        put_u32(mut buf, base + 124u64, (padded_lens[e] >> 32u64).to_u32())
+        e = e + 1u64
+    }
+    let t: u64 = 0u64
+    while t < nodes.len() {
+        if nodes[t].obj_type == 2u8 {
+            let data: Vec<u8> = nodes[t].data.clone()
+            let base: u64 = 512u64 + starts[t] * 512u64
+            let j: u64 = 0u64
+            while j < data.len() {
+                buf[base + j] = data[j]
+                j = j + 1u64
+            }
+        }
+        t = t + 1u64
+    }
+    buf
+}
+
+test "xls: workbook stream lookup walks root entries in sorted order and skips storages" {
+    let wb_bytes: Vec<u8> = build_xls_wb(one_sheet(label(0u16, 0u16, 0u16, "ok")))
+    let ole0: anydoc.shared.binary.CompoundFile = match anydoc.shared.binary.CompoundFile.open(wb_bytes.clone()) {
+        .Ok(o) => o,
+        .Err(e) => {
+            let _ = dbg(e)
+            assert false
+            return
+        },
+    }
+    let stream: Vec<u8> = match anydoc.shared.binary.read_ole_stream(ole0, "Workbook") {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _ = dbg(e)
+            assert false
+            return
+        },
+    }
+    // "Book" sorts before "Workbook"; the storage named "Workbook" must be skipped.
+    let custom: Vec<u8> = ole_tree([
+        CfbNode { name: "Root Entry", obj_type: 5u8, left: 0xFFFFFFFFu32, right: 0xFFFFFFFFu32, child: 1u32, data: [] },
+        CfbNode { name: "Workbook", obj_type: 1u8, left: 2u32, right: 0xFFFFFFFFu32, child: 0xFFFFFFFFu32, data: [] },
+        CfbNode { name: "Book", obj_type: 2u8, left: 0xFFFFFFFFu32, right: 0xFFFFFFFFu32, child: 0xFFFFFFFFu32, data: stream.clone() },
+    ])
+    let doc: anydoc.model.Document = parse_xls(custom)
+    assert texts(first_table(doc)) == [["ok"]]
+}
+
+test "detect: ole root entries are visited in sorted order" {
+    // "Book" sorts before "WordDocument"; Rust reports Excel for this file.
+    let custom: Vec<u8> = ole_tree([
+        CfbNode { name: "Root Entry", obj_type: 5u8, left: 0xFFFFFFFFu32, right: 0xFFFFFFFFu32, child: 1u32, data: [] },
+        CfbNode { name: "WordDocument", obj_type: 2u8, left: 2u32, right: 0xFFFFFFFFu32, child: 0xFFFFFFFFu32, data: zeros(64u64) },
+        CfbNode { name: "Book", obj_type: 1u8, left: 0xFFFFFFFFu32, right: 0xFFFFFFFFu32, child: 0xFFFFFFFFu32, data: [] },
+    ])
+    assert anydoc.Format.from_bytes(custom) == .Some(anydoc.Format.Excel)
+}

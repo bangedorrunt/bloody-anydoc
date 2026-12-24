@@ -635,16 +635,18 @@ pub fn CompoundFile.exists(ole: CompoundFile, name: str) -> bool {
     }
 }
 
-/// Names of the entries directly under the root storage.
-pub fn CompoundFile.root_children(ole: CompoundFile) -> Vec<str> {
-    let out: Vec<str> = []
+/// Entries directly under the root storage in the sorted order cfb's
+/// `read_root_storage()` yields (in-order walk of the sibling tree).
+fn root_entries_sorted(ole: CompoundFile) -> Vec<DirEntry> {
+    let out: Vec<DirEntry> = []
     if ole.entries.is_empty() {
         return out
     }
     let stack: Vec<u32> = []
-    let start: u32 = ole.entries[0].child
-    if start != NO_STREAM {
-        stack.push(start)
+    let cur: u32 = ole.entries[0].child
+    while cur != NO_STREAM && cur.to_u64() < ole.entries.len() {
+        stack.push(cur)
+        cur = ole.entries[cur.to_u64()].left
     }
     let guard: u64 = 0u64
     while !stack.is_empty() {
@@ -653,16 +655,35 @@ pub fn CompoundFile.root_children(ole: CompoundFile) -> Vec<str> {
             continue
         }
         let de: DirEntry = ole.entries[sid.to_u64()].clone()
-        out.push(de.name.clone())
-        if de.left != NO_STREAM {
-            stack.push(de.left)
-        }
-        if de.right != NO_STREAM {
-            stack.push(de.right)
+        out.push(de.clone())
+        let r: u32 = de.right
+        while r != NO_STREAM && r.to_u64() < ole.entries.len() {
+            stack.push(r)
+            r = ole.entries[r.to_u64()].left
         }
         guard = guard + 1u64
         if guard > ole.entries.len() + 1u64 {
             break
+        }
+    }
+    out
+}
+
+/// Names of the entries directly under the root storage, in sorted order.
+pub fn CompoundFile.root_children(ole: CompoundFile) -> Vec<str> {
+    let out: Vec<str> = []
+    for de in root_entries_sorted(ole) {
+        out.push(de.name.clone())
+    }
+    out
+}
+
+/// Names of the streams directly under the root storage, in sorted order.
+pub fn CompoundFile.root_streams(ole: CompoundFile) -> Vec<str> {
+    let out: Vec<str> = []
+    for de in root_entries_sorted(ole) {
+        if de.obj_type == 2u8 {
+            out.push(de.name.clone())
         }
     }
     out
