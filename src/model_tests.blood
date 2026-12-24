@@ -285,6 +285,12 @@ test "model: table from_rows and single cell" {
     assert !t.is_single_cell()
     let one: anydoc.model.Table = anydoc.model.Table.from_rows([[text_cell("only")]], 0u64, anydoc.model.TableKind.Data)
     assert one.is_single_cell()
+    let spanning: anydoc.model.Table = anydoc.model.Table.from_rows([[anydoc.model.Cell.spanning([anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a")])], 2u32, 2u32), text_cell("b")]], 0u64, anydoc.model.TableKind.Data)
+    assert widths(spanning.clone()) == [2u64]
+    match spanning.grid[0u64][0u64] {
+        anydoc.model.CellSlot.Origin(c) => assert c.col_span == 1u32 && c.row_span == 1u32,
+        _ => assert false,
+    }
     assert !anydoc.model.Cell { blocks: [], col_span: 1u32, row_span: 1u32 }.is_empty() == false
     assert anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("  ")]).is_empty()
 }

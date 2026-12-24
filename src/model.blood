@@ -294,7 +294,14 @@ pub fn Table.from_rows(move rows: Vec<Vec<Cell>>, header_rows: u64, kind: TableK
     for row in move rows {
         b.next_row()
         for cell in move row {
-            let _ = b.place(move cell).ok() ?? ()
+            let flat: Cell = Cell { blocks: cell.blocks, col_span: 1u32, row_span: 1u32 }
+            match b.place(move flat) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    let _ = dbg(e.message())
+                    assert false
+                },
+            }
         }
     }
     let t: Table = GridBuilder.finish(move b, kind)
