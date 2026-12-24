@@ -422,3 +422,181 @@ test "relationships: absent rels part yields empty map" {
         .None => {},
     }
 }
+
+test "xml: numeric character reference overflow stays literal" {
+    let xml: str = "<r a=\"A&#x100000000;B\">A&#x100000000;B&#99999999999;C&#xFFFFFFFFFFFFFFFFFFFFFFFF;D</r>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.child_elems(0u64)[0]
+    assert dom.text(r) == "A&#x100000000;B&#99999999999;C&#xFFFFFFFFFFFFFFFFFFFFFFFF;D"
+    match dom.attr_any(r, "a") {
+        .Some(v) => assert v == "A&#x100000000;B",
+        .None => assert false,
+    }
+}
+
+test "xml: numeric references accept leading plus and long leading zeros in text" {
+    let xml: str = "<r>&#+65;&#00000000000000000000000000000000000000000000000065;&#x000000000000000000000000000000000000000000000041;</r>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.child_elems(0u64)[0]
+    assert dom.text(r) == "AAA"
+}
+
+test "xml: attribute values normalize whitespace and entities" {
+    let xml: str = "<r a=\"x\ny\tz\r\nw\" b=\"&amp;&#65;&lt;\" c=\"&unknown;\" d=\"a\nb&unknown;\" e=\"&nbsp;\" f=\"&#+65;\" g=\"&#X41;\"/>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.child_elems(0u64)[0]
+    match dom.attr_any(r, "a") {
+        .Some(v) => assert v == "x y z w",
+        .None => assert false,
+    }
+    match dom.attr_any(r, "b") {
+        .Some(v) => assert v == "&A<",
+        .None => assert false,
+    }
+    match dom.attr_any(r, "c") {
+        .Some(v) => assert v == "&unknown;",
+        .None => assert false,
+    }
+    match dom.attr_any(r, "d") {
+        .Some(v) => assert v == "a\nb&unknown;",
+        .None => assert false,
+    }
+    match dom.attr_any(r, "e") {
+        .Some(v) => assert v == "&nbsp;",
+        .None => assert false,
+    }
+    match dom.attr_any(r, "f") {
+        .Some(v) => assert v == "&#+65;",
+        .None => assert false,
+    }
+    match dom.attr_any(r, "g") {
+        .Some(v) => assert v == "&#X41;",
+        .None => assert false,
+    }
+}
+
+test "xml: implicit xml prefix binds xml:id and xml:lang" {
+    let xml: str = "<r xml:id=\"L1\"><x:k xmlns:x=\"urn:x\" xml:lang=\"en\"/></r>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.child_elems(0u64)[0]
+    match dom.attr_qualified(r, anydoc.package.xml.NS_XML, "id") {
+        .Some(v) => assert v == "L1",
+        .None => assert false,
+    }
+    let k: u64 = dom.first_descendant(0u64, "urn:x", "k") ?? 0u64
+    assert k != 0u64
+    match dom.attr_qualified(k, anydoc.package.xml.NS_XML, "lang") {
+        .Some(v) => assert v == "en",
+        .None => assert false,
+    }
+}
+
+test "xml: explicit xml prefix binding and reserved prefix errors" {
+    let ok_xml: str = "<r xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xml:id=\"a\"/>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(ok_xml))?
+    let r: u64 = dom.child_elems(0u64)[0]
+    match dom.attr_qualified(r, anydoc.package.xml.NS_XML, "id") {
+        .Some(v) => assert v == "a",
+        .None => assert false,
+    }
+    let bad: str = "<r xmlns:xml=\"urn:wrong\"/>"
+    let res: Result<anydoc.package.xml.Dom, anydoc.error.ConvertError> = anydoc.package.xml.parse_xml(std.bytes.of_str(bad))
+    match res {
+        .Err(e) => assert anydoc.error.ConvertError.message(e) == "malformed document: unparseable xml: the namespace prefix 'xml' cannot be bound to '\"urn:wrong\"'",
+        .Ok(_) => assert false,
+    }
+    let bad2: str = "<r xmlns:xmlns=\"urn:x\"/>"
+    let res2: Result<anydoc.package.xml.Dom, anydoc.error.ConvertError> = anydoc.package.xml.parse_xml(std.bytes.of_str(bad2))
+    match res2 {
+        .Err(e) => assert anydoc.error.ConvertError.message(e) == "malformed document: unparseable xml: the namespace prefix 'xmlns' cannot be bound to '\"urn:x\"'",
+        .Ok(_) => assert false,
+    }
+}
+
+test "xml: empty xmlns undeclares the default namespace" {
+    let xml: str = "<r xmlns=\"urn:d\"><a xmlns=\"\"><b/></a></r>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.find(0u64, "urn:d", "r") ?? 0u64
+    assert r != 0u64
+    let a: u64 = dom.child_elems(r)[0]
+    assert dom.elems[a].local == "a"
+    match dom.elems[a].ns {
+        .None => {},
+        .Some(_) => assert false,
+    }
+    let b: u64 = dom.child_elems(a)[0]
+    assert dom.elems[b].local == "b"
+    match dom.elems[b].ns {
+        .None => {},
+        .Some(_) => assert false,
+    }
+}
+
+test "xml: valueless and duplicate attributes are dropped" {
+    let xml: str = "<ol reversed><li a=\"1\" a=\"2\" b=\"3\"/></ol>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let ol: u64 = dom.child_elems(0u64)[0]
+    match dom.attr_any(ol, "reversed") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let li: u64 = dom.child_elems(ol)[0]
+    match dom.attr_any(li, "a") {
+        .Some(v) => assert v == "1",
+        .None => assert false,
+    }
+    match dom.attr_any(li, "b") {
+        .Some(v) => assert v == "3",
+        .None => assert false,
+    }
+}
+
+test "xml: malformed markup is rejected like quick-xml" {
+    let cases: Vec<(str, str)> = [
+        ("</a>", "malformed document: unparseable xml: ill-formed document: close tag `</a>` does not match any open tag"),
+        ("<a", "malformed document: unparseable xml: syntax error: tag not closed: `>` not found before end of input"),
+        ("<a b=\"x>", "malformed document: unparseable xml: syntax error: attribute value not closed: `\"` not found before end of input"),
+        ("<a b='x>", "malformed document: unparseable xml: syntax error: attribute value not closed: `'` not found before end of input"),
+        ("<a>text &amp", "malformed document: unparseable xml: ill-formed document: entity or character reference not closed: `;` not found before end of input"),
+        ("<a>&x<b/></a>", "malformed document: unparseable xml: ill-formed document: entity or character reference not closed: `;` not found before end of input"),
+        ("<a><!-- x</a>", "malformed document: unparseable xml: syntax error: comment not closed: `-->` not found before end of input"),
+        ("<a><![CDATA[x</a>", "malformed document: unparseable xml: syntax error: CDATA not closed: `]]>` not found before end of input"),
+        ("<a><?pi</a>", "malformed document: unparseable xml: syntax error: processing instruction not closed: `?>` not found before end of input"),
+        ("<?xml version=\"1.0\"", "malformed document: unparseable xml: syntax error: XML declaration not closed: `?>` not found before end of input"),
+        ("<a><!DOCTYPE x", "malformed document: unparseable xml: syntax error: DOCTYPE not closed: `>` not found before end of input"),
+        ("<a><!x></a>", "malformed document: unparseable xml: syntax error: unknown or missed symbol in markup"),
+        ("<!DOCTYPE><a/>", "malformed document: unparseable xml: ill-formed document: `<!DOCTYPE>` declaration does not contain a name of a document type"),
+        ("<a><?></a>", "malformed document: unparseable xml: syntax error: processing instruction not closed: `?>` not found before end of input"),
+    ]
+    for pair in cases {
+        let (xml, want) = pair
+        let res: Result<anydoc.package.xml.Dom, anydoc.error.ConvertError> = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))
+        match res {
+            .Err(e) => assert anydoc.error.ConvertError.message(e) == want,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "xml: mismatched end tags and unclosed elements at eof recover" {
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str("<a><b>x</a>"))?
+    let a: u64 = dom.child_elems(0u64)[0]
+    assert dom.elems[a].local == "a"
+    assert dom.text(a) == "x"
+    let dom2: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str("<a><b>x"))?
+    assert dom2.text(0u64) == "x"
+}
+
+test "xml: utf16 odd trailing byte becomes replacement character" {
+    let bytes: Vec<u8> = [255u8, 254u8, 60u8, 0u8, 114u8, 0u8, 62u8, 0u8, 65u8, 0u8, 66u8]
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(bytes)?
+    let r: u64 = dom.child_elems(0u64)[0]
+    assert dom.text(r) == "A\u{fffd}"
+}
+
+test "xml: doctype with internal subset is skipped" {
+    let xml: str = "<!DOCTYPE r [<!ELEMENT r ANY><!ENTITY x \"y\">]><r>ok</r>"
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.child_elems(0u64)[0]
+    assert dom.text(r) == "ok"
+}

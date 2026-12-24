@@ -203,3 +203,118 @@ pub fn collapse_ws(text: str) -> str {
     }
     out
 }
+
+/// Unicode White_Space trim, matching Rust `str::trim`.
+pub fn trim_unicode(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if !is_whitespace(d.c.to_u64().to_u32()) {
+            start = i
+            break
+        }
+        i = i + d.len
+        start = i
+    }
+    let j: u64 = s.len()
+    while j > start {
+        let prev: u64 = s.floor_char_boundary(j - 1u64)
+        let d: std.text.Decoded = std.text.decode_char(s, prev)
+        if !is_whitespace(d.c.to_u64().to_u32()) {
+            end = j
+            break
+        }
+        j = prev
+        end = j
+    }
+    if start == 0u64 && end == s.len() {
+        return s.clone()
+    }
+    s[start..end].clone()
+}
+
+/// Unicode White_Space trim returning a view, matching Rust `str::trim`.
+pub fn trim_view_unicode(s: str) -> view str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if !is_whitespace(d.c.to_u64().to_u32()) {
+            start = i
+            break
+        }
+        i = i + d.len
+        start = i
+    }
+    let j: u64 = s.len()
+    while j > start {
+        let prev: u64 = s.floor_char_boundary(j - 1u64)
+        let d: std.text.Decoded = std.text.decode_char(s, prev)
+        if !is_whitespace(d.c.to_u64().to_u32()) {
+            end = j
+            break
+        }
+        j = prev
+        end = j
+    }
+    s[start..end]
+}
+
+/// Split on Unicode White_Space runs, matching Rust `str::split_whitespace`.
+pub fn split_whitespace_unicode(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if is_whitespace(d.c.to_u64().to_u32()) {
+            i = i + d.len
+            continue
+        }
+        let start: u64 = i
+        while i < s.len() {
+            let d2: std.text.Decoded = std.text.decode_char(s, i)
+            if is_whitespace(d2.c.to_u64().to_u32()) {
+                break
+            }
+            i = i + d2.len
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+/// Full Unicode lowercase, matching Rust `str::to_lowercase` (U+0130 expands
+/// to `i` + combining dot; final sigma is context-sensitive).
+pub fn to_lowercase_full(s: str) -> str {
+    if is_ascii_str(s) {
+        return std.text.ascii_lower_str(s)
+    }
+    let out: str = ""
+    let chars: Vec<u32> = []
+    for c in s.chars() {
+        chars.push(c.to_u64().to_u32())
+    }
+    let i: u64 = 0u64
+    while i < chars.len() {
+        let c: u32 = chars[i]
+        if c == 304u32 {
+            out.push("i")
+            out.push(std.text.from_scalar(775u32))
+        } else if c == 931u32 {
+            let prev_cased: bool = i > 0u64 && is_alphabetic(chars[i - 1u64])
+            let next_cased: bool = i + 1u64 < chars.len() && is_alphabetic(chars[i + 1u64])
+            if prev_cased && !next_cased {
+                out.push(std.text.from_scalar(962u32))
+            } else {
+                out.push(std.text.from_scalar(963u32))
+            }
+        } else {
+            out.push(std.text.lower(std.text.from_scalar(c)))
+        }
+        i = i + 1u64
+    }
+    out
+}
