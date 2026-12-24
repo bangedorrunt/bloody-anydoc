@@ -135,18 +135,22 @@ pub fn parse_prelude(
 ) -> Prelude {
     let prelude: Prelude = Prelude.default()
 
-    for group in anydoc.formats.rtf.lexer.destination_groups(bytes.clone(), "fonttbl") {
-        parse_fonttbl(group, mut prelude.fonts, default_encoding)
+    let b1: Vec<u8> = bytes.clone()
+    for group in move anydoc.formats.rtf.lexer.destination_groups(move b1, "fonttbl") {
+        parse_fonttbl(move group, mut prelude.fonts, default_encoding)
     }
-    for group in anydoc.formats.rtf.lexer.destination_groups(bytes.clone(), "stylesheet") {
-        parse_stylesheet(group, mut prelude.styles, default_encoding)
+    let b2: Vec<u8> = bytes.clone()
+    for group in move anydoc.formats.rtf.lexer.destination_groups(move b2, "stylesheet") {
+        parse_stylesheet(move group, mut prelude.styles, default_encoding)
     }
     let by_list_id: Map<i32, ListDef> = Map.new<i32, ListDef>()
-    for group in anydoc.formats.rtf.lexer.destination_groups(bytes.clone(), "listtable") {
-        parse_listtable(group, mut by_list_id, default_encoding)
+    let b3: Vec<u8> = bytes.clone()
+    for group in move anydoc.formats.rtf.lexer.destination_groups(move b3, "listtable") {
+        parse_listtable(move group, mut by_list_id, default_encoding)
     }
-    for group in anydoc.formats.rtf.lexer.destination_groups(bytes.clone(), "listoverridetable") {
-        parse_overrides(group, by_list_id, mut prelude.lists, default_encoding)
+    let b4: Vec<u8> = bytes.clone()
+    for group in move anydoc.formats.rtf.lexer.destination_groups(move b4, "listoverridetable") {
+        parse_overrides(move group, by_list_id, mut prelude.lists, default_encoding)
     }
     prelude
 }
@@ -200,11 +204,11 @@ fn LevelTextCollector.finish(
 }
 
 fn parse_fonttbl(
-    group: Vec<u8>,
+    move group: Vec<u8>,
     mut fonts: Map<i32, anydoc.formats.rtf.encoding.Encoding>,
     default_encoding: anydoc.formats.rtf.encoding.Encoding,
 ) {
-    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(group)
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(move group)
     let current: Option<i32> = .None
     while true {
         let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
@@ -243,11 +247,11 @@ fn trim_end_semicolons(s: str) -> str {
 }
 
 fn parse_stylesheet(
-    group: Vec<u8>,
+    move group: Vec<u8>,
     mut styles: Map<i32, StyleDef>,
     enc: anydoc.formats.rtf.encoding.Encoding,
 ) {
-    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(group)
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(move group)
     let depth: u64 = 0u64
     let current: Option<(i32, StyleDef, Option<i32>)> = .None
     let raw: Map<i32, (StyleDef, Option<i32>)> = Map.new<i32, (StyleDef, Option<i32>)>()
@@ -383,11 +387,11 @@ fn parse_stylesheet(
 }
 
 fn parse_listtable(
-    group: Vec<u8>,
+    move group: Vec<u8>,
     mut by_list_id: Map<i32, ListDef>,
     enc: anydoc.formats.rtf.encoding.Encoding,
 ) {
-    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(group)
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(move group)
     let depth: u64 = 0u64
     let list_depth: Option<u64> = .None
     let levels: Vec<ListLevelDef> = default_levels()
@@ -563,12 +567,12 @@ fn flush_override(
 }
 
 fn parse_overrides(
-    group: Vec<u8>,
+    move group: Vec<u8>,
     by_list_id: Map<i32, ListDef>,
     mut lists: Map<i32, ListDef>,
     enc: anydoc.formats.rtf.encoding.Encoding,
 ) {
-    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(group)
+    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(move group)
     let depth: u64 = 0u64
     let over_depth: Option<u64> = .None
     let lfo_depth: Option<u64> = .None

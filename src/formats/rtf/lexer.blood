@@ -19,8 +19,8 @@ pub struct Lexer {
     pub pos: u64
 }
 
-pub fn Lexer.new(bytes: Vec<u8>) -> Lexer {
-    Lexer { bytes: bytes.clone(), pos: 0u64 }
+pub fn Lexer.new(move bytes: Vec<u8>) -> Lexer {
+    Lexer { bytes, pos: 0u64 }
 }
 
 fn is_ascii_alphabetic(b: u8) -> bool {
@@ -150,9 +150,9 @@ fn control(mut l: Lexer) -> Option<Token> {
 /// Extract the balanced content of destination groups named `name`
 /// (`{\name ...}` or `{\*\name ...}`), bin-aware. Returns the byte ranges of
 /// the group bodies including the destination word.
-pub fn destination_groups(bytes: Vec<u8>, name: str) -> Vec<Vec<u8>> {
+pub fn destination_groups(move bytes: Vec<u8>, name: str) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
-    let lexer: Lexer = Lexer.new(bytes.clone())
+    let lexer: Lexer = Lexer.new(move bytes)
     let depth: u64 = 0u64
     let expecting_word_at: Option<u64> = .None
     let capture: Option<(u64, u64)> = .None
@@ -172,7 +172,7 @@ pub fn destination_groups(bytes: Vec<u8>, name: str) -> Vec<Vec<u8>> {
                 match capture {
                     .Some((d, start)) => {
                         if depth == d {
-                            out.push(bytes.view_of()[start..before].to_vec())
+                            out.push(lexer.bytes.view_of()[start..before].to_vec())
                             capture = .None
                         }
                     },

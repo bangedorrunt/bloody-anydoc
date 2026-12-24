@@ -232,19 +232,18 @@ fn opc_format(content_type: str) -> Option<anydoc.Format> {
 }
 
 fn root_element_format(dom: anydoc.package.xml.Dom, root: u64) -> Option<anydoc.Format> {
-    match dom.elems[root].ns.clone() {
-        .Some(n) => {
-            if n == anydoc.package.xml.NS_W {
-                .Some(anydoc.Format.Docx)
-            } else if n == anydoc.package.xml.NS_P {
-                .Some(anydoc.Format.Pptx)
-            } else if n == anydoc.package.xml.NS_SML {
-                .Some(anydoc.Format.Excel)
-            } else {
-                .None
-            }
-        },
-        .None => .None,
+    if dom.elems[root].ns is .Some(n) {
+        if n == anydoc.package.xml.NS_W {
+            .Some(anydoc.Format.Docx)
+        } else if n == anydoc.package.xml.NS_P {
+            .Some(anydoc.Format.Pptx)
+        } else if n == anydoc.package.xml.NS_SML {
+            .Some(anydoc.Format.Excel)
+        } else {
+            .None
+        }
+    } else {
+        .None
     }
 }
 
