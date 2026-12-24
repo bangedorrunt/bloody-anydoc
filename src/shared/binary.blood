@@ -90,7 +90,6 @@ pub struct CompoundFile {
     minifat: Vec<u32>
     entries: Vec<DirEntry>
     root_start: u32
-    root_len: u64
 }
 
 fn read_u32_at(data: [u8], off: u64) -> Result<u32, str> {
@@ -623,7 +622,6 @@ pub fn CompoundFile.open(move data: Vec<u8>) -> Result<CompoundFile, str> {
     }
 
     let root_start: u32 = entries[0].start_sector
-    let root_len: u64 = entries[0].stream_len
     .Ok(CompoundFile {
         data,
         sector_len,
@@ -632,7 +630,6 @@ pub fn CompoundFile.open(move data: Vec<u8>) -> Result<CompoundFile, str> {
         minifat,
         entries,
         root_start,
-        root_len,
     })
 }
 
@@ -750,20 +747,31 @@ fn read_fat_chain(ole: CompoundFile, start: u32, want: u64) -> Result<Vec<u8>, s
     .Ok(out)
 }
 
-fn read_mini_chain(ole: CompoundFile, mini: Vec<u8>, start: u32, want: u64) -> Result<Vec<u8>, str> {
+fn read_mini_chain(ole: CompoundFile, root_ids: Vec<u32>, start: u32, want: u64) -> Result<Vec<u8>, str> {
     let ids: Vec<u32> = collect_mini_chain(ole.minifat.clone(), start)?
     let out: Vec<u8> = []
+    let per_sector: u64 = ole.sector_len / MINI_SECTOR_LEN
     let i: u64 = 0u64
     while i < ids.len() && out.len() < want {
-        let base: u64 = ids[i].to_u64() * MINI_SECTOR_LEN
+        let mini_id: u64 = ids[i].to_u64()
+        let sector_index: u64 = mini_id / per_sector
+        let sub_index: u64 = mini_id % per_sector
+        if sector_index >= root_ids.len() {
+            return .Err("invalid sector id")
+        }
+        let sector_id: u32 = root_ids[sector_index]
+        if sector_id.to_u64() >= ole.num_sectors {
+            return .Err("Tried to seek to sector ${sector_id}, but sector count is only ${ole.num_sectors}")
+        }
+        let base: u64 = (sector_id.to_u64() + 1u64) * ole.sector_len + sub_index * MINI_SECTOR_LEN
         let remaining: u64 = want - out.len()
         let take: u64 = if MINI_SECTOR_LEN < remaining { MINI_SECTOR_LEN } else { remaining }
-        if base + take > mini.len() {
+        if base + take > ole.data.len() {
             return .Err("failed to fill whole buffer")
         }
         let k: u64 = 0u64
         while k < take {
-            out.push(mini[base + k])
+            out.push(ole.data[base + k])
             k = k + 1u64
         }
         i = i + 1u64
@@ -796,9 +804,9 @@ pub fn read_ole_stream(
         return .Ok([])
     }
     let res: Result<Vec<u8>, str> = if stream_len < MINI_STREAM_CUTOFF {
-        let root_res: Result<Vec<u8>, str> = read_fat_chain(ole, ole.root_start, ole.root_len)
+        let root_res: Result<Vec<u32>, str> = collect_chain(ole.fat.clone(), ole.root_start, ole.num_sectors + 2u64)
         match root_res {
-            .Ok(mini) => read_mini_chain(ole, mini, de.start_sector, want),
+            .Ok(root_ids) => read_mini_chain(ole, root_ids, de.start_sector, want),
             .Err(e) => .Err(e),
         }
     } else {
