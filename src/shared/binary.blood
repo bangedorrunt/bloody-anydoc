@@ -149,17 +149,54 @@ pub fn compare_names(a: str, b: str) -> i32 {
     0i32
 }
 
+
+/// cfb's `CaseMapper` exception table: characters whose simple uppercase is
+/// overridden (mostly mapped to themselves) when comparing directory names.
+fn cfb_upper_table() -> str {
+    "0000df0000df00014900014900019b00019b0001f00001f00002640002640003900003900003b00003b0000587000587001c8a001c8a001e96001e96001e97001e97001e98001e98001e99001e99001e9a001e9a001f50001f50001f52001f52001f54001f54001f56001f56001f80001f88001f81001f89001f82001f8a001f83001f8b001f84001f8c001f85001f8d001f86001f8e001f87001f8f001f88001f88001f89001f89001f8a001f8a001f8b001f8b001f8c001f8c001f8d001f8d001f8e001f8e001f8f001f8f001f90001f98001f91001f99001f92001f9a001f93001f9b001f94001f9c001f95001f9d001f96001f9e001f97001f9f001f98001f98001f99001f99001f9a001f9a001f9b001f9b001f9c001f9c001f9d001f9d001f9e001f9e001f9f001f9f001fa0001fa8001fa1001fa9001fa2001faa001fa3001fab001fa4001fac001fa5001fad001fa6001fae001fa7001faf001fa8001fa8001fa9001fa9001faa001faa001fab001fab001fac001fac001fad001fad001fae001fae001faf001faf001fb2001fb2001fb3001fbc001fb4001fb4001fb6001fb6001fb7001fb7001fbc001fbc001fc2001fc2001fc3001fcc001fc4001fc4001fc6001fc6001fc7001fc7001fcc001fcc001fd2001fd2001fd3001fd3001fd6001fd6001fd7001fd7001fe2001fe2001fe3001fe3001fe4001fe4001fe6001fe6001fe7001fe7001ff2001ff2001ff3001ffc001ff4001ff4001ff6001ff6001ff7001ff7001ffc001ffc00a7cd00a7cd00a7db00a7db00fb0000fb0000fb0100fb0100fb0200fb0200fb0300fb0300fb0400fb0400fb0500fb0500fb0600fb0600fb1300fb1300fb1400fb1400fb1500fb1500fb1600fb1600fb1700fb17010d70010d70010d71010d71010d72010d72010d73010d73010d74010d74010d75010d75010d76010d76010d77010d77010d78010d78010d79010d79010d7a010d7a010d7b010d7b010d7c010d7c010d7d010d7d010d7e010d7e010d7f010d7f010d80010d80010d81010d81010d82010d82010d83010d83010d84010d84010d85010d85"
+}
+
+fn cfb_hex6(s: str, off: u64) -> u32 {
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let b: u8 = s.byte(off + i)
+        let d: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u32()
+        } else {
+            (b - 65u8 + 10u8).to_u32()
+        }
+        v = (v << 4u8) | d
+        i = i + 1u64
+    }
+    v
+}
+
+fn cfb_upper(c: u32) -> u32 {
+    let table: str = cfb_upper_table()
+    let n: u64 = table.len() / 12u64
+    let i: u64 = 0u64
+    while i < n {
+        if cfb_hex6(table, i * 12u64) == c {
+            return cfb_hex6(table, i * 12u64 + 6u64)
+        }
+        i = i + 1u64
+    }
+    let up: str = std.text.upper(std.text.from_scalar(c))
+    let first: u32 = c
+    for u in up.chars() {
+        first = u.to_u64().to_u32()
+        break
+    }
+    first
+}
+
 fn upper_scalars(s: str) -> Vec<u32> {
     let out: Vec<u32> = []
     for ch in s.chars() {
-        let c: u32 = ch.to_u64().to_u32()
-        let up: str = std.text.upper(std.text.from_scalar(c))
-        let first: u32 = c
-        for u in up.chars() {
-            first = u.to_u64().to_u32()
-            break
-        }
-        out.push(first)
+        out.push(cfb_upper(ch.to_u64().to_u32()))
     }
     out
 }

@@ -344,3 +344,18 @@ test "anchors: sanitize id" {
     assert anydoc.render.anchors.sanitize_id("--a__b--") == "a__b"
     assert anydoc.render.anchors.sanitize_id("!!!") == "anchor"
 }
+
+test "cfb: compare_names uses the cfb uppercase exception table" {
+    // Exception characters map to themselves instead of Rust's simple uppercase.
+    assert anydoc.shared.binary.compare_names(std.text.from_scalar(0xDFu32), "s") == 1i32
+    assert anydoc.shared.binary.compare_names(std.text.from_scalar(0x19Bu32), std.text.from_scalar(0x264u32)) == -1i32
+    assert anydoc.shared.binary.compare_names(std.text.from_scalar(0x1C8Au32), std.text.from_scalar(0x1C89u32)) == 1i32
+    assert anydoc.shared.binary.compare_names(std.text.from_scalar(0xA7CDu32), std.text.from_scalar(0xA7CCu32)) == 1i32
+    assert anydoc.shared.binary.compare_names(std.text.from_scalar(0xA7DBu32), std.text.from_scalar(0xA7DAu32)) == 1i32
+    assert anydoc.shared.binary.compare_names(std.text.from_scalar(0x10D70u32), std.text.from_scalar(0x10D50u32)) == 1i32
+    // Table entries that map to a different character still fold.
+    assert anydoc.shared.binary.compare_names(std.text.from_scalar(0x1F80u32), std.text.from_scalar(0x1F88u32)) == 0i32
+    // Characters outside the table use simple uppercase.
+    assert anydoc.shared.binary.compare_names(std.text.from_scalar(0x3B1u32), std.text.from_scalar(0x391u32)) == 0i32
+    assert anydoc.shared.binary.compare_names(std.text.from_scalar(0xE9u32), std.text.from_scalar(0xC9u32)) == 0i32
+}
