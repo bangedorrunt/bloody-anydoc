@@ -1,0 +1,826 @@
+namespace anydoc.package.zipread
+
+// Lenient ZIP reader matching the Rust `zip` 9.5.1 crate's read path:
+// EOCD + central directory only at open, lazy per-entry validation, last
+// duplicate wins, CP437 name fallback, and flate2-compatible deflate, CRC and
+// size checks on read.
+
+pub enum ZipError {
+    Invalid(str)
+    Unsupported(str)
+    Io(str)
+    Method(u16)
+    NotFound
+    Raw(str)
+}
+
+pub fn ZipError.message(e: ZipError) -> str {
+    match e {
+        ZipError.Invalid(m) => "invalid Zip archive: $m",
+        ZipError.Unsupported(m) => "unsupported Zip archive: $m",
+        ZipError.Io(m) => "i/o error: $m",
+        ZipError.Method(id) => "compression method not supported: $id",
+        ZipError.NotFound => "specified file not found in archive",
+        ZipError.Raw(m) => m.clone(),
+    }
+}
+
+pub enum ReadFail {
+    Zip(ZipError)
+    TooLarge
+}
+
+const SIG_LOCAL: u32 = 0x04034b50u32
+const SIG_CENTRAL: u32 = 0x02014b50u32
+const SIG_EOCD: u32 = 0x06054b50u32
+const SIG_ZIP64_EOCD: u32 = 0x06064b50u32
+const SIG_ZIP64_LOCATOR: u32 = 0x07064b50u32
+
+const EOCD_BYTES: [u8; 4] = [80u8, 75u8, 5u8, 6u8]
+const CDFH_BYTES: [u8; 4] = [80u8, 75u8, 1u8, 2u8]
+const EOCD64_BYTES: [u8; 4] = [80u8, 75u8, 6u8, 6u8]
+
+const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+const CP437_HIGH: [u16; 128] = [
+    0x00c7u16, 0x00fcu16, 0x00e9u16, 0x00e2u16, 0x00e4u16, 0x00e0u16, 0x00e5u16, 0x00e7u16,
+    0x00eau16, 0x00ebu16, 0x00e8u16, 0x00efu16, 0x00eeu16, 0x00ecu16, 0x00c4u16, 0x00c5u16,
+    0x00c9u16, 0x00e6u16, 0x00c6u16, 0x00f4u16, 0x00f6u16, 0x00f2u16, 0x00fbu16, 0x00f9u16,
+    0x00ffu16, 0x00d6u16, 0x00dcu16, 0x00a2u16, 0x00a3u16, 0x00a5u16, 0x20a7u16, 0x0192u16,
+    0x00e1u16, 0x00edu16, 0x00f3u16, 0x00fau16, 0x00f1u16, 0x00d1u16, 0x00aau16, 0x00bau16,
+    0x00bfu16, 0x2310u16, 0x00acu16, 0x00bdu16, 0x00bcu16, 0x00a1u16, 0x00abu16, 0x00bbu16,
+    0x2591u16, 0x2592u16, 0x2593u16, 0x2502u16, 0x2524u16, 0x2561u16, 0x2562u16, 0x2556u16,
+    0x2555u16, 0x2563u16, 0x2551u16, 0x2557u16, 0x255du16, 0x255cu16, 0x255bu16, 0x2510u16,
+    0x2514u16, 0x2534u16, 0x252cu16, 0x251cu16, 0x2500u16, 0x253cu16, 0x255eu16, 0x255fu16,
+    0x255au16, 0x2554u16, 0x2569u16, 0x2566u16, 0x2560u16, 0x2550u16, 0x256cu16, 0x2567u16,
+    0x2568u16, 0x2564u16, 0x2565u16, 0x2559u16, 0x2558u16, 0x2552u16, 0x2553u16, 0x256bu16,
+    0x256au16, 0x2518u16, 0x250cu16, 0x2588u16, 0x2584u16, 0x258cu16, 0x2590u16, 0x2580u16,
+    0x03b1u16, 0x00dfu16, 0x0393u16, 0x03c0u16, 0x03a3u16, 0x03c3u16, 0x00b5u16, 0x03c4u16,
+    0x03a6u16, 0x0398u16, 0x03a9u16, 0x03b4u16, 0x221eu16, 0x03c6u16, 0x03b5u16, 0x2229u16,
+    0x2261u16, 0x00b1u16, 0x2265u16, 0x2264u16, 0x2320u16, 0x2321u16, 0x00f7u16, 0x2248u16,
+    0x00b0u16, 0x2219u16, 0x00b7u16, 0x221au16, 0x207fu16, 0x00b2u16, 0x25a0u16, 0x00a0u16,
+]
+
+pub struct Entry {
+    pub raw_name: Vec<u8>
+    pub name: str
+    pub flags: u16
+    pub method: u16
+    pub crc32: u32
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+    pub header_start: u64
+}
+
+pub struct Archive {
+    pub entries: Vec<Entry>
+    index: Map<str, u64>
+    pub archive_offset: u64
+}
+
+pub struct Opened {
+    pub data_start: u64
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+    pub crc32: u32
+    pub method: u16
+}
+
+struct UniPath {
+    crc: u32
+    content: Vec<u8>
+}
+
+struct ExtraInfo {
+    zip64_sizes: bool
+    zip64_uncompressed: u64
+    zip64_compressed: u64
+    zip64_header_start: Option<u64>
+    unicode_paths: Vec<UniPath>
+}
+
+struct Locator64 {
+    disk_with_cd: u32
+    eocd64_offset: u64
+    number_of_disks: u32
+}
+
+struct Eocd64 {
+    record_size: u64
+    disk_number: u32
+    disk_with_cd: u32
+    num_on_disk: u64
+    num_files: u64
+    cd_size: u64
+    cd_offset: u64
+}
+
+struct Zip64Found {
+    eocd64: Eocd64
+    archive_offset: u64
+}
+
+struct CdInfo {
+    archive_offset: u64
+    directory_start: u64
+    directory_size: u64
+    number_of_files: u64
+    disk_number: u32
+    disk_with_cd: u32
+}
+
+enum EocdFail {
+    Parse(ZipError)
+    Other(ZipError)
+}
+
+fn le16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u8)
+}
+
+fn le32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u8)
+        | (b[off + 2u64].to_u32() << 16u8)
+        | (b[off + 3u64].to_u32() << 24u8)
+}
+
+fn le64(b: [u8], off: u64) -> u64 {
+    le32(b, off).to_u64() | (le32(b, off + 4u64).to_u64() << 32u64)
+}
+
+fn hex4(v: u16) -> str {
+    let out: str = "0x"
+    out.push(HEX_DIGITS[((v >> 12u8) & 15u16).to_u64()])
+    out.push(HEX_DIGITS[((v >> 8u8) & 15u16).to_u64()])
+    out.push(HEX_DIGITS[((v >> 4u8) & 15u16).to_u64()])
+    out.push(HEX_DIGITS[(v & 15u16).to_u64()])
+    out
+}
+
+fn hex_key(bytes: [u8]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
+        out.push(HEX_DIGITS[(b & 15u8).to_u64()])
+        i = i + 1u64
+    }
+    out
+}
+
+fn valid_utf8(bytes: [u8]) -> bool {
+    try { std.bytes.validate_utf8(bytes)?; true } catch { std.Malformed { .. } => false }
+}
+
+fn decode_name(raw: [u8]) -> str {
+    if valid_utf8(raw) {
+        return std.text.from_utf8_slice(raw) ?? ""
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 128u8 {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            out.push(std.text.from_scalar(CP437_HIGH[(b - 128u8).to_u64()].to_u32()))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn sig_at(data: [u8], pos: u64, sig: [u8; 4]) -> bool {
+    data[pos] == sig[0] && data[pos + 1u64] == sig[1] && data[pos + 2u64] == sig[2] && data[pos + 3u64] == sig[3]
+}
+
+fn find_sig_back(data: [u8], lo: u64, hi: u64, sig: [u8; 4]) -> Option<u64> {
+    if hi < lo + 4u64 {
+        return .None
+    }
+    let p: u64 = hi - 4u64
+    while true {
+        if sig_at(data, p, sig) {
+            return .Some(p)
+        }
+        if p <= lo {
+            break
+        }
+        p = p - 1u64
+    }
+    .None
+}
+
+fn find_sig_fwd(data: [u8], lo: u64, hi: u64, sig: [u8; 4]) -> Option<u64> {
+    if hi < lo + 4u64 {
+        return .None
+    }
+    let p: u64 = lo
+    let last: u64 = hi - 4u64
+    while p <= last {
+        if sig_at(data, p, sig) {
+            return .Some(p)
+        }
+        p = p + 1u64
+    }
+    .None
+}
+
+fn parse_zip64_extra(extra: [u8], body_start: u64, flen: u64, body_avail: u64, entry_usize: u32, entry_csize: u32, entry_offset: Option<u32>, move info: ExtraInfo) -> ExtraInfo fails { ZipError } {
+    let consumed: u64 = 0u64
+    let zu: Option<u64> = .None
+    let zc: Option<u64> = .None
+    let zh: Option<u64> = .None
+    if entry_usize == 4294967295u32 {
+        if consumed + 8u64 > flen || body_avail < consumed + 8u64 {
+            fail ZipError.Invalid("ZIP64 extra field truncated")
+        }
+        zu = .Some(le64(extra, body_start + consumed))
+        consumed = consumed + 8u64
+    }
+    if entry_csize == 4294967295u32 {
+        if consumed + 8u64 > flen || body_avail < consumed + 8u64 {
+            fail ZipError.Invalid("ZIP64 extra field truncated")
+        }
+        zc = .Some(le64(extra, body_start + consumed))
+        consumed = consumed + 8u64
+    }
+    match entry_offset {
+        .Some(off) => {
+            if off == 4294967295u32 {
+                if consumed + 8u64 > flen || body_avail < consumed + 8u64 {
+                    fail ZipError.Invalid("ZIP64 extra field truncated")
+                }
+                zh = .Some(le64(extra, body_start + consumed))
+                consumed = consumed + 8u64
+            }
+        },
+        .None => {},
+    }
+    match zu {
+        .Some(u) => {
+            info.zip64_sizes = true
+            info.zip64_uncompressed = u
+            match zc {
+                .Some(c) => info.zip64_compressed = c,
+                .None => info.zip64_compressed = entry_csize.to_u64(),
+            }
+        },
+        .None => match zc {
+            .Some(c) => {
+                info.zip64_sizes = true
+                info.zip64_uncompressed = entry_usize.to_u64()
+                info.zip64_compressed = c
+            },
+            .None => {},
+        },
+    }
+    match zh {
+        .Some(h) => info.zip64_header_start = .Some(h),
+        .None => {},
+    }
+    if body_avail < flen {
+        fail ZipError.Invalid("ZIP64 extra field truncated")
+    }
+    info
+}
+
+fn parse_extra_fields(extra: [u8], entry_usize: u32, entry_csize: u32, entry_offset: Option<u32>) -> ExtraInfo fails { ZipError } {
+    let info: ExtraInfo = ExtraInfo {
+        zip64_sizes: false,
+        zip64_uncompressed: 0u64,
+        zip64_compressed: 0u64,
+        zip64_header_start: .None,
+        unicode_paths: [],
+    }
+    let n: u64 = extra.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if n - pos < 2u64 {
+            break
+        }
+        let id: u16 = le16(extra, pos)
+        let known: bool = id == 0x0001u16 || id == 0x000au16 || id == 0x5455u16 || id == 0x6375u16 || id == 0x7075u16 || id == 0xa11eu16 || id == 0xd935u16 || id == 0x9901u16
+        if n - pos < 4u64 {
+            if known {
+                fail ZipError.Invalid("Extra field ${hex4(id)} header truncated")
+            }
+            break
+        }
+        let flen: u64 = le16(extra, pos + 2u64).to_u64()
+        let body_start: u64 = pos + 4u64
+        let body_avail: u64 = if body_start < n { n - body_start } else { 0u64 }
+        if id == 0x0001u16 {
+            info = parse_zip64_extra(extra, body_start, flen, body_avail, entry_usize, entry_csize, entry_offset, move info)?
+        } else if id == 0x000au16 {
+            if body_avail < flen {
+                fail ZipError.Io("failed to fill whole buffer")
+            }
+        } else if id == 0x5455u16 {
+            if flen == 0u64 {
+                fail ZipError.Invalid("Extended timestamp field is empty")
+            }
+            if body_avail < 1u64 {
+                fail ZipError.Io("failed to fill whole buffer")
+            }
+            let remaining: u64 = flen - 1u64
+            if remaining >= 4u64 {
+                if body_avail < 5u64 {
+                    fail ZipError.Io("failed to fill whole buffer")
+                }
+            }
+            if remaining > 0u64 && body_avail < flen {
+                fail ZipError.Invalid("unexpected EOF in central header of Extended Timestamp extra field")
+            }
+        } else if id == 0x6375u16 || id == 0x7075u16 {
+            if body_avail < 1u64 {
+                fail ZipError.Io("failed to fill whole buffer")
+            }
+            if body_avail < 5u64 {
+                fail ZipError.Io("failed to fill whole buffer")
+            }
+            if flen < 5u64 {
+                fail ZipError.Invalid("Unicode extra field is too small")
+            }
+            if body_avail < flen {
+                fail ZipError.Io("failed to fill whole buffer")
+            }
+            if id == 0x7075u16 {
+                let crc: u32 = le32(extra, body_start + 1u64)
+                let content: Vec<u8> = extra[body_start + 5u64 .. body_start + flen].to_vec()
+                info.unicode_paths.push(UniPath { crc, content })
+            }
+        } else if id == 0xa11eu16 || id == 0xd935u16 {
+            if flen < 2u64 {
+                fail ZipError.Invalid("Alignment extra field too short")
+            }
+            if body_avail < flen {
+                fail ZipError.Io("failed to fill whole buffer")
+            }
+        } else {
+            if body_avail < flen {
+                fail ZipError.Invalid("Extra field content truncated")
+            }
+        }
+        pos = body_start + flen
+    }
+    info
+}
+
+fn read_locator(data: [u8], eocd_offset: u64) -> Locator64 fails { ZipError } {
+    if eocd_offset < 20u64 {
+        fail ZipError.Invalid("EOCD64 Locator does not fit in file")
+    }
+    let off: u64 = eocd_offset - 20u64
+    if off + 20u64 > data.len() {
+        fail ZipError.Invalid("Unexpected end of zip::format::blocks::Zip64CDELocatorBlock")
+    }
+    if le32(data, off) != SIG_ZIP64_LOCATOR {
+        fail ZipError.Invalid("Invalid ZIP64 End of Central Directory Locator header")
+    }
+    Locator64 {
+        disk_with_cd: le32(data, off + 4u64),
+        eocd64_offset: le64(data, off + 8u64),
+        number_of_disks: le32(data, off + 16u64),
+    }
+}
+
+fn try_eocd64_candidate(data: [u8], loc: Locator64, locator64_offset: u64, pos: u64) -> Option<Zip64Found> fails { ZipError } {
+    if pos < loc.eocd64_offset {
+        return .None
+    }
+    let archive_offset: u64 = pos - loc.eocd64_offset
+    let max_size: u64 = locator64_offset - pos
+    let file_len: u64 = data.len()
+    if pos + 56u64 > file_len {
+        fail ZipError.Invalid("Unexpected end of zip::format::blocks::Zip64CDEBlock")
+    }
+    if le32(data, pos) != SIG_ZIP64_EOCD {
+        fail ZipError.Invalid("Invalid ZIP64 Central Directory End header")
+    }
+    let record_size: u64 = le64(data, pos + 4u64)
+    let disk_number: u32 = le32(data, pos + 16u64)
+    let disk_with_cd: u32 = le32(data, pos + 20u64)
+    let num_on_disk: u64 = le64(data, pos + 24u64)
+    let num_files: u64 = le64(data, pos + 32u64)
+    let cd_size: u64 = le64(data, pos + 40u64)
+    let cd_offset: u64 = le64(data, pos + 48u64)
+    if record_size < 40u64 {
+        fail ZipError.Invalid("Low EOCD64 record size")
+    }
+    if record_size.saturating_add(12u64) > max_size {
+        fail ZipError.Invalid("EOCD64 extends beyond EOCD64 locator")
+    }
+    if record_size > 44u64 {
+        let ext_len: u64 = record_size - 44u64
+        if pos + 56u64 + ext_len > file_len {
+            fail ZipError.Invalid("EOCD64 extensible data sector exceeds file boundary")
+        }
+    }
+    if disk_with_cd != loc.disk_with_cd {
+        fail ZipError.Invalid("Invalid EOCD64: inconsistency with Locator data")
+    }
+    if disk_number != 0u32 || num_on_disk != num_files {
+        fail ZipError.Invalid("Multi-disk ZIP files are not supported")
+    }
+    if record_size + 12u64 != max_size {
+        fail ZipError.Invalid("Invalid EOCD64: inconsistent length")
+    }
+    if pos < num_files.saturating_mul(50u64).saturating_add(cd_offset) {
+        return .None
+    }
+    .Some(Zip64Found {
+        eocd64: Eocd64 { record_size, disk_number, disk_with_cd, num_on_disk, num_files, cd_size, cd_offset },
+        archive_offset,
+    })
+}
+
+fn build_cd_info(archive_offset: u64, cd_offset: u64, cd_size: u64, num_files: u64, disk_number: u32, disk_with_cd: u32) -> CdInfo fails { ZipError } {
+    let (directory_start, carry) = std.u64.add_carry(cd_offset, archive_offset, 0u64)
+    if carry != 0u64 {
+        fail ZipError.Invalid("Invalid central directory size or offset")
+    }
+    CdInfo {
+        archive_offset,
+        directory_start,
+        directory_size: cd_size,
+        number_of_files: num_files,
+        disk_number,
+        disk_with_cd,
+    }
+}
+
+fn find_zip64_cd(data: [u8], eocd_offset: u64, loc: Locator64) -> CdInfo fails { ZipError } {
+    let locator64_offset: u64 = eocd_offset - 20u64
+    if loc.eocd64_offset >= locator64_offset {
+        fail ZipError.Invalid("Invalid EOCD64 Locator CD offset")
+    }
+    if loc.number_of_disks > 1u32 {
+        fail ZipError.Invalid("Multi-disk ZIP files are not supported")
+    }
+    let search_start: u64 = loc.eocd64_offset
+    let search_end: u64 = locator64_offset
+    let local_error: Option<ZipError> = .None
+    if search_start + 4u64 <= search_end && sig_at(data, search_start, EOCD64_BYTES) {
+        let cres: Result<Option<Zip64Found>, ZipError> = try {
+            .Ok(try_eocd64_candidate(data, loc, locator64_offset, search_start)?)
+        } catch { e => .Err(e) }
+        match cres {
+            .Ok(.Some(found)) => {
+                return build_cd_info(found.archive_offset, found.eocd64.cd_offset, found.eocd64.cd_size, found.eocd64.num_files, found.eocd64.disk_number, found.eocd64.disk_with_cd)?
+            },
+            .Ok(.None) => {},
+            .Err(e) => local_error = .Some(e),
+        }
+    }
+    let p: u64 = search_start
+    while p + 4u64 <= search_end {
+        if sig_at(data, p, EOCD64_BYTES) {
+            let cres: Result<Option<Zip64Found>, ZipError> = try {
+                .Ok(try_eocd64_candidate(data, loc, locator64_offset, p)?)
+            } catch { e => .Err(e) }
+            match cres {
+                .Ok(.Some(found)) => {
+                    return build_cd_info(found.archive_offset, found.eocd64.cd_offset, found.eocd64.cd_size, found.eocd64.num_files, found.eocd64.disk_number, found.eocd64.disk_with_cd)?
+                },
+                .Ok(.None) => {
+                    match local_error {
+                        .None => local_error = .Some(ZipError.Invalid("Invalid EOCD64: inconsistent number of files")),
+                        .Some(_) => {},
+                    }
+                },
+                .Err(e) => local_error = .Some(e),
+            }
+        }
+        p = p + 1u64
+    }
+    match local_error {
+        .Some(e) => fail e,
+        .None => fail ZipError.Invalid("Could not find EOCD64"),
+    }
+}
+
+fn parse_eocd_candidate(data: [u8], eocd_offset: u64) -> CdInfo fails { EocdFail } {
+    let file_len: u64 = data.len()
+    if eocd_offset + 22u64 > file_len {
+        fail EocdFail.Parse(ZipError.Invalid("Unexpected end of zip::format::blocks::Zip32CDEBlock"))
+    }
+    let disk_number: u16 = le16(data, eocd_offset + 4u64)
+    let disk_with_cd: u16 = le16(data, eocd_offset + 6u64)
+    let num_on_disk: u16 = le16(data, eocd_offset + 8u64)
+    let num_files: u16 = le16(data, eocd_offset + 10u64)
+    let cd_size: u32 = le32(data, eocd_offset + 12u64)
+    let cd_offset: u32 = le32(data, eocd_offset + 16u64)
+    let comment_len: u16 = le16(data, eocd_offset + 20u64)
+    if eocd_offset + 22u64 + comment_len.to_u64() > file_len {
+        fail EocdFail.Parse(ZipError.Invalid("EOCD comment exceeds file boundary"))
+    }
+    if comment_len.to_u64() + eocd_offset + 22u64 > file_len {
+        fail EocdFail.Other(ZipError.Invalid("Invalid EOCD comment length"))
+    }
+    let may_be_zip64: bool = num_files == 65535u16 || cd_size == 4294967295u32 || cd_offset == 4294967295u32
+    if may_be_zip64 {
+        let loc_res: Result<Locator64, ZipError> = try { .Ok(read_locator(data, eocd_offset)?) } catch { e => .Err(e) }
+        match loc_res {
+            .Ok(loc) => {
+                let zres: Result<CdInfo, ZipError> = try { .Ok(find_zip64_cd(data, eocd_offset, loc)?) } catch { e => .Err(e) }
+                match zres {
+                    .Ok(info) => return info,
+                    .Err(e) => fail EocdFail.Other(e),
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    if disk_number != 0u16 || disk_with_cd != 0u16 || num_on_disk != num_files {
+        fail EocdFail.Other(ZipError.Invalid("Multi-disk ZIP files are not supported"))
+    }
+    let cd_offset_from_eocd: u64 = cd_offset.to_u64()
+    if num_files == 0u16 {
+        if cd_offset_from_eocd > eocd_offset {
+            fail EocdFail.Other(ZipError.Invalid("Invalid CDFH offset in EOCD"))
+        }
+        let archive_offset: u64 = eocd_offset - cd_offset_from_eocd
+        let info: Result<CdInfo, ZipError> = try {
+            .Ok(build_cd_info(archive_offset, cd_offset_from_eocd, cd_size.to_u64(), num_on_disk.to_u64(), disk_number.to_u32(), disk_with_cd.to_u32())?)
+        } catch { e => .Err(e) }
+        match info {
+            .Ok(i) => return i,
+            .Err(e) => fail EocdFail.Other(e),
+        }
+    }
+    if cd_offset_from_eocd >= eocd_offset {
+        fail EocdFail.Other(ZipError.Invalid("Invalid CDFH offset in EOCD"))
+    }
+    let cd_found: Option<u64> = .None
+    if eocd_offset >= cd_size.to_u64() {
+        let abutting: u64 = eocd_offset - cd_size.to_u64()
+        if abutting >= cd_offset_from_eocd && abutting + 4u64 <= eocd_offset && sig_at(data, abutting, CDFH_BYTES) {
+            cd_found = .Some(abutting)
+        }
+    }
+    match cd_found {
+        .None => {
+            cd_found = find_sig_fwd(data, cd_offset_from_eocd, eocd_offset, CDFH_BYTES)
+        },
+        .Some(_) => {},
+    }
+    match cd_found {
+        .Some(cd_pos) => {
+            let archive_offset: u64 = cd_pos - cd_offset_from_eocd
+            let info: Result<CdInfo, ZipError> = try {
+                .Ok(build_cd_info(archive_offset, cd_offset_from_eocd, cd_size.to_u64(), num_on_disk.to_u64(), disk_number.to_u32(), disk_with_cd.to_u32())?)
+            } catch { e => .Err(e) }
+            match info {
+                .Ok(i) => return i,
+                .Err(e) => fail EocdFail.Other(e),
+            }
+        },
+        .None => fail EocdFail.Other(ZipError.Invalid("No CDFH found")),
+    }
+}
+
+fn find_cd_info(data: [u8]) -> CdInfo fails { ZipError } {
+    let file_len: u64 = data.len()
+    let min_pos: u64 = std.u64.saturating_sub(file_len, 65562u64)
+    let parsing_error: Option<ZipError> = .None
+    let pos: u64 = file_len
+    while pos > min_pos {
+        let found: Option<u64> = find_sig_back(data, min_pos, pos, EOCD_BYTES)
+        let .Some(eocd_offset) = found else { break }
+        pos = eocd_offset
+        let res: Result<CdInfo, EocdFail> = try { .Ok(parse_eocd_candidate(data, eocd_offset)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(info) => return info,
+            .Err(EocdFail.Parse(e)) => {
+                match parsing_error {
+                    .None => parsing_error = .Some(e),
+                    .Some(_) => {},
+                }
+            },
+            .Err(EocdFail.Other(e)) => parsing_error = .Some(e),
+        }
+    }
+    match parsing_error {
+        .Some(e) => fail e,
+        .None => fail ZipError.Invalid("Could not find EOCD"),
+    }
+}
+
+fn read_central_directory(data: [u8], info: CdInfo) -> Archive fails { ZipError } {
+    let max_files: u64 = info.directory_size / 46u64
+    let file_capacity: u64 = if info.number_of_files > info.directory_start {
+        0u64
+    } else if info.number_of_files < max_files {
+        info.number_of_files
+    } else {
+        max_files
+    }
+    if info.disk_number != info.disk_with_cd {
+        fail ZipError.Unsupported("Support for multi-disk files is not implemented")
+    }
+    if file_capacity.saturating_mul(128u64) > 9223372036854775807u64 {
+        fail ZipError.Unsupported("Oversized central directory")
+    }
+    let entries: Vec<Entry> = []
+    let index: Map<str, u64> = Map.new<str, u64>()
+    let file_len: u64 = data.len()
+    let central_header_start: u64 = info.directory_start
+    let count: u64 = 0u64
+    while count < info.number_of_files {
+        if central_header_start + 46u64 > file_len {
+            fail ZipError.Invalid("Unexpected end of zip::format::blocks::ZipCentralEntryBlock")
+        }
+        if le32(data, central_header_start) != SIG_CENTRAL {
+            fail ZipError.Invalid("Invalid Central Directory header")
+        }
+        let flags: u16 = le16(data, central_header_start + 8u64)
+        let method: u16 = le16(data, central_header_start + 10u64)
+        let crc32: u32 = le32(data, central_header_start + 16u64)
+        let csize32: u32 = le32(data, central_header_start + 20u64)
+        let usize32: u32 = le32(data, central_header_start + 24u64)
+        let name_len: u64 = le16(data, central_header_start + 28u64).to_u64()
+        let extra_len: u64 = le16(data, central_header_start + 30u64).to_u64()
+        let comment_len: u64 = le16(data, central_header_start + 32u64).to_u64()
+        let offset32: u32 = le32(data, central_header_start + 42u64)
+        let name_start: u64 = central_header_start + 46u64
+        if name_start + name_len > file_len {
+            fail ZipError.Invalid("Variable-length field extends beyond file boundary")
+        }
+        let extra_start: u64 = name_start + name_len
+        if extra_start + extra_len > file_len {
+            fail ZipError.Invalid("Variable-length field extends beyond file boundary")
+        }
+        let comment_start: u64 = extra_start + extra_len
+        if comment_len > 0u64 && comment_start + comment_len > file_len {
+            fail ZipError.Invalid("Variable-length field extends beyond file boundary")
+        }
+        let raw_name: Vec<u8> = data[name_start .. name_start + name_len].to_vec()
+        let extra: [u8] = data[extra_start .. extra_start + extra_len]
+        let xinfo: ExtraInfo = parse_extra_fields(extra, usize32, csize32, .Some(offset32))?
+        let uncompressed_size: u64 = if xinfo.zip64_sizes { xinfo.zip64_uncompressed } else { usize32.to_u64() }
+        let compressed_size: u64 = if xinfo.zip64_sizes { xinfo.zip64_compressed } else { csize32.to_u64() }
+        let header_start_raw: u64 = match xinfo.zip64_header_start {
+            .Some(h) => h,
+            .None => offset32.to_u64(),
+        }
+        let cur_name: Vec<u8> = raw_name
+        let cur_flags: u16 = flags
+        let orig_crc: Option<u32> = .None
+        for up in move xinfo.unicode_paths {
+            let crc: u32 = match orig_crc {
+                .Some(c) => c,
+                .None => std.hash.crc32(cur_name.view_of()),
+            }
+            match orig_crc {
+                .None => orig_crc = .Some(crc),
+                .Some(_) => {},
+            }
+            if up.crc == crc && valid_utf8(up.content.view_of()) {
+                cur_name = up.content
+                cur_flags = cur_flags | 2048u16
+            }
+        }
+        let (header_start, carry1) = std.u64.add_carry(header_start_raw, info.archive_offset, 0u64)
+        if carry1 != 0u64 {
+            fail ZipError.Invalid("Archive header is too large")
+        }
+        let (_, carry2) = std.u64.add_carry(header_start, central_header_start, 0u64)
+        if carry2 != 0u64 {
+            fail ZipError.Invalid("Archive header is too large")
+        }
+        let name: str = decode_name(cur_name.view_of())
+        let entry: Entry = Entry {
+            raw_name: cur_name,
+            name,
+            flags: cur_flags,
+            method,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            header_start,
+        }
+        let key: str = hex_key(entry.raw_name.view_of())
+        match index.lookup(key) {
+            .Some(slot) => entries[slot] = entry,
+            .None => {
+                index.insert(key, entries.len())
+                entries.push(entry)
+            },
+        }
+        central_header_start = name_start + name_len + extra_len + comment_len
+        count = count + 1u64
+    }
+    Archive { entries, index, archive_offset: info.archive_offset }
+}
+
+pub fn Archive.open(data: [u8]) -> Archive fails { ZipError } {
+    let info: CdInfo = find_cd_info(data)?
+    read_central_directory(data, info)?
+}
+
+pub fn Archive.find(a: Archive, name: str) -> Option<u64> {
+    let bytes: Vec<u8> = std.bytes.of_str(name)
+    match a.index.lookup(hex_key(bytes.view_of())) {
+        .Some(idx) => return .Some(idx),
+        .None => {},
+    }
+    let i: u64 = 0u64
+    while i < a.entries.len() {
+        if a.entries[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn Archive.open_entry(a: Archive, data: [u8], idx: u64) -> Opened fails { ZipError } {
+    let entry: Entry = a.entries[idx].clone()
+    let file_len: u64 = data.len()
+    let header_start: u64 = entry.header_start
+    if header_start + 30u64 > file_len {
+        fail ZipError.Invalid("Unexpected end of zip::format::blocks::ZipLocalEntryBlock")
+    }
+    if le32(data, header_start) != SIG_LOCAL {
+        fail ZipError.Invalid("Invalid local file header")
+    }
+    let name_len: u64 = le16(data, header_start + 26u64).to_u64()
+    let extra_len: u64 = le16(data, header_start + 28u64).to_u64()
+    let (base_start, carry1) = std.u64.add_carry(header_start, 30u64, 0u64)
+    if carry1 != 0u64 {
+        fail ZipError.Invalid("Local header end offset overflows u64")
+    }
+    let (data_start, carry2) = std.u64.add_carry(base_start, name_len + extra_len, 0u64)
+    if carry2 != 0u64 {
+        fail ZipError.Invalid("Local header end offset overflows u64")
+    }
+    let (_, carry3) = std.u64.add_carry(data_start, entry.compressed_size, 0u64)
+    if carry3 != 0u64 {
+        fail ZipError.Invalid("File data end offset overflows u64")
+    }
+    if (entry.flags & 1u16) != 0u16 {
+        fail ZipError.Unsupported("Password required to decrypt file")
+    }
+    Opened {
+        data_start,
+        compressed_size: entry.compressed_size,
+        uncompressed_size: entry.uncompressed_size,
+        crc32: entry.crc32,
+        method: entry.method,
+    }
+}
+
+pub fn read_entry(data: [u8], op: Opened, cap: u64, mut scratch: std.compress.deflate.InflateScratch) -> Vec<u8> fails { ReadFail } {
+    let declared: u64 = op.uncompressed_size
+    let max_read: u64 = cap + 1u64
+    let file_len: u64 = data.len()
+    let avail: u64 = if op.data_start < file_len { file_len - op.data_start } else { 0u64 }
+    let take: u64 = if op.compressed_size < avail { op.compressed_size } else { avail }
+    if op.method == 0u16 {
+        let out_len: u64 = if take < max_read { take } else { max_read }
+        let out: Vec<u8> = if out_len == 0u64 { [] } else { data[op.data_start .. op.data_start + out_len].to_vec() }
+        if out_len > declared {
+            fail ReadFail.Zip(ZipError.Raw("File is larger than its declared uncompressed size"))
+        }
+        if out_len > cap {
+            fail ReadFail.TooLarge
+        }
+        if std.hash.crc32(out.view_of()) != op.crc32 {
+            fail ReadFail.Zip(ZipError.Raw("Invalid checksum"))
+        }
+        return out
+    }
+    if op.method != 8u16 {
+        fail ReadFail.Zip(ZipError.Method(op.method))
+    }
+    let input: [u8] = if take == 0u64 { data[0u64..0u64] } else { data[op.data_start .. op.data_start + take] }
+    let out: Vec<u8> = []
+    let hint: u64 = if declared < max_read { declared } else { max_read }
+    let res: Result<std.compress.deflate.InflatePrefix, std.compress.deflate.Error> = try {
+        .Ok(std.compress.deflate.inflate_prefix_with_scratch_into(
+            input,
+            std.compress.deflate.Options { max_out: max_read, size_hint: hint },
+            std.compress.deflate.WINDOW,
+            mut scratch,
+            mut out,
+        )?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => {},
+        .Err(_) => fail ReadFail.Zip(ZipError.Raw("corrupt deflate stream")),
+    }
+    let out_len: u64 = out.len()
+    if out_len > declared {
+        fail ReadFail.Zip(ZipError.Raw("File is larger than its declared uncompressed size"))
+    }
+    if out_len > cap {
+        fail ReadFail.TooLarge
+    }
+    if std.hash.crc32(out.view_of()) != op.crc32 {
+        fail ReadFail.Zip(ZipError.Raw("Invalid checksum"))
+    }
+    out
+}

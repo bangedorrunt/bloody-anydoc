@@ -540,7 +540,7 @@ priv fn one_sheet(records: Vec<u8>) -> XlsWb {
 }
 
 priv fn parse_xls(bytes: Vec<u8>) -> anydoc.model.Document {
-    match anydoc.formats.sheet.parse(bytes) {
+    match anydoc.formats.sheet.parse(bytes.clone()) {
         .Ok(d) => d,
         .Err(e) => {
             let _ = dbg("xls parse failed: ${e.message()}")
@@ -1245,7 +1245,7 @@ priv fn xlsb_one_sheet(body: Vec<u8>) -> XlsbWb {
 }
 
 priv fn parse_xlsb(bytes: Vec<u8>) -> anydoc.model.Document {
-    match anydoc.formats.sheet.parse(bytes) {
+    match anydoc.formats.sheet.parse(bytes.clone()) {
         .Ok(d) => d,
         .Err(e) => {
             let _ = dbg("xlsb parse failed: ${e.message()}")

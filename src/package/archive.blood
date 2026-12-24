@@ -3,80 +3,36 @@ namespace anydoc.package.archive
 // ZIP archive access with decompression limits.
 
 pub struct Package {
-    archive: zip.Archive
+    archive: anydoc.package.zipread.Archive
+    data: Vec<u8>
     pub total_read: u64 = 0u64
     cache: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
 }
 
-fn open_options() -> zip.Options {
-    zip.Options {
-        max_entries: anydoc.package.limits.MAX_ENTRY_COUNT,
-        max_archive_bytes: 1073741824u64,
-        max_entry_bytes: 1099511627776u64,
-        max_inflated_bytes: 1099511627776u64,
-        max_inflate_bytes: 1099511627776u64,
-    }
-}
-
-fn read_options(cap: u64) -> zip.Options {
-    zip.Options {
-        max_entries: anydoc.package.limits.MAX_ENTRY_COUNT,
-        max_archive_bytes: 1073741824u64,
-        max_entry_bytes: cap,
-        max_inflated_bytes: cap,
-        max_inflate_bytes: cap,
-    }
-}
-
-fn map_zip_error(e: zip.Error, part: str) -> anydoc.error.ConvertError {
-    match e {
-        zip.Error.Unsupported { feature } => match feature {
-            zip.Feature.Encrypted => anydoc.error.ConvertError.Encrypted,
-            _ => anydoc.error.malformed_part(part, "unsupported zip feature: ${std.text.show(feature)}"),
-        },
-        zip.Error.TooManyEntries { count, limit } => anydoc.error.ConvertError.ResourceLimit {
-            limit: "max_entry_count",
-            detail: "archive contains ${count} entries (limit ${limit})",
-        },
-        zip.Error.ArchiveTooLarge { size, limit } => anydoc.error.ConvertError.ResourceLimit {
-            limit: "max_archive_bytes",
-            detail: "archive is ${size} bytes (limit ${limit})",
-        },
-        zip.Error.EntryTooLarge { size, .. } => anydoc.error.ConvertError.ResourceLimit {
-            limit: "max_entry_bytes",
-            detail: "${part} declares ${size} decompressed bytes",
-        },
-        zip.Error.AggregateTooLarge { .. } => anydoc.error.ConvertError.ResourceLimit {
-            limit: "max_total_bytes",
-            detail: "${part} exceeds the archive's remaining decompression budget",
-        },
-        zip.Error.InflatedTooLarge { .. } => anydoc.error.ConvertError.ResourceLimit {
-            limit: "max_entry_bytes",
-            detail: "${part} exceeds the decompression cap",
-        },
-        _ => anydoc.error.malformed_part(part, "unreadable archive entry: ${std.text.show(e)}"),
-    }
-}
-
-pub fn Package.open(bytes: Vec<u8>) -> Result<Package, anydoc.error.ConvertError> {
-    let res: Result<zip.Archive, zip.Error> = try {
-        .Ok(zip.Archive.from_bytes_with(bytes.view_of(), open_options())?)
+pub fn Package.open(move bytes: Vec<u8>) -> Result<Package, anydoc.error.ConvertError> {
+    let res: Result<anydoc.package.zipread.Archive, anydoc.package.zipread.ZipError> = try {
+        .Ok(anydoc.package.zipread.Archive.open(bytes.view_of())?)
     } catch {
         e => .Err(e),
     }
     match res {
-        .Ok(archive) => .Ok(Package { archive, total_read: 0u64, cache: Map.new<str, Vec<u8>>() }),
-        .Err(e) => match e {
-            zip.Error.Unsupported { feature } => match feature {
-                zip.Feature.Encrypted => .Err(anydoc.error.ConvertError.Encrypted),
-                _ => .Err(anydoc.error.malformed("not a readable zip archive: ${std.text.show(e)}")),
-            },
-            zip.Error.TooManyEntries { count, .. } => .Err(anydoc.error.ConvertError.ResourceLimit {
-                limit: "max_entry_count",
-                detail: "archive contains ${count} entries",
-            }),
-            _ => .Err(anydoc.error.malformed("not a readable zip archive: ${std.text.show(e)}")),
+        .Ok(archive) => {
+            if archive.entries.len() > anydoc.package.limits.MAX_ENTRY_COUNT {
+                return .Err(anydoc.error.ConvertError.ResourceLimit {
+                    limit: "max_entry_count",
+                    detail: "archive contains ${archive.entries.len()} entries",
+                })
+            }
+            .Ok(Package {
+                archive,
+                data: bytes,
+                total_read: 0u64,
+                cache: Map.new<str, Vec<u8>>(),
+                scratch: std.compress.deflate.InflateScratch.new(),
+            })
         },
+        .Err(e) => .Err(anydoc.error.malformed("not a readable zip archive: ${anydoc.package.zipread.ZipError.message(e)}")),
     }
 }
 
@@ -99,13 +55,24 @@ pub fn Package.part(mut pkg: Package, name: str) -> Result<Option<Vec<u8>>, anyd
         .Some(bytes) => return .Ok(.Some(bytes.clone())),
         .None => {},
     }
-    let idx: Option<u64> = zip.Archive.find(pkg.archive, clean)
-    let index: u64 = match idx {
+    let idx_opt: Option<u64> = anydoc.package.zipread.Archive.find(pkg.archive, clean)
+    let idx: u64 = match idx_opt {
         .Some(i) => i,
         .None => return .Ok(.None),
     }
-    let entries: [zip.Entry] = zip.Archive.entries(pkg.archive)
-    let declared: u64 = entries[index].uncompressed_size
+    let data: [u8] = pkg.data.view_of()
+    let opened_res: Result<anydoc.package.zipread.Opened, anydoc.package.zipread.ZipError> = try {
+        .Ok(anydoc.package.zipread.Archive.open_entry(pkg.archive, data, idx)?)
+    } catch {
+        e => .Err(e),
+    }
+    let op: anydoc.package.zipread.Opened = match opened_res {
+        .Ok(o) => o,
+        .Err(e) => {
+            return .Err(anydoc.error.malformed_part(clean, "unreadable archive entry: ${anydoc.package.zipread.ZipError.message(e)}"))
+        },
+    }
+    let declared: u64 = op.uncompressed_size
     if declared > anydoc.package.limits.MAX_ENTRY_BYTES {
         return .Err(anydoc.error.ConvertError.ResourceLimit {
             limit: "max_entry_bytes",
@@ -118,8 +85,19 @@ pub fn Package.part(mut pkg: Package, name: str) -> Result<Option<Vec<u8>>, anyd
     } else {
         remaining_total
     }
-    if declared > cap {
-        return .Err(if remaining_total < anydoc.package.limits.MAX_ENTRY_BYTES {
+    let read_res: Result<Vec<u8>, anydoc.package.zipread.ReadFail> = try {
+        .Ok(anydoc.package.zipread.read_entry(data, op, cap, mut pkg.scratch)?)
+    } catch {
+        e => .Err(e),
+    }
+    match read_res {
+        .Ok(bytes) => {
+            let read: u64 = bytes.len()
+            pkg.total_read = pkg.total_read + read
+            pkg.cache.insert(clean.clone(), bytes.clone())
+            .Ok(.Some(bytes))
+        },
+        .Err(anydoc.package.zipread.ReadFail.TooLarge) => .Err(if remaining_total < anydoc.package.limits.MAX_ENTRY_BYTES {
             anydoc.error.ConvertError.ResourceLimit {
                 limit: "max_total_bytes",
                 detail: "${clean} exceeds the archive's remaining decompression budget",
@@ -129,41 +107,17 @@ pub fn Package.part(mut pkg: Package, name: str) -> Result<Option<Vec<u8>>, anyd
                 limit: "max_entry_bytes",
                 detail: "${clean} exceeds the decompression cap",
             }
-        })
-    }
-    let decoded: Result<Vec<u8>, zip.Error> = try {
-        .Ok(zip.Archive.bytes_at(pkg.archive, index, read_options(cap))?)
-    } catch {
-        e => .Err(e),
-    }
-    match decoded {
-        .Ok(bytes) => {
-            let read: u64 = bytes.len()
-            if read > cap {
-                return .Err(if remaining_total < anydoc.package.limits.MAX_ENTRY_BYTES {
-                    anydoc.error.ConvertError.ResourceLimit {
-                        limit: "max_total_bytes",
-                        detail: "${clean} exceeds the archive's remaining decompression budget",
-                    }
-                } else {
-                    anydoc.error.ConvertError.ResourceLimit {
-                        limit: "max_entry_bytes",
-                        detail: "${clean} exceeds the decompression cap",
-                    }
-                })
-            }
-            pkg.total_read = pkg.total_read + read
-            pkg.cache.insert(clean.clone(), bytes.clone())
-            .Ok(.Some(bytes))
+        }),
+        .Err(anydoc.package.zipread.ReadFail.Zip(e)) => {
+            .Err(anydoc.error.malformed_part(clean, "corrupt archive entry: ${anydoc.package.zipread.ZipError.message(e)}"))
         },
-        .Err(e) => .Err(map_zip_error(e, clean)),
     }
 }
 
 /// True when a part exists, without reading (or budget-charging) it.
 pub fn Package.has_part(pkg: Package, name: str) -> bool {
     let clean: str = trim_leading_slash(name)
-    match zip.Archive.find(pkg.archive, clean) {
+    match anydoc.package.zipread.Archive.find(pkg.archive, clean) {
         .Some(_) => true,
         .None => false,
     }

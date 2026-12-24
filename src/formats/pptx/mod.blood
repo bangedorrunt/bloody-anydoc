@@ -59,14 +59,18 @@ fn parse_u32_or(s: str, fallback: u32) -> u32 {
     n.to_u32()
 }
 
-pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
-    let pkg_res: Result<anydoc.package.archive.Package, anydoc.error.ConvertError> = anydoc.package.archive.Package.open(bytes)
+pub fn parse(move bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
+    let is_ole: bool = bytes.len() >= 8u64 && bytes[0] == 208u8 && bytes[1] == 207u8 && bytes[2] == 17u8 && bytes[3] == 224u8 && bytes[4] == 161u8 && bytes[5] == 177u8 && bytes[6] == 26u8 && bytes[7] == 225u8
+    if is_ole {
+        match anydoc.package.archive.probe_ole(bytes) {
+            .Some(pe) => return .Err(pe),
+            .None => {},
+        }
+    }
+    let pkg_res: Result<anydoc.package.archive.Package, anydoc.error.ConvertError> = anydoc.package.archive.Package.open(move bytes)
     let pkg: anydoc.package.archive.Package = match pkg_res {
         .Ok(p) => p,
-        .Err(e) => match anydoc.package.archive.probe_ole(bytes) {
-            .Some(pe) => return .Err(pe),
-            .None => return .Err(e),
-        },
+        .Err(e) => return .Err(e),
     }
 
     // OPC part discovery: the presentation part comes from the package-level
