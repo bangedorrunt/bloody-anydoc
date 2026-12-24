@@ -164,6 +164,61 @@ test "csv: header collision keeps the header" {
     }
 }
 
+test "csv: field larger than 16 MiB is kept" {
+    let big: str = std.text.repeat("a", 16777217u64)
+    let csv_text: str = "${big},b\n"
+    let doc: anydoc.model.Document = anydoc.formats.csv.parse(std.bytes.of_str(csv_text))?
+    match doc.blocks[0].clone() {
+        anydoc.model.Block.Table(t) => {
+            assert t.grid.len() == 1u64
+            assert t.grid[0].len() == 2u64
+            match t.grid[0][0].clone() {
+                anydoc.model.CellSlot.Origin(cell) => match cell.blocks[0].clone() {
+                    anydoc.model.Block.Paragraph(inlines) => assert anydoc.model.inlines_to_plain_text(inlines) == big,
+                    _ => assert false,
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "csv: more than 65,536 fields are kept" {
+    let row: str = ""
+    let k: u64 = 0u64
+    while k < 70000u64 {
+        if k > 0u64 {
+            row.push(",")
+        }
+        row.push("x")
+        k = k + 1u64
+    }
+    row.push("\n")
+    let doc: anydoc.model.Document = anydoc.formats.csv.parse(std.bytes.of_str(row))?
+    match doc.blocks[0].clone() {
+        anydoc.model.Block.Table(t) => assert t.grid[0].len() == 70000u64,
+        _ => assert false,
+    }
+}
+
+test "csv: malformed quoting recovers like the reference" {
+    let unterminated: str = anydoc.to_markdown_bytes(std.bytes.of_str("a,b\n\"unterminated,2\n3,4\n"), .Some(anydoc.Format.Csv))?
+    assert unterminated == "|  |  |\n| --- | --- |\n| a | b |\n| unterminated,2 3,4 |  |\n"
+    let trailing: str = anydoc.to_markdown_bytes(std.bytes.of_str("\"c\u{00c5}mma, insi!e\"3"), .Some(anydoc.Format.Csv))?
+    assert trailing == "|  |\n| --- |\n| c\u{00c5}mma, insi!e3 |\n"
+    let bare: str = anydoc.to_markdown_bytes(std.bytes.of_str("a\"b,c"), .Some(anydoc.Format.Csv))?
+    assert bare == "|  |  |\n| --- | --- |\n| a\"b | c |\n"
+    let truncated: str = anydoc.to_markdown_bytes(std.bytes.of_str("\"  p"), .Some(anydoc.Format.Csv))?
+    assert truncated == "|  |\n| --- |\n| p |\n"
+}
+
+test "csv: utf16 odd trailing byte becomes replacement character" {
+    let bytes: Vec<u8> = [255u8, 254u8, 97u8, 0u8, 44u8, 0u8, 98u8, 0u8, 10u8, 0u8, 49u8, 0u8, 44u8, 0u8, 50u8, 0u8, 10u8, 0u8, 120u8]
+    let md: str = anydoc.to_markdown_bytes(bytes, .Some(anydoc.Format.Csv))?
+    assert md == "| a | b |\n| --- | --- |\n| 1 | 2 |\n| \u{fffd} |  |\n"
+}
+
 test "epub: a part repeated across the spine is read once" {
     let items: str = ""
     let refs: str = ""
