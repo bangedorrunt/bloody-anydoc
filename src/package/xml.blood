@@ -244,6 +244,24 @@ fn starts_with_at(s: str, at: u64, pat: str) -> bool {
     std.text.matches_at(s, at, pat)
 }
 
+fn starts_with_at_ci(s: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pat.len() {
+        let a: u8 = s.byte(at + i)
+        let p: u8 = pat.byte(i)
+        let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let pl: u8 = if p >= 65u8 && p <= 90u8 { p + 32u8 } else { p }
+        if al != pl {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 fn find_from(s: str, pat: str, from: u64) -> Option<u64> {
     if from > s.len() {
         return .None
@@ -263,6 +281,10 @@ fn find_byte_from(s: str, b: u8, from: u64) -> Option<u64> {
     .None
 }
 
+fn xml_err(detail: str) -> anydoc.error.ConvertError {
+    anydoc.error.malformed("unparseable xml: ${detail}")
+}
+
 /// Transcode an XML part to UTF-8 based on its BOM or encoding declaration.
 fn to_utf8(bytes: Vec<u8>) -> str {
     if bytes.len() >= 2u64 && bytes[0] == 255u8 && bytes[1] == 254u8 {
@@ -272,6 +294,9 @@ fn to_utf8(bytes: Vec<u8>) -> str {
             units.push(bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u8))
             i = i + 2u64
         }
+        if i < bytes.len() {
+            units.push(65533u16)
+        }
         return std.utf16.utf16_to_utf8_lossy(units.view_of())
     }
     if bytes.len() >= 2u64 && bytes[0] == 254u8 && bytes[1] == 255u8 {
@@ -280,6 +305,9 @@ fn to_utf8(bytes: Vec<u8>) -> str {
         while i + 1u64 < bytes.len() {
             units.push((bytes[i].to_u16() << 8u8) | bytes[i + 1u64].to_u16())
             i = i + 2u64
+        }
+        if i < bytes.len() {
+            units.push(65533u16)
         }
         return std.utf16.utf16_to_utf8_lossy(units.view_of())
     }
@@ -322,46 +350,60 @@ fn declared_encoding(head: str) -> Option<str> {
     .Some(val.to_owned())
 }
 
-fn hex_val(b: u8) -> u32 {
-    if b >= 48u8 && b <= 57u8 {
-        (b - 48u8).to_u32()
-    } else if b >= 97u8 && b <= 102u8 {
-        (b - 97u8).to_u32() + 10u32
-    } else {
-        (b - 65u8).to_u32() + 10u32
+fn parse_u32_digits(s: view str, radix: u32, allow_plus: bool) -> Option<u32> {
+    if s.is_empty() {
+        return .None
     }
+    let i: u64 = 0u64
+    let first: u8 = s.byte(0u64)
+    if first == 43u8 {
+        if !allow_plus {
+            return .None
+        }
+        i = 1u64
+        if i >= s.len() {
+            return .None
+        }
+    } else if first == 45u8 {
+        return .None
+    }
+    let v: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let d: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if radix == 16u32 && b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u32()
+        } else if radix == 16u32 && b >= 65u8 && b <= 70u8 {
+            (b - 65u8 + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        if d >= radix {
+            return .None
+        }
+        v = v * radix.to_u64() + d.to_u64()
+        if v > 4294967295u64 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(v.to_u32())
 }
 
 fn resolve_entity(name: str) -> Option<str> {
     if name.starts_with("#") {
-        let num: view str = name[1u64..]
-        let code: u32 = if num.starts_with("x") || num.starts_with("X") {
-            let hex: view str = num[1u64..]
-            if hex.is_empty() {
-                return .None
-            }
-            let v: u32 = 0u32
-            for c in hex.chars() {
-                if c > 127u32 || !std.text.is_ascii_hexdigit(c.to_u8()) {
-                    return .None
-                }
-                v = v * 16u32 + hex_val(c.to_u8())
-            }
-            v
+        let numv: view str = name[1u64..]
+        let code_opt: Option<u32> = if numv.starts_with("x") || numv.starts_with("X") {
+            parse_u32_digits(numv[1u64..], 16u32, true)
         } else {
-            if num.is_empty() {
-                return .None
-            }
-            let v: u32 = 0u32
-            for c in num.chars() {
-                if c < 48u32 || c > 57u32 {
-                    return .None
-                }
-                v = v * 10u32 + (c - 48u32)
-            }
-            v
+            parse_u32_digits(numv, 10u32, true)
         }
-        if code >= 1114112u32 || (code >= 55296u32 && code <= 57343u32) {
+        let code: u32 = match code_opt {
+            .Some(c) => c,
+            .None => return .None,
+        }
+        if code > 1114111u32 || (code >= 55296u32 && code <= 57343u32) {
             return .None
         }
         return .Some(std.text.from_scalar(code))
@@ -416,9 +458,21 @@ fn resolve_entity(name: str) -> Option<str> {
     .Some(ch)
 }
 
-/// Decode XML entities in a text slice.
-fn decode_entities(raw: view str) -> str {
-    if !raw.contains("&") {
+/// Attribute-value normalization (XML 1.0) and entity decoding, matching
+/// quick-xml's `decoded_and_normalized_value`: any decode failure falls back
+/// to the raw value.
+fn normalize_attr_value(raw: view str) -> str {
+    let needs: bool = false
+    let k: u64 = 0u64
+    while k < raw.len() {
+        let b: u8 = raw.byte(k)
+        if b == 38u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            needs = true
+            break
+        }
+        k = k + 1u64
+    }
+    if !needs {
         return raw.to_owned()
     }
     let out: str = ""
@@ -426,38 +480,68 @@ fn decode_entities(raw: view str) -> str {
     while i < raw.len() {
         let b: u8 = raw.byte(i)
         if b == 38u8 {
-            match find_byte_from(raw, 59u8, i + 1u64) {
-                .Some(semi) => {
-                    if semi - i <= 40u64 {
-                        let namev: view str = raw[i + 1u64..semi]
-                        let name: str = namev.to_owned()
-                        match resolve_entity(name) {
-                            .Some(rep) => {
-                                out.push(rep)
-                                i = semi + 1u64
-                                continue
-                            },
-                            .None => {},
-                        }
-                    }
-                },
-                .None => {},
+            let semi_opt: Option<u64> = find_byte_from(raw, 59u8, i + 1u64)
+            let semi: u64 = match semi_opt {
+                .Some(v) => v,
+                .None => return raw.to_owned(),
             }
-        }
-        let start: u64 = i
-        i = i + 1u64
-        while i < raw.len() && raw.byte(i) != 38u8 {
+            let patv: view str = raw[i + 1u64..semi]
+            if patv.starts_with("#") {
+                let numv: view str = patv[1u64..]
+                let code_opt: Option<u32> = if numv.starts_with("x") {
+                    parse_u32_digits(numv[1u64..], 16u32, false)
+                } else {
+                    parse_u32_digits(numv, 10u32, false)
+                }
+                match code_opt {
+                    .Some(c) => {
+                        if c == 0u32 || c > 1114111u32 || (c >= 55296u32 && c <= 57343u32) {
+                            return raw.to_owned()
+                        }
+                        out.push(std.text.from_scalar(c))
+                    },
+                    .None => return raw.to_owned(),
+                }
+            } else if patv == "amp" {
+                out.push("&")
+            } else if patv == "lt" {
+                out.push("<")
+            } else if patv == "gt" {
+                out.push(">")
+            } else if patv == "apos" {
+                out.push("'")
+            } else if patv == "quot" {
+                out.push("\"")
+            } else {
+                return raw.to_owned()
+            }
+            i = semi + 1u64
+        } else if b == 9u8 {
+            out.push(" ")
             i = i + 1u64
+        } else if b == 13u8 {
+            out.push(" ")
+            if i + 1u64 < raw.len() && raw.byte(i + 1u64) == 10u8 {
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        } else if b == 10u8 {
+            out.push(" ")
+            i = i + 1u64
+        } else {
+            let start: u64 = i
+            while i < raw.len() {
+                let c: u8 = raw.byte(i)
+                if c == 38u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                    break
+                }
+                i = i + 1u64
+            }
+            out.push(raw[start..i])
         }
-        let seg: view str = raw[start..i]
-        out.push(seg)
     }
     out
-}
-
-struct RawAttr {
-    name: str
-    value: str
 }
 
 fn split_qname(name: str) -> (Option<str>, str) {
@@ -467,17 +551,10 @@ fn split_qname(name: str) -> (Option<str>, str) {
     (Option.Some(pv.to_owned()), lv.to_owned())
 }
 
-fn resolve_prefix(scopes: Vec<Map<str, str>>, scope_id: u64, prefix: str) -> Option<str> {
-    match scopes[scope_id].get_view_str(prefix) {
-        .Some(v) => .Some(v.to_owned()),
-        .None => .None,
-    }
-}
-
 fn resolve_elem_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (Option<str>, str) {
     let colon: u64 = try { name.find(":")? } catch { NotFound => {
         let ns: Option<str> = match scopes[scope_id].get_view_str("") {
-            .Some(v) => .Some(v.to_owned()),
+            .Some(v) => if v.is_empty() { .None } else { .Some(v.to_owned()) },
             .None => .None,
         }
         return (ns, name.clone())
@@ -486,7 +563,7 @@ fn resolve_elem_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (O
     let lv: view str = name[colon + 1u64..]
     let local: str = lv.to_owned()
     let ns: Option<str> = match scopes[scope_id].get_view_str(pv) {
-        .Some(v) => .Some(v.to_owned()),
+        .Some(v) => if v.is_empty() { .None } else { .Some(v.to_owned()) },
         .None => .None,
     }
     (ns, local)
@@ -498,7 +575,7 @@ fn resolve_attr_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (O
     let lv: view str = name[colon + 1u64..]
     let local: str = lv.to_owned()
     let ns: Option<str> = match scopes[scope_id].get_view_str(pv) {
-        .Some(v) => .Some(v.to_owned()),
+        .Some(v) => if v.is_empty() { .None } else { .Some(v.to_owned()) },
         .None => .None,
     }
     (ns, local)
@@ -528,8 +605,389 @@ fn push_text(mut dom: Dom, parent: u64, text: str) {
     dom.elems[parent].children.push(Child.Text(text.clone()))
 }
 
+@derive(Copy)
+enum AttrState {
+    Next(u64)
+    SkipValue(u64)
+    SkipEqValue(u64)
+    Done
+}
+
+struct AttrSpan {
+    ok: bool
+    key_start: u64
+    key_end: u64
+    val_start: u64
+    val_end: u64
+}
+
+fn attr_err_span() -> AttrSpan {
+    AttrSpan { ok: false, key_start: 0u64, key_end: 0u64, val_start: 0u64, val_end: 0u64 }
+}
+
+fn skip_value(slice: str, offset: u64) -> Option<u64> {
+    let i: u64 = offset
+    while i < slice.len() {
+        if is_ws(slice.byte(i)) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn skip_eq_value(slice: str, offset: u64) -> Option<u64> {
+    let i: u64 = offset
+    while i < slice.len() && is_ws(slice.byte(i)) {
+        i = i + 1u64
+    }
+    if i >= slice.len() {
+        return .None
+    }
+    let b: u8 = slice.byte(i)
+    if b == 34u8 || b == 39u8 {
+        let j: u64 = i + 1u64
+        while j < slice.len() {
+            if slice.byte(j) == b {
+                return .Some(j)
+            }
+            j = j + 1u64
+        }
+        return .None
+    }
+    skip_value(slice, i)
+}
+
+fn next_attr(
+    slice: str,
+    state: AttrState,
+    mut keys: Vec<(u64, u64)>,
+    check_dups: bool,
+) -> (Option<AttrSpan>, AttrState) {
+    let start_off: Option<u64> = match state {
+        .Done => return (.None, AttrState.Done),
+        .Next(o) => .Some(o),
+        .SkipValue(o) => skip_value(slice, o),
+        .SkipEqValue(o) => skip_eq_value(slice, o),
+    }
+    let off: u64 = match start_off {
+        .Some(o) => o,
+        .None => return (.None, AttrState.Done),
+    }
+    let i: u64 = off
+    while i < slice.len() && is_ws(slice.byte(i)) {
+        i = i + 1u64
+    }
+    if i >= slice.len() {
+        return (.None, AttrState.Done)
+    }
+    let start_key: u64 = i
+    let j: u64 = i
+    let found_eq: bool = false
+    let eq_pos: u64 = 0u64
+    while j < slice.len() {
+        let b: u8 = slice.byte(j)
+        if b == 61u8 {
+            found_eq = true
+            eq_pos = j
+            break
+        }
+        if is_ws(b) {
+            break
+        }
+        j = j + 1u64
+    }
+    let key_end: u64 = 0u64
+    let eq_at: u64 = 0u64
+    if found_eq {
+        key_end = j
+        eq_at = eq_pos
+    } else if j >= slice.len() {
+        return (.Some(attr_err_span()), AttrState.Done)
+    } else {
+        key_end = j
+        let k: u64 = j
+        while k < slice.len() && is_ws(slice.byte(k)) {
+            k = k + 1u64
+        }
+        if k >= slice.len() {
+            return (.Some(attr_err_span()), AttrState.Done)
+        }
+        if slice.byte(k) == 61u8 {
+            eq_at = k
+        } else {
+            return (.Some(attr_err_span()), AttrState.Next(k))
+        }
+    }
+    if check_dups {
+        let dup: bool = false
+        for pair in keys {
+            let (ks, ke) = pair
+            if slice[ks..ke] == slice[start_key..key_end] {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            return (.Some(attr_err_span()), AttrState.SkipEqValue(eq_at))
+        }
+        keys.push((start_key, key_end))
+    }
+    let v: u64 = eq_at + 1u64
+    while v < slice.len() && is_ws(slice.byte(v)) {
+        v = v + 1u64
+    }
+    if v >= slice.len() {
+        return (.Some(attr_err_span()), AttrState.Done)
+    }
+    let q: u8 = slice.byte(v)
+    if q != 34u8 && q != 39u8 {
+        return (.Some(attr_err_span()), AttrState.SkipValue(v))
+    }
+    let val_start: u64 = v + 1u64
+    let w: u64 = val_start
+    while w < slice.len() && slice.byte(w) != q {
+        w = w + 1u64
+    }
+    if w >= slice.len() {
+        return (.Some(attr_err_span()), AttrState.Done)
+    }
+    (Option.Some(AttrSpan { ok: true, key_start: start_key, key_end, val_start, val_end: w }), AttrState.Next(w + 1u64))
+}
+
+fn parse_attrs(slice: str, start: u64, check_dups: bool) -> Vec<AttrSpan> {
+    let out: Vec<AttrSpan> = []
+    let state: AttrState = AttrState.Next(start)
+    let keys: Vec<(u64, u64)> = []
+    let stop: bool = false
+    while !stop {
+        let (res, ns) = next_attr(slice, state, mut keys, check_dups)
+        state = ns
+        match res {
+            .Some(span) => out.push(span),
+            .None => stop = true,
+        }
+    }
+    out
+}
+
+fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 65u8 + (n - 10u8) }
+}
+
+/// quick-xml's `write_byte_string`: double-quoted, bytes outside printable
+/// ASCII escaped as `0xNN`.
+fn byte_string_debug(s: str) -> str {
+    let out: str = "\""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if (b >= 32u8 && b <= 33u8) || (b >= 35u8 && b <= 126u8) {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else if b == 34u8 {
+            out.push("\\\"")
+        } else {
+            out.push("0x")
+            out.push(std.text.from_scalar(hex_upper(b >> 4u8).to_u32()))
+            if b >= 16u8 {
+                out.push(std.text.from_scalar(hex_upper(b & 15u8).to_u32()))
+            }
+        }
+        i = i + 1u64
+    }
+    out.push("\"")
+    out
+}
+
+fn apply_ns_decls(
+    slice: str,
+    spans: Vec<AttrSpan>,
+    mut scopes: Vec<Map<str, str>>,
+    parent_scope: u64,
+) -> Result<u64, anydoc.error.ConvertError> {
+    let decls: Vec<(str, str)> = []
+    let count: u64 = 0u64
+    for span in spans {
+        if !span.ok {
+            break
+        }
+        let key: view str = slice[span.key_start..span.key_end]
+        let val: view str = slice[span.val_start..span.val_end]
+        if key == "xmlns" {
+            if count >= 256u64 {
+                return .Err(xml_err("start tag declares more than 256 namespace bindings; raise the limit with NamespaceResolver::set_max_declarations_per_element"))
+            }
+            count = count + 1u64
+            decls.push(("", val.to_owned()))
+        } else if key.starts_with("xmlns:") {
+            if count >= 256u64 {
+                return .Err(xml_err("start tag declares more than 256 namespace bindings; raise the limit with NamespaceResolver::set_max_declarations_per_element"))
+            }
+            count = count + 1u64
+            let pv: view str = key[6u64..]
+            decls.push((pv.to_owned(), val.to_owned()))
+        }
+    }
+    if decls.is_empty() {
+        return .Ok(parent_scope)
+    }
+    let new_scope: Map<str, str> = scopes[parent_scope].clone()
+    for pair in decls {
+        let (prefix, value) = pair
+        if prefix == "xml" {
+            if value != NS_XML {
+                return .Err(xml_err("the namespace prefix 'xml' cannot be bound to '${byte_string_debug(value)}'"))
+            }
+        } else if prefix == "xmlns" {
+            return .Err(xml_err("the namespace prefix 'xmlns' cannot be bound to '${byte_string_debug(value)}'"))
+        } else if prefix.is_empty() {
+            new_scope.insert("", value.clone())
+        } else {
+            if value == NS_XML {
+                return .Err(xml_err("the namespace prefix '${byte_string_debug(prefix)}' cannot be bound to 'http://www.w3.org/XML/1998/namespace'"))
+            }
+            if value == "http://www.w3.org/2000/xmlns/" {
+                return .Err(xml_err("the namespace prefix '${byte_string_debug(prefix)}' cannot be bound to 'http://www.w3.org/2000/xmlns/'"))
+            }
+            new_scope.insert(prefix.clone(), value.clone())
+        }
+    }
+    scopes.push(new_scope)
+    .Ok(scopes.len() - 1u64)
+}
+
+fn scan_tag(s: str, start: u64) -> Result<u64, anydoc.error.ConvertError> {
+    let i: u64 = start + 1u64
+    let quote: u8 = 0u8
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if quote == 0u8 {
+            if b == 62u8 {
+                return .Ok(i)
+            }
+            if b == 39u8 {
+                quote = 39u8
+            } else if b == 34u8 {
+                quote = 34u8
+            }
+        } else if b == quote {
+            quote = 0u8
+        }
+        i = i + 1u64
+    }
+    if quote == 39u8 {
+        return .Err(xml_err("syntax error: attribute value not closed: `'` not found before end of input"))
+    }
+    if quote == 34u8 {
+        return .Err(xml_err("syntax error: attribute value not closed: `\"` not found before end of input"))
+    }
+    .Err(xml_err("syntax error: tag not closed: `>` not found before end of input"))
+}
+
+fn parse_doctype(s: str, start: u64) -> Result<u64, anydoc.error.ConvertError> {
+    let i: u64 = start + 2u64
+    let quote: u8 = 0u8
+    let in_subset: bool = false
+    let after_subset: bool = false
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            }
+            i = i + 1u64
+            continue
+        }
+        if in_subset {
+            if b == 93u8 {
+                in_subset = false
+                after_subset = true
+                i = i + 1u64
+                continue
+            }
+            if b == 60u8 {
+                if starts_with_at(s, i, "<!--") {
+                    match find_from(s, "-->", i + 4u64) {
+                        .Some(e) => {
+                            i = e + 3u64
+                            continue
+                        },
+                        .None => return .Err(xml_err("syntax error: DOCTYPE not closed: `>` not found before end of input")),
+                    }
+                }
+                if starts_with_at(s, i, "<?") {
+                    match find_from(s, "?>", i + 2u64) {
+                        .Some(e) => {
+                            i = e + 2u64
+                            continue
+                        },
+                        .None => return .Err(xml_err("syntax error: DOCTYPE not closed: `>` not found before end of input")),
+                    }
+                }
+                let j: u64 = i + 1u64
+                let q: u8 = 0u8
+                let closed: bool = false
+                while j < s.len() {
+                    let c: u8 = s.byte(j)
+                    if q != 0u8 {
+                        if c == q {
+                            q = 0u8
+                        }
+                    } else if c == 39u8 || c == 34u8 {
+                        q = c
+                    } else if c == 62u8 {
+                        closed = true
+                        j = j + 1u64
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if !closed {
+                    return .Err(xml_err("syntax error: DOCTYPE not closed: `>` not found before end of input"))
+                }
+                i = j
+                continue
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 39u8 || b == 34u8 {
+            quote = b
+            i = i + 1u64
+            continue
+        }
+        if b == 91u8 && !after_subset {
+            in_subset = true
+            i = i + 1u64
+            continue
+        }
+        if b == 62u8 {
+            return .Ok(i)
+        }
+        i = i + 1u64
+    }
+    .Err(xml_err("syntax error: DOCTYPE not closed: `>` not found before end of input"))
+}
+
+fn find_ref_end(s: str, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 59u8 {
+            return .Some(i)
+        }
+        if b == 38u8 || b == 60u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
 /// Parse an XML part into a synthetic root element containing the top-level
-/// nodes.
+/// nodes. Strictness matches quick-xml 0.41 with `check_end_names = false`:
+/// unclosed tags at EOF and mismatched end tags are tolerated, while
+/// malformed markup, unclosed references and unmatched end tags are errors.
 pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
     let s: str = to_utf8(bytes)
     let est_elems: u64 = s.len() / 64u64 + 16u64
@@ -537,283 +995,222 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
     elems.push(DomElem { ns: .None, local: "", attrs: [], children: [] })
     let dom: Dom = Dom { elems }
     let scopes: Vec<Map<str, str>> = Vec.with_capacity(32u64)
-    scopes.push(Map.new<str, str>())
+    let base: Map<str, str> = Map.new<str, str>()
+    base.insert("xml".clone(), NS_XML.clone())
+    base.insert("xmlns".clone(), "http://www.w3.org/2000/xmlns/".clone())
+    scopes.push(base)
     let scope_ids: Vec<u64> = Vec.with_capacity(32u64)
     scope_ids.push(0u64)
     let stack: Vec<u64> = Vec.with_capacity(32u64)
     stack.push(0u64)
     let nodes: u64 = 0u64
-    let recovered: bool = false
     let i: u64 = 0u64
-    while i < s.len() {
-        if s.byte(i) != 60u8 {
-            let next_lt: u64 = match find_byte_from(s, 60u8, i) {
-                .Some(p) => p,
-                .None => s.len(),
-            }
-            let raw: view str = s[i..next_lt]
-            let text: str = decode_entities(raw)
-            if !text.is_empty() {
-                nodes = bump_nodes(nodes)?
-                let parent: u64 = stack[stack.len() - 1u64]
-                push_text(mut dom, parent, text)
-            }
-            i = next_lt
-            continue
-        }
-        if starts_with_at(s, i, "<!--") {
-            match find_from(s, "-->", i + 4u64) {
-                .Some(p) => i = p + 3u64,
-                .None => i = s.len(),
-            }
-            continue
-        }
-        if starts_with_at(s, i, "<![CDATA[") {
-            let body_start: u64 = i + 9u64
-            let end: u64 = match find_from(s, "]]>", body_start) {
-                .Some(p) => p,
-                .None => s.len(),
-            }
-            let rawv: view str = s[body_start..end]
-            let text: str = rawv.to_owned()
-            if !text.is_empty() {
-                nodes = bump_nodes(nodes)?
-                let parent: u64 = stack[stack.len() - 1u64]
-                push_text(mut dom, parent, text)
-            }
-            i = if end < s.len() { end + 3u64 } else { s.len() }
-            continue
-        }
-        if starts_with_at(s, i, "<?") {
-            match find_from(s, "?>", i + 2u64) {
-                .Some(p) => i = p + 2u64,
-                .None => i = s.len(),
-            }
-            continue
-        }
-        if starts_with_at(s, i, "<!") {
-            let j: u64 = i + 2u64
-            let bracket: u64 = 0u64
-            while j < s.len() {
-                let b: u8 = s.byte(j)
-                if b == 91u8 {
-                    bracket = bracket + 1u64
-                } else if b == 93u8 && bracket > 0u64 {
-                    bracket = bracket - 1u64
-                } else if b == 62u8 && bracket == 0u64 {
-                    j = j + 1u64
-                    break
-                }
-                j = j + 1u64
-            }
-            i = j
-            continue
-        }
-        if starts_with_at(s, i, "</") {
-            let j: u64 = i + 2u64
-            while j < s.len() && s.byte(j) != 62u8 {
-                j = j + 1u64
-            }
-            let namev: view str = s[i + 2u64..j]
-            let name: str = namev.trim()
-            let end_local: str = match split_qname(name) {
-                (_, l) => l,
-            }
-            if stack.len() > 1u64 {
-                let popped: u64 = stack.pop() ?? 0u64
-                if dom.elems[popped].local != end_local {
-                    recovered = true
-                }
-            } else {
-                recovered = true
-            }
-            i = if j < s.len() { j + 1u64 } else { s.len() }
-            continue
-        }
-        // Start or empty tag.
-        let j: u64 = i + 1u64
-        let name_start: u64 = j
-        while j < s.len() {
-            let b: u8 = s.byte(j)
-            if is_ws(b) || b == 47u8 || b == 62u8 {
-                break
-            }
-            j = j + 1u64
-        }
-        let namev: view str = s[name_start..j]
-        let tag_name: str = namev.to_owned()
-        let raw_attrs: Vec<RawAttr> = Vec.with_capacity(4u64)
-        let self_closing: bool = false
-        let closed: bool = false
-        while j < s.len() {
-            while j < s.len() && is_ws(s.byte(j)) {
-                j = j + 1u64
-            }
-            if j >= s.len() {
-                break
-            }
-            let b: u8 = s.byte(j)
-            if b == 62u8 {
-                j = j + 1u64
-                closed = true
-                break
-            }
-            if b == 47u8 {
-                if j + 1u64 < s.len() && s.byte(j + 1u64) == 62u8 {
-                    self_closing = true
-                    j = j + 2u64
-                    closed = true
-                    break
-                }
-                j = j + 1u64
-                continue
-            }
-            let an_start: u64 = j
-            while j < s.len() {
-                let ab: u8 = s.byte(j)
-                if is_ws(ab) || ab == 61u8 || ab == 62u8 || ab == 47u8 {
-                    break
-                }
-                j = j + 1u64
-            }
-            let anv: view str = s[an_start..j]
-            let aname: str = anv.to_owned()
-            while j < s.len() && is_ws(s.byte(j)) {
-                j = j + 1u64
-            }
-            let aval: str = ""
-            if j < s.len() && s.byte(j) == 61u8 {
-                j = j + 1u64
-                while j < s.len() && is_ws(s.byte(j)) {
-                    j = j + 1u64
-                }
-                if j < s.len() {
-                    let q: u8 = s.byte(j)
-                    if q == 34u8 || q == 39u8 {
-                        j = j + 1u64
-                        let vstart: u64 = j
-                        while j < s.len() && s.byte(j) != q {
-                            j = j + 1u64
-                        }
-                        let vv: view str = s[vstart..j]
-                        aval = decode_entities(vv)
-                        if j < s.len() {
-                            j = j + 1u64
-                        }
+    let stop: bool = false
+    while !stop && i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            match find_ref_end(s, i + 1u64) {
+                .Some(semi) => {
+                    let namev: view str = s[i + 1u64..semi]
+                    let name: str = namev.to_owned()
+                    let resolved: str = match resolve_entity(name) {
+                        .Some(r) => r,
+                        .None => "&${name};",
                     }
-                }
-            }
-            if !aname.is_empty() {
-                raw_attrs.push(RawAttr { name: aname, value: aval })
-            }
-        }
-        if !closed {
-            // Truncated tag: stop parsing.
-            break
-        }
-        // Build namespace scope for this element.
-        let parent_scope: u64 = scope_ids[scope_ids.len() - 1u64]
-        let has_ns_decl: bool = false
-        for ra in raw_attrs {
-            if ra.name == "xmlns" || ra.name.starts_with("xmlns:") {
-                has_ns_decl = true
-            }
-        }
-        let my_scope: u64 = if has_ns_decl {
-            let new_scope: Map<str, str> = scopes[parent_scope].clone()
-            for ra in raw_attrs {
-                if ra.name == "xmlns" {
-                    new_scope.insert("", ra.value.clone())
-                } else if ra.name.starts_with("xmlns:") {
-                    let pv: view str = ra.name[6u64..]
-                    let p: str = pv.to_owned()
-                    new_scope.insert(p, ra.value.clone())
-                }
-            }
-            scopes.push(new_scope)
-            scopes.len() - 1u64
-        } else {
-            parent_scope
-        }
-        let (raw_ns, local) = resolve_elem_name(scopes, my_scope, tag_name)
-        let ns: Option<str> = match raw_ns {
-            .Some(u) => match normalize_ooxml_uri(u) {
-                .Some(n) => .Some(n),
-                .None => .Some(u),
-            },
-            .None => .None,
-        }
-        let attrs: Vec<Attr> = Vec.with_capacity(raw_attrs.len())
-        for ra in raw_attrs {
-            if ra.name == "xmlns" || ra.name.starts_with("xmlns:") {
-                continue
-            }
-            let (ans_raw, alocal) = resolve_attr_name(scopes, my_scope, ra.name)
-            let ans: Option<str> = match ans_raw {
-                .Some(u) => match normalize_ooxml_uri(u) {
-                    .Some(n) => .Some(n),
-                    .None => .Some(u),
+                    nodes = bump_nodes(nodes)?
+                    let parent: u64 = stack[stack.len() - 1u64]
+                    push_text(mut dom, parent, resolved)
+                    i = semi + 1u64
                 },
-                .None => .None,
+                .None => return .Err(xml_err("ill-formed document: entity or character reference not closed: `;` not found before end of input")),
             }
-            attrs.push(Attr { ns: ans, local: alocal, value: ra.value.clone() })
+            continue
         }
-        // Resolve mc:Choice/@Requires prefixes in this element's lexical scope.
-        let is_mc_choice: bool = false
-        match ns {
-            .Some(n) => {
-                if n == NS_MC && local == "Choice" {
-                    is_mc_choice = true
+        if b != 60u8 {
+            let start: u64 = i
+            while i < s.len() && s.byte(i) != 60u8 && s.byte(i) != 38u8 {
+                i = i + 1u64
+            }
+            let textv: view str = s[start..i]
+            if !textv.is_empty() {
+                nodes = bump_nodes(nodes)?
+                let parent: u64 = stack[stack.len() - 1u64]
+                push_text(mut dom, parent, textv.to_owned())
+            }
+            continue
+        }
+        let next: Option<u8> = if i + 1u64 < s.len() { .Some(s.byte(i + 1u64)) } else { .None }
+        match next {
+            .None => return .Err(xml_err("syntax error: tag not closed: `>` not found before end of input")),
+            .Some(33u8) => {
+                let b2: Option<u8> = if i + 2u64 < s.len() { .Some(s.byte(i + 2u64)) } else { .None }
+                match b2 {
+                    .Some(91u8) => {
+                        match find_from(s, "]]>", i + 9u64) {
+                            .Some(end) => {
+                                let textv: view str = s[i + 9u64..end]
+                                nodes = bump_nodes(nodes)?
+                                let parent: u64 = stack[stack.len() - 1u64]
+                                push_text(mut dom, parent, textv.to_owned())
+                                i = end + 3u64
+                            },
+                            .None => return .Err(xml_err("syntax error: CDATA not closed: `]]>` not found before end of input")),
+                        }
+                    },
+                    .Some(45u8) => {
+                        match find_from(s, "-->", i + 4u64) {
+                            .Some(end) => {
+                                i = end + 3u64
+                            },
+                            .None => return .Err(xml_err("syntax error: comment not closed: `-->` not found before end of input")),
+                        }
+                    },
+                    .Some(68u8) | .Some(100u8) => {
+                        let end: u64 = parse_doctype(s, i)?
+                        if !starts_with_at_ci(s, i, "<!DOCTYPE") {
+                            return .Err(xml_err("syntax error: DOCTYPE not closed: `>` not found before end of input"))
+                        }
+                        let k: u64 = i + 9u64
+                        while k < end && is_ws(s.byte(k)) {
+                            k = k + 1u64
+                        }
+                        if k >= end {
+                            return .Err(xml_err("ill-formed document: `<!DOCTYPE>` declaration does not contain a name of a document type"))
+                        }
+                        i = end + 1u64
+                    },
+                    _ => return .Err(xml_err("syntax error: unknown or missed symbol in markup")),
                 }
             },
-            .None => {},
-        }
-        if is_mc_choice {
-            let idx: u64 = 0u64
-            while idx < attrs.len() {
-                if attrs[idx].local == "Requires" {
-                    let parts: Vec<str> = attrs[idx].value.split_whitespace()
-                    let resolved_parts: Vec<str> = []
-                    for p in parts {
-                        let probe: str = "${p}:x"
-                        let (rns, _) = resolve_elem_name(scopes, my_scope, probe)
-                        match rns {
-                            .Some(u) => match normalize_ooxml_uri(u) {
-                                .Some(n) => resolved_parts.push(n),
-                                .None => resolved_parts.push(u),
-                            },
-                            .None => resolved_parts.push(p.clone()),
+            .Some(63u8) => {
+                match find_from(s, "?>", i + 2u64) {
+                    .Some(end) => {
+                        if end == i + 2u64 {
+                            return .Err(xml_err("syntax error: processing instruction not closed: `?>` not found before end of input"))
                         }
-                    }
-                    attrs[idx].value = std.text.join(resolved_parts, " ")
+                        i = end + 2u64
+                    },
+                    .None => {
+                        let is_decl: bool = starts_with_at(s, i, "<?xml")
+                            && (s.len() == i + 5u64 || is_ws(s.byte(i + 5u64)) || s.byte(i + 5u64) == 63u8)
+                        if is_decl {
+                            return .Err(xml_err("syntax error: XML declaration not closed: `?>` not found before end of input"))
+                        }
+                        return .Err(xml_err("syntax error: processing instruction not closed: `?>` not found before end of input"))
+                    },
                 }
-                idx = idx + 1u64
-            }
+            },
+            .Some(47u8) => {
+                let gt: u64 = scan_tag(s, i)?
+                let contentv: view str = s[i + 2u64..gt]
+                let e: u64 = contentv.len()
+                while e > 0u64 && is_ws(contentv.byte(e - 1u64)) {
+                    e = e - 1u64
+                }
+                let namev: view str = contentv[0u64..e]
+                let name: str = namev.to_owned()
+                if stack.len() <= 1u64 {
+                    return .Err(xml_err("ill-formed document: close tag `</${name}>` does not match any open tag"))
+                }
+                let _ = stack.pop() ?? 0u64
+                let _ = scope_ids.pop() ?? 0u64
+                i = gt + 1u64
+            },
+            .Some(_) => {
+                let gt: u64 = scan_tag(s, i)?
+                let self_closing: bool = gt >= i + 2u64 && s.byte(gt - 1u64) == 47u8
+                let inner_end: u64 = if self_closing { gt - 1u64 } else { gt }
+                let inner: view str = s[i + 1u64..inner_end]
+                let nl: u64 = 0u64
+                while nl < inner.len() && !is_ws(inner.byte(nl)) {
+                    nl = nl + 1u64
+                }
+                let tag_name: str = inner[0u64..nl].clone()
+                let spans_ns: Vec<AttrSpan> = parse_attrs(inner, nl, false)
+                let parent_scope: u64 = scope_ids[scope_ids.len() - 1u64]
+                let my_scope: u64 = apply_ns_decls(inner, spans_ns, mut scopes, parent_scope)?
+                let (raw_ns, local) = resolve_elem_name(scopes, my_scope, tag_name)
+                let ns: Option<str> = match raw_ns {
+                    .Some(u) => match normalize_ooxml_uri(u) {
+                        .Some(n) => .Some(n),
+                        .None => .Some(u),
+                    },
+                    .None => .None,
+                }
+                let spans: Vec<AttrSpan> = parse_attrs(inner, nl, true)
+                let attrs: Vec<Attr> = Vec.with_capacity(spans.len())
+                for span in spans {
+                    if !span.ok {
+                        continue
+                    }
+                    let keyv: view str = inner[span.key_start..span.key_end]
+                    if keyv == "xmlns" || keyv.starts_with("xmlns:") {
+                        continue
+                    }
+                    let key: str = keyv.to_owned()
+                    let rawv: view str = inner[span.val_start..span.val_end]
+                    let (ans_raw, alocal) = resolve_attr_name(scopes, my_scope, key)
+                    let ans: Option<str> = match ans_raw {
+                        .Some(u) => match normalize_ooxml_uri(u) {
+                            .Some(n) => .Some(n),
+                            .None => .Some(u),
+                        },
+                        .None => .None,
+                    }
+                    let value: str = normalize_attr_value(rawv)
+                    attrs.push(Attr { ns: ans, local: alocal, value })
+                }
+                let is_mc_choice: bool = false
+                match ns {
+                    .Some(n) => {
+                        if n == NS_MC && local == "Choice" {
+                            is_mc_choice = true
+                        }
+                    },
+                    .None => {},
+                }
+                if is_mc_choice {
+                    let idx: u64 = 0u64
+                    while idx < attrs.len() {
+                        if attrs[idx].local == "Requires" {
+                            let parts: Vec<str> = anydoc.shared.text.split_whitespace_unicode(attrs[idx].value)
+                            let resolved_parts: Vec<str> = []
+                            for p in parts {
+                                let probe: str = "${p}:x"
+                                let (rns, _) = resolve_elem_name(scopes, my_scope, probe)
+                                match rns {
+                                    .Some(u) => match normalize_ooxml_uri(u) {
+                                        .Some(n) => resolved_parts.push(n),
+                                        .None => resolved_parts.push(u),
+                                    },
+                                    .None => resolved_parts.push(p.clone()),
+                                }
+                            }
+                            attrs[idx].value = std.text.join(resolved_parts, " ")
+                        }
+                        idx = idx + 1u64
+                    }
+                }
+                if !self_closing {
+                    if stack.len() - 1u64 >= anydoc.package.limits.MAX_XML_DEPTH {
+                        return .Err(anydoc.error.ConvertError.ResourceLimit {
+                            limit: "max_xml_depth",
+                            detail: "element nesting exceeds ${anydoc.package.limits.MAX_XML_DEPTH}",
+                        })
+                    }
+                }
+                nodes = bump_nodes(nodes)?
+                let eid: u64 = dom.elems.len()
+                dom.elems.push(DomElem { ns, local, attrs, children: [] })
+                let parent: u64 = stack[stack.len() - 1u64]
+                dom.elems[parent].children.push(Child.Elem(eid))
+                if !self_closing {
+                    stack.push(eid)
+                    scope_ids.push(my_scope)
+                }
+                i = gt + 1u64
+            },
         }
-        if !self_closing {
-            if stack.len() - 1u64 >= anydoc.package.limits.MAX_XML_DEPTH {
-                return .Err(anydoc.error.ConvertError.ResourceLimit {
-                    limit: "max_xml_depth",
-                    detail: "element nesting exceeds ${anydoc.package.limits.MAX_XML_DEPTH}",
-                })
-            }
-        }
-        nodes = bump_nodes(nodes)?
-        let eid: u64 = dom.elems.len()
-        dom.elems.push(DomElem { ns, local, attrs, children: [] })
-        let parent: u64 = stack[stack.len() - 1u64]
-        dom.elems[parent].children.push(Child.Elem(eid))
-        if !self_closing {
-            stack.push(eid)
-            scope_ids.push(my_scope)
-        }
-        i = j
-    }
-    if stack.len() > 1u64 {
-        recovered = true
-    }
-    if recovered {
-        // Recovery is logged in the Rust reference; behavior is unchanged.
     }
     .Ok(dom)
 }
