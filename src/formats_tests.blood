@@ -388,3 +388,35 @@ test "pdf: text fixture extracts pdf-inspector Markdown" {
         }
     }
 }
+
+test "detect: first matching content type entry decides even without ContentType" {
+    let rels: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"main.bin\"/></Relationships>"
+    let overrides: str = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Override PartName=\"/main.bin\"/><Override PartName=\"/main.bin\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>"
+    let pkg: Vec<u8> = zip_of([
+        ("_rels/.rels", std.bytes.of_str(rels)),
+        ("[Content_Types].xml", std.bytes.of_str(overrides)),
+        ("main.bin", std.bytes.of_str("hello")),
+    ])?
+    assert anydoc.Format.from_bytes(pkg) == .None
+    let defaults: str = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"bin\"/><Default Extension=\"bin\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>"
+    let pkg2: Vec<u8> = zip_of([
+        ("_rels/.rels", std.bytes.of_str(rels)),
+        ("[Content_Types].xml", std.bytes.of_str(defaults)),
+        ("main.bin", std.bytes.of_str("hello")),
+    ])?
+    assert anydoc.Format.from_bytes(pkg2) == .None
+}
+
+test "detect: manifest root entry without media type falls through" {
+    let manifest: str = "<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"><manifest:file-entry manifest:full-path=\"/\"/><manifest:file-entry manifest:full-path=\"/\" manifest:media-type=\"application/vnd.oasis.opendocument.text\"/></manifest:manifest>"
+    let pkg: Vec<u8> = zip_of([
+        ("META-INF/manifest.xml", std.bytes.of_str(manifest)),
+        ("content.xml", std.bytes.of_str("<x/>")),
+    ])?
+    assert anydoc.Format.from_bytes(pkg) == .None
+    let pkg2: Vec<u8> = zip_of([
+        ("META-INF/manifest.xml", std.bytes.of_str(manifest)),
+        ("META-INF/container.xml", std.bytes.of_str("<container/>")),
+    ])?
+    assert anydoc.Format.from_bytes(pkg2) == .Some(anydoc.Format.Epub)
+}

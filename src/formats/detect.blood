@@ -200,18 +200,21 @@ fn detect_zip(bytes: Vec<u8>) -> Option<anydoc.Format> {
     }
     match zip_xml_part(data, archive, "META-INF/manifest.xml") {
         .Some(manifest) => {
+            let root_mime: Option<str> = .None
             for fe in manifest.descendants(0u64, MANIFEST_NS, "file-entry") {
                 match manifest.attr(fe, MANIFEST_NS, "full-path") {
                     .Some(fp) => {
                         if fp == "/" {
-                            match manifest.attr(fe, MANIFEST_NS, "media-type") {
-                                .Some(mime) => return mimetype_format(anydoc.shared.text.trim_unicode(mime)),
-                                .None => {},
-                            }
+                            root_mime = manifest.attr(fe, MANIFEST_NS, "media-type")
+                            break
                         }
                     },
                     .None => {},
                 }
+            }
+            match root_mime {
+                .Some(mime) => return mimetype_format(anydoc.shared.text.trim_unicode(mime)),
+                .None => {},
             }
         },
         .None => {},
@@ -236,36 +239,38 @@ fn mimetype_format(mime: str) -> Option<anydoc.Format> {
 /// Resolve a part's content type per OPC.
 fn content_type_of(types: anydoc.package.xml.Dom, part: str) -> Option<str> {
     let part_name: str = "/${part}"
+    let override_ct: Option<str> = .None
     for e in types.descendants(0u64, CT_NS, "Override") {
         match types.attr_any(e, "PartName") {
             .Some(p) => {
                 if std.text.ascii_lower_str(p) == std.text.ascii_lower_str(part_name) {
-                    match types.attr_any(e, "ContentType") {
-                        .Some(ct) => return .Some(ct),
-                        .None => {},
-                    }
+                    override_ct = types.attr_any(e, "ContentType")
+                    break
                 }
             },
             .None => {},
         }
+    }
+    match override_ct {
+        .Some(ct) => return .Some(ct),
+        .None => {},
     }
     let dot: u64 = try { part.rfind(".")? } catch { NotFound => return .None }
     let extv: view str = part[dot + 1u64..]
     let ext: str = extv.to_owned()
+    let default_ct: Option<str> = .None
     for e in types.descendants(0u64, CT_NS, "Default") {
         match types.attr_any(e, "Extension") {
             .Some(x) => {
                 if std.text.ascii_lower_str(x) == std.text.ascii_lower_str(ext) {
-                    match types.attr_any(e, "ContentType") {
-                        .Some(ct) => return .Some(ct),
-                        .None => {},
-                    }
+                    default_ct = types.attr_any(e, "ContentType")
+                    break
                 }
             },
             .None => {},
         }
     }
-    .None
+    default_ct
 }
 
 fn opc_format(content_type: str) -> Option<anydoc.Format> {
