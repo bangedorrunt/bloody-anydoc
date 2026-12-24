@@ -766,7 +766,7 @@ fn walk_drawing(
                 .Some(v) => v,
                 .None => "object",
             }
-            let alt: str = if descr.trim().is_empty() {
+            let alt: str = if anydoc.shared.text.trim_unicode(descr).is_empty() {
                 "Embedded object: ${prog_id}"
             } else {
                 descr.clone()
@@ -825,7 +825,7 @@ fn walk_drawing(
             match source {
                 .Some(s) => InlineWalker.push(mut w, anydoc.model.Inline.Image { alt: descr, source: s }),
                 .None => {
-                    if !descr.trim().is_empty() {
+                    if !anydoc.shared.text.trim_unicode(descr).is_empty() {
                         InlineWalker.push(
                             mut w,
                             anydoc.model.Inline.Image { alt: descr, source: anydoc.model.ImageSource.Unavailable },
@@ -838,7 +838,7 @@ fn walk_drawing(
         .None => {},
     }
 
-    if !descr.trim().is_empty() {
+    if !anydoc.shared.text.trim_unicode(descr).is_empty() {
         InlineWalker.push(mut w, anydoc.model.Inline.Image { alt: descr, source: anydoc.model.ImageSource.Unavailable })
     }
     .Ok(())

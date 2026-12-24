@@ -24,7 +24,7 @@ fn choice_supported(dom: anydoc.package.xml.Dom, choice: u64, supported: Vec<str
     match req_attr {
         .None => true,
         .Some(req) => {
-            for uri in req.split_whitespace() {
+            for uri in anydoc.shared.text.split_whitespace_unicode(req) {
                 let found: bool = false
                 for s in supported {
                     if s == uri {

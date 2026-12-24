@@ -34,7 +34,7 @@ enum Token {
 }
 
 fn is_ws(c: u32) -> bool {
-    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 11u32 || c == 12u32
+    anydoc.shared.text.is_whitespace(c)
 }
 
 fn ascii_lower(c: u32) -> u32 {
@@ -128,7 +128,7 @@ pub fn hyperlink_target(instr: str) -> Option<anydoc.model.LinkTarget> {
     while i < tokens.len() {
         match tokens[i] {
             Token.Word(w) => {
-                let trimmed: str = w.trim()
+                let trimmed: str = anydoc.shared.text.trim_unicode(w)
                 if url.is_none() && !trimmed.is_empty() {
                     url = .Some(trimmed)
                 }
@@ -150,7 +150,7 @@ pub fn hyperlink_target(instr: str) -> Option<anydoc.model.LinkTarget> {
                 if sw == 108u32 {
                     match arg {
                         .Some(a) => {
-                            let trimmed: str = a.trim()
+                            let trimmed: str = anydoc.shared.text.trim_unicode(a)
                             if !trimmed.is_empty() {
                                 anchor = .Some(trimmed)
                             }

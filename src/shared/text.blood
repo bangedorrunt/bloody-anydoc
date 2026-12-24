@@ -318,3 +318,32 @@ pub fn to_lowercase_full(s: str) -> str {
     }
     out
 }
+
+/// Unicode White_Space trim from the start, returning a view.
+pub fn trim_start_view_unicode(s: str) -> view str {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if !is_whitespace(d.c.to_u64().to_u32()) {
+            break
+        }
+        i = i + d.len
+    }
+    s[i..]
+}
+
+/// Unicode White_Space trim from the end, returning a view.
+pub fn trim_end_view_unicode(s: str) -> view str {
+    let end: u64 = s.len()
+    let j: u64 = s.len()
+    while j > 0u64 {
+        let prev: u64 = s.floor_char_boundary(j - 1u64)
+        let d: std.text.Decoded = std.text.decode_char(s, prev)
+        if !is_whitespace(d.c.to_u64().to_u32()) {
+            break
+        }
+        j = prev
+        end = j
+    }
+    s[0u64..end]
+}

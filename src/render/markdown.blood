@@ -160,7 +160,7 @@ fn render_blocks(blocks: Vec<anydoc.model.Block>, rc: anydoc.render.ctx.Ctx) -> 
 fn render_block(block: anydoc.model.Block, rc: anydoc.render.ctx.Ctx) -> Option<str> {
     if block is .Heading { level, content, .. } {
         let text: str = anydoc.render.inline.render_inlines(content, anydoc.render.escape.InlineContext.Heading, rc)
-        let trimmed: view str = text.trim_view()
+        let trimmed: view str = anydoc.shared.text.trim_view_unicode(text)
         if trimmed.is_empty() {
             return .None
         }
@@ -217,7 +217,7 @@ fn render_block(block: anydoc.model.Block, rc: anydoc.render.ctx.Ctx) -> Option<
         return .Some("---")
     }
     if block is .Math(tex) {
-        let t: str = tex.trim()
+        let t: str = anydoc.shared.text.trim_unicode(tex)
         if t.is_empty() {
             return .None
         }
@@ -301,9 +301,9 @@ fn render_list(list: anydoc.model.List, rc: anydoc.render.ctx.Ctx) -> Option<str
 /// Trim paragraph lines, keeping hard-break backslashes intact.
 fn trim_paragraph(text: str) -> str {
     if !text.contains("\n") {
-        let t0: view str = text.trim_start_view()
-        let t: view str = if ends_with_hard_break(t0) { t0 } else { t0.trim_end_view() }
-        if strip_trailing_backslashes(t).trim_view().is_empty() {
+        let t0: view str = anydoc.shared.text.trim_start_view_unicode(text)
+        let t: view str = if ends_with_hard_break(t0) { t0 } else { anydoc.shared.text.trim_end_view_unicode(t0) }
+        if anydoc.shared.text.trim_view_unicode(strip_trailing_backslashes(t)).is_empty() {
             return ""
         }
         if t.len() == text.len() {
@@ -315,7 +315,7 @@ fn trim_paragraph(text: str) -> str {
     for l in text.lines() {
         let t0: str = l.trim_start()
         let t: str = if ends_with_hard_break(t0) { t0 } else { t0.trim_end() }
-        if strip_trailing_backslashes(t).trim().is_empty() {
+        if anydoc.shared.text.trim_unicode(strip_trailing_backslashes(t)).is_empty() {
             lines.push("")
         } else {
             lines.push(t)

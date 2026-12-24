@@ -41,7 +41,7 @@ pub fn ocr_decision(flagged: Vec<u32>, extracted: Vec<u32>, page_count: u32) -> 
 /// and page count in the reference's Debug format.
 pub fn finalize_markdown(markdown: Option<str>, pdf_type: pdf_inspector.PdfType, page_count: u32) -> Result<str, anydoc.error.ConvertError> {
     match markdown {
-        .Some(md) if !md.trim().is_empty() => {
+        .Some(md) if !anydoc.shared.text.trim_unicode(md).is_empty() => {
             let out: str = md.clone()
             if !out.ends_with("\n") {
                 out.push("\n")

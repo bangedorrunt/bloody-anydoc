@@ -146,7 +146,7 @@ pub fn Stylesheet.add(mut sheet: Stylesheet, css: str) {
             continue
         }
         for selector in selectors.split(",") {
-            let s: str = selector.trim()
+            let s: str = anydoc.shared.text.trim_unicode(selector)
             if s.is_empty() || s.contains(" ") || s.contains(":") || s.contains("[") {
                 continue
             }
@@ -224,6 +224,14 @@ struct DeclProps {
     important: StyleProps
 }
 
+fn parse_u32_strict(s: str) -> Option<u32> {
+    let n: Option<u64> = try { .Some(std.text.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    match n {
+        .Some(v) => if v > 4294967295u64 { .None } else { .Some(v.to_u32()) },
+        .None => .None,
+    }
+}
+
 fn parse_declarations(body: str) -> DeclProps {
     let out: DeclProps = DeclProps { normal: StyleProps.empty(), important: StyleProps.empty() }
     for decl in body.split(";") {
@@ -237,25 +245,25 @@ fn parse_declarations(body: str) -> DeclProps {
             },
             .None => continue,
         }
-        let name: str = std.text.ascii_lower_str(name_raw.trim())
-        let value: str = std.text.ascii_lower_str(value_raw.trim())
+        let name: str = std.text.ascii_lower_str(anydoc.shared.text.trim_unicode(name_raw))
+        let value: str = std.text.ascii_lower_str(anydoc.shared.text.trim_unicode(value_raw))
         let important: bool = false
         let bang: Option<u64> = try { .Some(value.find("!")?) } catch { NotFound => .None }
         match bang {
             .Some(pos) => {
                 let afterv: view str = value[pos + 1u64..]
                 let after: str = afterv.to_owned()
-                if after.trim() == "important" {
+                if anydoc.shared.text.trim_unicode(after) == "important" {
                     important = true
                 }
                 let beforev: view str = value[0u64..pos]
                 let before: str = beforev.to_owned()
-                value = before.trim()
+                value = anydoc.shared.text.trim_unicode(before)
             },
             .None => {},
         }
         if name == "font-weight" {
-            let is_bold: bool = value == "bold" || value == "bolder" || (try { std.text.parse_u64(value)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 } >= 600u64)
+            let is_bold: bool = value == "bold" || value == "bolder" || (match parse_u32_strict(value) { .Some(n) => n >= 600u32, .None => false })
             if important {
                 out.important.delta.bold = .Some(is_bold)
             } else {
@@ -397,7 +405,7 @@ fn sub_blocks(
 
 fn element_props(ctx: Ctx, elem: u64) -> StyleProps {
     let classes: Vec<str> = match ctx.dom.attr_any(elem, "class") {
-        .Some(c) => c.split_whitespace(),
+        .Some(c) => anydoc.shared.text.split_whitespace_unicode(c),
         .None => [],
     }
     let local: str = ctx.dom.elems[elem].local.clone()
@@ -580,7 +588,7 @@ fn walk_elem(
     } else if local == "pre" {
         flush_paragraph(mut b)
         let text: str = ctx.dom.text(elem)
-        if !text.trim().is_empty() {
+        if !anydoc.shared.text.trim_unicode(text).is_empty() {
             b.blocks.push(anydoc.model.Block.CodeBlock { lang: .None, text })
         }
     } else if local == "hr" {
@@ -634,7 +642,7 @@ fn walk_inline(
             .None => match ctx.dom.attr_any(elem, "href") { .Some(v) => v, .None => "" },
         }
         let source_opt: Option<anydoc.model.ImageSource> = HtmlEnv.image_source(mut env, src)?
-        if source_opt.is_some() || !alt.trim().is_empty() {
+        if source_opt.is_some() || !anydoc.shared.text.trim_unicode(alt).is_empty() {
             let source: anydoc.model.ImageSource = match source_opt {
                 .Some(s) => s,
                 .None => anydoc.model.ImageSource.Unavailable,
@@ -876,11 +884,10 @@ fn parse_table(
             }
             let col_span: u32 = match ctx.dom.attr_any(cell, "colspan") {
                 .Some(v) => {
-                    let parsed: Option<u64> = try { .Some(std.text.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
-                    match parsed {
+                    match parse_u32_strict(v) {
                         .Some(n) => {
-                            let c: u64 = if n < 1u64 { 1u64 } else if n > 1000u64 { 1000u64 } else { n }
-                            c.to_u32()
+                            let c: u32 = if n < 1u32 { 1u32 } else if n > 1000u32 { 1000u32 } else { n }
+                            c
                         },
                         .None => 1u32,
                     }
@@ -889,15 +896,14 @@ fn parse_table(
             }
             let row_span: u32 = match ctx.dom.attr_any(cell, "rowspan") {
                 .Some(v) => {
-                    let parsed: Option<u64> = try { .Some(std.text.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
-                    match parsed {
-                        .Some(0u64) => {
+                    match parse_u32_strict(v) {
+                        .Some(0u32) => {
                             let ge: u64 = match group_end.lookup(grp) { .Some(g) => g, .None => i2 }
                             (ge - i2 + 1u64).to_u32()
                         },
                         .Some(n) => {
-                            let c: u64 = if n < 1u64 { 1u64 } else if n > 65534u64 { 65534u64 } else { n }
-                            c.to_u32()
+                            let c: u32 = if n < 1u32 { 1u32 } else if n > 65534u32 { 65534u32 } else { n }
+                            c
                         },
                         .None => 1u32,
                     }

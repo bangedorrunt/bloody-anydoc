@@ -787,7 +787,7 @@ fn Destinations.close_bookmark(
 ) {
     if !still_capturing && !d.bookmark.is_empty() {
         let name: str = std.mem.take(mut d.bookmark)
-        let trimmed: str = name.trim()
+        let trimmed: str = anydoc.shared.text.trim_unicode(name)
         if !trimmed.is_empty() {
             inlines.push(anydoc.model.Inline.Anchor(trimmed.clone()))
         }
@@ -1658,7 +1658,7 @@ fn Parser.end_paragraph(mut p: Parser) -> Result<(), anydoc.error.ConvertError> 
 fn trimmed_label(listtext: Option<str>) -> Option<str> {
     match listtext {
         .Some(t) => {
-            let trimmed: view str = t.trim_view()
+            let trimmed: view str = anydoc.shared.text.trim_view_unicode(t)
             if trimmed.is_empty() {
                 .None
             } else {
@@ -1768,7 +1768,7 @@ fn Parser.list_entry(
     // (some producers omit \ls); its text is the literal marker.
     match listtext.clone() {
         .Some(t) => {
-            if !t.trim().is_empty() {
+            if !anydoc.shared.text.trim_unicode(t).is_empty() {
                 return .Some((
                     anydoc.shared.list.ListKey {
                         instance: 18446744073709551614u64,

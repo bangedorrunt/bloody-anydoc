@@ -121,7 +121,7 @@ pub fn Styles.heading_level(
         if name.starts_with("heading ") {
             let restv: view str = name[8u64..]
             let rest: str = restv.to_owned()
-            let trimmed: str = rest.trim()
+            let trimmed: str = anydoc.shared.text.trim_unicode(rest)
             match anydoc.formats.docx.numbering.parse_u8_opt(trimmed) {
                 .Some(level) => return .Ok(.Some(.Some(level))),
                 .None => {},

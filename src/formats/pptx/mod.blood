@@ -507,7 +507,7 @@ fn parse_shapes(
                     .None => .None,
                 }
                 let has_source: bool = source.is_some()
-                if has_source || !descr.trim().is_empty() {
+                if has_source || !anydoc.shared.text.trim_unicode(descr).is_empty() {
                     let src: anydoc.model.ImageSource = match source {
                         .Some(s) => s,
                         .None => anydoc.model.ImageSource.Unavailable,
@@ -808,7 +808,7 @@ fn parse_graphic_frame(
                 .Some(v) => v,
                 .None => "",
             }
-            let name: str = name_raw.trim()
+            let name: str = anydoc.shared.text.trim_unicode(name_raw)
             let alt: str = if name.is_empty() {
                 "Embedded object: ${prog_id}"
             } else {

@@ -120,7 +120,7 @@ fn vml_checkboxes(
             .None => false,
             .Some(c) => {
                 let v: str = dom.text(c)
-                let vt: str = v.trim()
+                let vt: str = anydoc.shared.text.trim_unicode(v)
                 if vt == "0" {
                     false
                 } else if vt == "1" {
@@ -136,7 +136,7 @@ fn vml_checkboxes(
                 let raw: str = dom.text(t)
                 let cleaned: str = anydoc.shared.text.clean_text(raw)
                 let collapsed: str = anydoc.shared.text.collapse_ws(cleaned)
-                collapsed.trim()
+                anydoc.shared.text.trim_unicode(collapsed)
             },
             .None => "",
         }
@@ -176,7 +176,7 @@ fn anchor_cell(anchor: str) -> Option<(u32, u32)> {
 }
 
 fn parse_u32_trim(s: str) -> Option<u32> {
-    let v: Option<u64> = try { .Some(std.num.parse_u64(s.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    let v: Option<u64> = try { .Some(std.num.parse_u64(anydoc.shared.text.trim_unicode(s))?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
     match v {
         .Some(n) => {
             if n <= 4294967295u64 { .Some(n.to_u32()) } else { .None }

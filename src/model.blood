@@ -108,7 +108,7 @@ fn collect_plain_text(inlines: Vec<Inline>, mut out: str) {
 pub fn inlines_are_empty(inlines: Vec<Inline>) -> bool {
     for inline in inlines {
         if inline is .Text { text, .. } {
-            if !text.trim().is_empty() {
+            if !anydoc.shared.text.trim_unicode(text).is_empty() {
                 return false
             }
         } else if inline is .Link { content, target } {
@@ -122,7 +122,7 @@ pub fn inlines_are_empty(inlines: Vec<Inline>) -> bool {
         } else if inline is .Checkbox(_) {
             return false
         } else if inline is .Math(tex) {
-            if !tex.trim().is_empty() {
+            if !anydoc.shared.text.trim_unicode(tex).is_empty() {
                 return false
             }
         }

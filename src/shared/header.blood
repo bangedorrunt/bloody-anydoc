@@ -67,7 +67,7 @@ pub fn resolve_header_rows(table: anydoc.model.Table, declared: u64) -> u64 {
     let c: u64 = 0u64
     while c < width {
         let value: str = head[c].clone()
-        if value.trim_view().is_empty() {
+        if anydoc.shared.text.trim_view_unicode(value).is_empty() {
             if c == 0u64 {
                 c = c + 1u64
                 continue
@@ -87,11 +87,11 @@ pub fn resolve_header_rows(table: anydoc.model.Table, declared: u64) -> u64 {
     let repeat_votes: u64 = 0u64
     let c2: u64 = 0u64
     while c2 < width {
-        let label: view str = head[c2].trim_view()
+        let label: view str = anydoc.shared.text.trim_view_unicode(head[c2])
         let values: Vec<str> = []
         for row in body {
             if c2 < row.len() {
-                let v: view str = row[c2].trim_view()
+                let v: view str = anydoc.shared.text.trim_view_unicode(row[c2])
                 if !v.is_empty() {
                     values.push(v.to_owned())
                 }
@@ -147,7 +147,7 @@ pub fn resolve_header_rows(table: anydoc.model.Table, declared: u64) -> u64 {
 fn content_width(row: Vec<str>) -> u64 {
     let i: u64 = row.len()
     while i > 0u64 {
-        if !row[i - 1u64].trim().is_empty() {
+        if !anydoc.shared.text.trim_unicode(row[i - 1u64]).is_empty() {
             return i
         }
         i = i - 1u64
@@ -203,7 +203,7 @@ fn slot_text(slot: anydoc.model.CellSlot) -> str {
 /// Case- and padding-insensitive form used to compare a label against the
 /// values below it.
 fn fold(value: str) -> str {
-    std.text.lower(value.trim_view())
+    anydoc.shared.text.to_lowercase_full(anydoc.shared.text.trim_view_unicode(value).to_owned())
 }
 
 /// The kind at least 9/10 of the values share, if any.
@@ -230,7 +230,7 @@ fn dominant_kind(values: Vec<str>) -> Option<Kind> {
 
 /// Classify one value; `None` when it is blank and carries no type at all.
 fn classify(value: str) -> Option<Kind> {
-    let v: view str = value.trim_view()
+    let v: view str = anydoc.shared.text.trim_view_unicode(value)
     if v.is_empty() {
         return .None
     }

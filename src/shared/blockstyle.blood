@@ -13,7 +13,7 @@ pub enum BlockStyle {
 /// internal style names as `_20_`.
 pub fn from_style_name(name: str) -> Option<BlockStyle> {
     let replaced: str = name.replace("_20_", " ")
-    let lower: str = std.text.ascii_lower_str(replaced.trim())
+    let lower: str = std.text.ascii_lower_str(anydoc.shared.text.trim_unicode(replaced))
     match lower {
         "quote" | "intense quote" | "block text" | "quotations" => .Some(BlockStyle.Quote),
         "html preformatted" | "source code" | "preformatted text" => .Some(BlockStyle.Code),
@@ -93,7 +93,7 @@ pub fn StyledRun.flush(mut r: StyledRun, mut out: Vec<anydoc.model.Block>) {
             let last: u64 = 0u64
             let i: u64 = 0u64
             while i < lines.len() {
-                if !lines[i].trim().is_empty() {
+                if !anydoc.shared.text.trim_unicode(lines[i]).is_empty() {
                     first = i
                     break
                 }
@@ -101,7 +101,7 @@ pub fn StyledRun.flush(mut r: StyledRun, mut out: Vec<anydoc.model.Block>) {
             }
             let j: u64 = lines.len()
             while j > 0u64 {
-                if !lines[j - 1u64].trim().is_empty() {
+                if !anydoc.shared.text.trim_unicode(lines[j - 1u64]).is_empty() {
                     last = j - 1u64
                     break
                 }

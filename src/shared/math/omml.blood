@@ -172,7 +172,7 @@ fn prop(dom: anydoc.package.xml.Dom, parent: u64, pr: str, name: str) -> Option<
     }
     match dom.attr(elem, anydoc.package.xml.NS_M, "val") {
         .Some(v) => .Some(v),
-        .None => .Some(direct_text(dom, elem).trim()),
+        .None => .Some(anydoc.shared.text.trim_unicode(direct_text(dom, elem))),
     }
 }
 
@@ -216,7 +216,7 @@ fn run_text(dom: anydoc.package.xml.Dom, r: u64) -> str {
         return from_t
     }
     let direct: str = direct_text(dom, r)
-    if direct.trim().is_empty() { "" } else { direct }
+    if anydoc.shared.text.trim_unicode(direct).is_empty() { "" } else { direct }
 }
 
 fn run_value(dom: anydoc.package.xml.Dom, r: u64, name: str) -> Option<str> {
@@ -235,7 +235,7 @@ fn run_value(dom: anydoc.package.xml.Dom, r: u64, name: str) -> Option<str> {
     }
     match dom.attr(elem, anydoc.package.xml.NS_M, "val") {
         .Some(v) => .Some(v),
-        .None => .Some(direct_text(dom, elem).trim()),
+        .None => .Some(anydoc.shared.text.trim_unicode(direct_text(dom, elem))),
     }
 }
 

@@ -19,7 +19,7 @@ pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.Conve
     let doc: anydoc.model.Document = anydoc.model.Document { blocks: [], notes: [], assets: [] }
     let titles: Vec<u64> = opf.descendants_any(0u64, "title")
     if !titles.is_empty() {
-        let title: str = opf.text(titles[0]).trim()
+        let title: str = anydoc.shared.text.trim_unicode(opf.text(titles[0]))
         if !title.is_empty() {
             doc.blocks.push(anydoc.model.Block.heading(1u8, [anydoc.model.Inline.plain(title)]))
         }
@@ -130,7 +130,7 @@ fn chapter_stylesheet(
         if local == "link" {
             let rel: str = match tree.attr_any(elem, "rel") { .Some(v) => v, .None => "" }
             let is_sheet: bool = false
-            for r in rel.split_whitespace() {
+            for r in anydoc.shared.text.split_whitespace_unicode(rel) {
                 if std.text.ascii_lower_str(r) == "stylesheet" {
                     is_sheet = true
                     break

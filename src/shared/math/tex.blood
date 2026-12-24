@@ -216,7 +216,7 @@ pub fn Tex.push_text_mode(mut t: Tex, text: str) {
 pub fn Tex.finish(t: Tex) -> str {
     let out: str = ""
     let prev_space: bool = true
-    for ch in t.out.trim().chars() {
+    for ch in anydoc.shared.text.trim_unicode(t.out).chars() {
         let c: u32 = ch.to_u64().to_u32()
         let space: bool = c == 32u32
         if !(space && prev_space) {
@@ -671,7 +671,7 @@ pub fn accent(c: u32) -> Option<str> {
 /// `\operatorname` for any other alphabetic name.
 pub fn function_name(name: str) -> Option<str> {
     let known: [str; 32] = ["arccos", "arcsin", "arctan", "arg", "cos", "cosh", "cot", "coth", "csc", "deg", "det", "dim", "exp", "gcd", "hom", "inf", "ker", "lg", "lim", "liminf", "limsup", "ln", "log", "max", "min", "Pr", "sec", "sin", "sinh", "sup", "tan", "tanh"]
-    let n: str = name.trim()
+    let n: str = anydoc.shared.text.trim_unicode(name)
     if n.is_empty() {
         return .None
     }
