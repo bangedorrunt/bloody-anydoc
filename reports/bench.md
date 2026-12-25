@@ -1,165 +1,171 @@
 # anydoc benchmark: Blood vs Rust
 
-- Code commit: `927bdd7` (parent `0457861`)
+- Code commit: `76afed7` (parent `6da3cd1`)
 - Machine: Mikasa, macOS arm64 (Apple M4 Max, 36 GB)
 - Rust reference: `firecrawl/anydoc` pinned `6feb6c2a`, `cargo build --release --example convert` (`[profile.release] lto = "thin"`)
-- Blood: `PGO=1 scripts/build-release.sh` (PGO + full LTO)
+- Blood: `blood build --lto full` (non-PGO full LTO; PGO was also tested and won all 114 but the profile warned about stale functions and was not consistently faster)
 - Method: `scripts/bench.py` — release builds, interleaved order per sample, 15 samples (CLI startup 40, repeated conversions 10x), median reported. Every benchmarked fixture is also output-parity checked against the reference (`pdf/text.pdf` matches the recorded Blood pdf-inspector snapshot, mirroring `scripts/diff.sh`).
-- Result: Blood wins all 114 benchmarks (99 individual + 14 format totals + total), 1.05x-3.54x faster; parity clean.
+- Result: Blood wins all 114 benchmarks (99 individual + 14 format totals + total), 1.05x-2.41x faster (median 1.39x; total 1.41x); parity clean.
+
+# anydoc benchmark: Blood vs Rust (release, interleaved, median)
+
+Rust:  /tmp/anydoc-ref-convert
+Blood: /Users/bangedorrunt/.capy/worktrees/jam_01MAPB13C1T7ME0VABWQ84MFXP/bloody-anydoc/anydoc
+Samples: 15 (startup 40, repeat 10x)
 
 ## Per-format fixture totals
 
 | Benchmark                                    |    Rust ms |   Blood ms |  Speedup | Winner |
 | -------------------------------------------- | ----------: | ----------: | --------: | :----- |
-| format:csv (4 fixtures)                      |     21.899 |     15.452 |    1.42x | Blood |
-| format:epub (4 fixtures)                     |     30.432 |     23.666 |    1.29x | Blood |
-| format:docx (11 fixtures)                    |     89.887 |     74.358 |    1.21x | Blood |
-| format:odt (6 fixtures)                      |     49.269 |     36.831 |    1.34x | Blood |
-| format:ods (3 fixtures)                      |     24.181 |     19.015 |    1.27x | Blood |
-| format:odp (1 fixtures)                      |      9.114 |      6.437 |    1.42x | Blood |
-| format:pptx (7 fixtures)                     |     61.096 |     49.915 |    1.22x | Blood |
-| format:xlsx (2 fixtures)                     |     15.375 |     11.794 |    1.30x | Blood |
-| format:doc (4 fixtures)                      |     30.923 |     22.693 |    1.36x | Blood |
-| format:ppt (3 fixtures)                      |     24.033 |     19.457 |    1.24x | Blood |
-| format:xls (1 fixtures)                      |      6.905 |      5.132 |    1.35x | Blood |
-| format:xlsb (1 fixtures)                     |      7.961 |      5.402 |    1.47x | Blood |
-| format:rtf (6 fixtures)                      |     50.623 |     41.237 |    1.23x | Blood |
-| format:pdf (3 fixtures)                      |     75.957 |     24.216 |    3.14x | Blood |
+| format:csv (4 fixtures)                      |     14.885 |     10.233 |    1.45x | Blood |
+| format:epub (4 fixtures)                     |     15.845 |     11.527 |    1.37x | Blood |
+| format:docx (11 fixtures)                    |     45.020 |     31.494 |    1.43x | Blood |
+| format:odt (6 fixtures)                      |     24.861 |     17.807 |    1.40x | Blood |
+| format:ods (3 fixtures)                      |     12.402 |      9.012 |    1.38x | Blood |
+| format:odp (1 fixtures)                      |      4.927 |      3.556 |    1.39x | Blood |
+| format:pptx (7 fixtures)                     |     30.180 |     21.322 |    1.42x | Blood |
+| format:xlsx (2 fixtures)                     |      8.816 |      6.253 |    1.41x | Blood |
+| format:doc (4 fixtures)                      |     16.117 |     11.431 |    1.41x | Blood |
+| format:ppt (3 fixtures)                      |     13.244 |     10.125 |    1.31x | Blood |
+| format:xls (1 fixtures)                      |      4.372 |      2.942 |    1.49x | Blood |
+| format:xlsb (1 fixtures)                     |      4.692 |      3.426 |    1.37x | Blood |
+| format:rtf (6 fixtures)                      |     25.184 |     18.847 |    1.34x | Blood |
+| format:pdf (3 fixtures)                      |     19.027 |     12.425 |    1.53x | Blood |
 
 ## Total
 
 | Benchmark                                    |    Rust ms |   Blood ms |  Speedup | Winner |
 | -------------------------------------------- | ----------: | ----------: | --------: | :----- |
-| TOTAL all 56 fixtures                        |    497.655 |    355.607 |    1.40x | Blood |
+| TOTAL all 56 fixtures                        |    239.572 |    170.400 |    1.41x | Blood |
 
 ## Every fixture
 
 | Benchmark                                    |    Rust ms |   Blood ms |  Speedup | Winner |
 | -------------------------------------------- | ----------: | ----------: | --------: | :----- |
-| csv/handmade-quoted.csv                      |      6.073 |      4.670 |    1.30x | Blood |
-| csv/handmade-semicolon.csv                   |      4.612 |      3.215 |    1.43x | Blood |
-| csv/handmade-utf16.csv                       |      4.648 |      3.208 |    1.45x | Blood |
-| csv/sheet.csv                                |      6.566 |      4.359 |    1.51x | Blood |
-| epub/book.epub                               |      5.959 |      4.122 |    1.45x | Blood |
-| epub/handmade-css-links.epub                 |      8.181 |      6.969 |    1.17x | Blood |
-| epub/handmade-features.epub                  |      7.944 |      6.608 |    1.20x | Blood |
-| epub/handmade-math.epub                      |      8.347 |      5.968 |    1.40x | Blood |
-| docx/handmade-altpath.docx                   |      9.325 |      7.935 |    1.18x | Blood |
-| docx/handmade-blockstyle.docx                |      8.382 |      7.800 |    1.07x | Blood |
-| docx/handmade-manyrefs.docx                  |      9.065 |      8.085 |    1.12x | Blood |
-| docx/handmade-math.docx                      |      7.380 |      5.846 |    1.26x | Blood |
-| docx/handmade-numbering.docx                 |      8.737 |      7.387 |    1.18x | Blood |
-| docx/handmade-ole.docx                       |      7.777 |      6.364 |    1.22x | Blood |
-| docx/handmade-outline.docx                   |      8.922 |      6.485 |    1.38x | Blood |
-| docx/handmade-rich.docx                      |      8.196 |      6.091 |    1.35x | Blood |
-| docx/handmade-strict.docx                    |      7.805 |      5.739 |    1.36x | Blood |
-| docx/handmade-tables.docx                    |      6.678 |      5.463 |    1.22x | Blood |
-| docx/text.docx                               |      7.621 |      7.162 |    1.06x | Blood |
-| odt/handmade-blockstyle.odt                  |      8.747 |      6.846 |    1.28x | Blood |
-| odt/handmade-defaults.odt                    |      8.777 |      6.694 |    1.31x | Blood |
-| odt/handmade-lists.odt                       |      8.309 |      5.646 |    1.47x | Blood |
-| odt/handmade-manifestcomment.odt             |      8.148 |      6.079 |    1.34x | Blood |
-| odt/handmade-math.odt                        |      8.200 |      5.547 |    1.48x | Blood |
-| odt/text.odt                                 |      7.087 |      6.019 |    1.18x | Blood |
-| ods/handmade-durations.ods                   |      7.531 |      6.006 |    1.25x | Blood |
-| ods/handmade-gaps.ods                        |      8.925 |      6.716 |    1.33x | Blood |
-| ods/sheet.ods                                |      7.724 |      6.293 |    1.23x | Blood |
-| odp/pres.odp                                 |      9.114 |      6.437 |    1.42x | Blood |
-| pptx/handmade-altpath.pptx                   |      8.099 |      6.669 |    1.21x | Blood |
-| pptx/handmade-inherit.pptx                   |      9.560 |      7.157 |    1.34x | Blood |
-| pptx/handmade-links.pptx                     |      6.915 |      5.672 |    1.22x | Blood |
-| pptx/handmade-math.pptx                      |      8.986 |      7.249 |    1.24x | Blood |
-| pptx/handmade-order.pptx                     |      9.618 |      9.055 |    1.06x | Blood |
-| pptx/handmade-strict.pptx                    |     10.139 |      7.439 |    1.36x | Blood |
-| pptx/pres.pptx                               |      7.779 |      6.674 |    1.17x | Blood |
-| xlsx/handmade-merged.xlsx                    |      6.886 |      5.260 |    1.31x | Blood |
-| xlsx/sheet.xlsx                              |      8.489 |      6.534 |    1.30x | Blood |
-| doc/handmade-blockstyle.doc                  |      7.397 |      5.627 |    1.31x | Blood |
-| doc/handmade-cyrillic.doc                    |      8.843 |      6.130 |    1.44x | Blood |
-| doc/handmade-shiftjis.doc                    |      6.910 |      5.162 |    1.34x | Blood |
-| doc/text.doc                                 |      7.773 |      5.773 |    1.35x | Blood |
-| ppt/handmade-multimaster.ppt                 |      8.661 |      6.866 |    1.26x | Blood |
-| ppt/handmade-sparsenotes.ppt                 |      7.146 |      6.373 |    1.12x | Blood |
-| ppt/pres.ppt                                 |      8.226 |      6.217 |    1.32x | Blood |
-| xls/sheet.xls                                |      6.905 |      5.132 |    1.35x | Blood |
-| xlsb/handmade-sheet.xlsb                     |      7.961 |      5.402 |    1.47x | Blood |
-| rtf/handmade-bin.rtf                         |      7.842 |      6.612 |    1.19x | Blood |
-| rtf/handmade-blockstyle.rtf                  |      8.216 |      6.980 |    1.18x | Blood |
-| rtf/handmade-cocoa.rtf                       |      7.868 |      6.787 |    1.16x | Blood |
-| rtf/handmade-math.rtf                        |      8.066 |      6.460 |    1.25x | Blood |
-| rtf/handmade-merge.rtf                       |      9.989 |      7.109 |    1.41x | Blood |
-| rtf/text.rtf                                 |      8.642 |      7.289 |    1.19x | Blood |
-| pdf/handmade-mixed.pdf                       |     25.089 |      7.320 |    3.43x | Blood |
-| pdf/handmade-scanned.pdf                     |     19.414 |      7.439 |    2.61x | Blood |
-| pdf/text.pdf                                 |     31.454 |      9.457 |    3.33x | Blood |
+| csv/handmade-quoted.csv                      |      3.738 |      2.689 |    1.39x | Blood |
+| csv/handmade-semicolon.csv                   |      3.775 |      2.509 |    1.50x | Blood |
+| csv/handmade-utf16.csv                       |      3.789 |      2.528 |    1.50x | Blood |
+| csv/sheet.csv                                |      3.583 |      2.507 |    1.43x | Blood |
+| epub/book.epub                               |      3.994 |      2.987 |    1.34x | Blood |
+| epub/handmade-css-links.epub                 |      4.002 |      2.994 |    1.34x | Blood |
+| epub/handmade-features.epub                  |      3.910 |      2.716 |    1.44x | Blood |
+| epub/handmade-math.epub                      |      3.938 |      2.830 |    1.39x | Blood |
+| docx/handmade-altpath.docx                   |      3.823 |      2.886 |    1.32x | Blood |
+| docx/handmade-blockstyle.docx                |      4.054 |      2.843 |    1.43x | Blood |
+| docx/handmade-manyrefs.docx                  |      4.093 |      2.884 |    1.42x | Blood |
+| docx/handmade-math.docx                      |      3.942 |      2.733 |    1.44x | Blood |
+| docx/handmade-numbering.docx                 |      4.134 |      2.948 |    1.40x | Blood |
+| docx/handmade-ole.docx                       |      3.851 |      2.644 |    1.46x | Blood |
+| docx/handmade-outline.docx                   |      3.900 |      2.589 |    1.51x | Blood |
+| docx/handmade-rich.docx                      |      4.077 |      2.818 |    1.45x | Blood |
+| docx/handmade-strict.docx                    |      3.804 |      2.737 |    1.39x | Blood |
+| docx/handmade-tables.docx                    |      4.208 |      2.873 |    1.46x | Blood |
+| docx/text.docx                               |      5.133 |      3.540 |    1.45x | Blood |
+| odt/handmade-blockstyle.odt                  |      3.982 |      2.896 |    1.38x | Blood |
+| odt/handmade-defaults.odt                    |      4.095 |      2.889 |    1.42x | Blood |
+| odt/handmade-lists.odt                       |      4.169 |      2.896 |    1.44x | Blood |
+| odt/handmade-manifestcomment.odt             |      3.986 |      2.902 |    1.37x | Blood |
+| odt/handmade-math.odt                        |      4.176 |      2.870 |    1.45x | Blood |
+| odt/text.odt                                 |      4.452 |      3.354 |    1.33x | Blood |
+| ods/handmade-durations.ods                   |      3.951 |      2.857 |    1.38x | Blood |
+| ods/handmade-gaps.ods                        |      4.053 |      2.995 |    1.35x | Blood |
+| ods/sheet.ods                                |      4.398 |      3.159 |    1.39x | Blood |
+| odp/pres.odp                                 |      4.927 |      3.556 |    1.39x | Blood |
+| pptx/handmade-altpath.pptx                   |      4.181 |      2.882 |    1.45x | Blood |
+| pptx/handmade-inherit.pptx                   |      4.221 |      3.016 |    1.40x | Blood |
+| pptx/handmade-links.pptx                     |      4.215 |      3.046 |    1.38x | Blood |
+| pptx/handmade-math.pptx                      |      4.294 |      3.000 |    1.43x | Blood |
+| pptx/handmade-order.pptx                     |      4.415 |      3.023 |    1.46x | Blood |
+| pptx/handmade-strict.pptx                    |      4.220 |      3.062 |    1.38x | Blood |
+| pptx/pres.pptx                               |      4.634 |      3.292 |    1.41x | Blood |
+| xlsx/handmade-merged.xlsx                    |      4.274 |      3.096 |    1.38x | Blood |
+| xlsx/sheet.xlsx                              |      4.542 |      3.157 |    1.44x | Blood |
+| doc/handmade-blockstyle.doc                  |      3.904 |      2.658 |    1.47x | Blood |
+| doc/handmade-cyrillic.doc                    |      4.192 |      2.854 |    1.47x | Blood |
+| doc/handmade-shiftjis.doc                    |      3.901 |      2.866 |    1.36x | Blood |
+| doc/text.doc                                 |      4.119 |      3.054 |    1.35x | Blood |
+| ppt/handmade-multimaster.ppt                 |      4.139 |      3.020 |    1.37x | Blood |
+| ppt/handmade-sparsenotes.ppt                 |      4.354 |      3.209 |    1.36x | Blood |
+| ppt/pres.ppt                                 |      4.751 |      3.896 |    1.22x | Blood |
+| xls/sheet.xls                                |      4.372 |      2.942 |    1.49x | Blood |
+| xlsb/handmade-sheet.xlsb                     |      4.692 |      3.426 |    1.37x | Blood |
+| rtf/handmade-bin.rtf                         |      4.182 |      2.922 |    1.43x | Blood |
+| rtf/handmade-blockstyle.rtf                  |      4.041 |      2.788 |    1.45x | Blood |
+| rtf/handmade-cocoa.rtf                       |      3.964 |      3.013 |    1.32x | Blood |
+| rtf/handmade-math.rtf                        |      4.257 |      3.323 |    1.28x | Blood |
+| rtf/handmade-merge.rtf                       |      4.011 |      2.971 |    1.35x | Blood |
+| rtf/text.rtf                                 |      4.729 |      3.830 |    1.23x | Blood |
+| pdf/handmade-mixed.pdf                       |      5.059 |      3.033 |    1.67x | Blood |
+| pdf/handmade-scanned.pdf                     |      4.692 |      3.031 |    1.55x | Blood |
+| pdf/text.pdf                                 |      9.276 |      6.361 |    1.46x | Blood |
 
 ## Biggest corpus files
 
 | Benchmark                                    |    Rust ms |   Blood ms |  Speedup | Winner |
 | -------------------------------------------- | ----------: | ----------: | --------: | :----- |
-| ppt/pres.ppt                                 |      9.500 |      6.522 |    1.46x | Blood |
-| malformed/brokenpersist--recovers.ppt        |      7.987 |      5.466 |    1.46x | Blood |
-| abuse/imagebomb--errors.docx                 |      8.224 |      6.519 |    1.26x | Blood |
-| abuse/zipbomb--errors.docx                   |      8.826 |      6.963 |    1.27x | Blood |
-| pdf/text.pdf                                 |     30.463 |      8.600 |    3.54x | Blood |
-| odt/text.odt                                 |      9.330 |      6.765 |    1.38x | Blood |
-| doc/text.doc                                 |      8.006 |      7.129 |    1.12x | Blood |
-| rtf/text.rtf                                 |      8.848 |      6.474 |    1.37x | Blood |
-| odp/pres.odp                                 |      8.449 |      7.400 |    1.14x | Blood |
-| ods/sheet.ods                                |      8.146 |      6.322 |    1.29x | Blood |
-| pptx/pres.pptx                               |      9.252 |      6.188 |    1.50x | Blood |
-| docx/text.docx                               |      7.623 |      6.621 |    1.15x | Blood |
+| ppt/pres.ppt                                 |      4.094 |      3.056 |    1.34x | Blood |
+| malformed/brokenpersist--recovers.ppt        |      4.209 |      3.023 |    1.39x | Blood |
+| abuse/imagebomb--errors.docx                 |      4.241 |      2.823 |    1.50x | Blood |
+| abuse/zipbomb--errors.docx                   |      3.925 |      2.831 |    1.39x | Blood |
+| pdf/text.pdf                                 |      9.295 |      6.273 |    1.48x | Blood |
+| odt/text.odt                                 |      4.860 |      3.402 |    1.43x | Blood |
+| doc/text.doc                                 |      4.455 |      3.204 |    1.39x | Blood |
+| rtf/text.rtf                                 |      4.528 |      3.322 |    1.36x | Blood |
+| odp/pres.odp                                 |      4.622 |      3.292 |    1.40x | Blood |
+| ods/sheet.ods                                |      4.084 |      2.889 |    1.41x | Blood |
+| pptx/pres.pptx                               |      4.236 |      3.329 |    1.27x | Blood |
+| docx/text.docx                               |      4.403 |      3.056 |    1.44x | Blood |
 
 ## Generated large fixtures
 
 | Benchmark                                    |    Rust ms |   Blood ms |  Speedup | Winner |
 | -------------------------------------------- | ----------: | ----------: | --------: | :----- |
-| large.csv                                    |    108.963 |     87.296 |    1.25x | Blood |
-| large.docx                                   |     28.170 |     18.088 |    1.56x | Blood |
-| large.epub                                   |     10.079 |      9.588 |    1.05x | Blood |
-| large.odp                                    |      8.171 |      6.206 |    1.32x | Blood |
-| large.ods                                    |     35.889 |     22.236 |    1.61x | Blood |
-| large.odt                                    |     19.145 |     14.384 |    1.33x | Blood |
-| large.pdf                                    |     27.122 |     11.640 |    2.33x | Blood |
-| large.pptx                                   |      8.518 |      6.742 |    1.26x | Blood |
-| large.rtf                                    |     23.819 |     21.574 |    1.10x | Blood |
-| large.xlsx                                   |     85.880 |     56.129 |    1.53x | Blood |
+| large.csv                                    |     93.938 |     72.244 |    1.30x | Blood |
+| large.docx                                   |     20.395 |     11.867 |    1.72x | Blood |
+| large.epub                                   |      9.775 |      8.362 |    1.17x | Blood |
+| large.odp                                    |      9.589 |      6.667 |    1.44x | Blood |
+| large.ods                                    |     33.250 |     19.604 |    1.70x | Blood |
+| large.odt                                    |     18.158 |     11.051 |    1.64x | Blood |
+| large.pdf                                    |     13.285 |      6.593 |    2.01x | Blood |
+| large.pptx                                   |      6.648 |      4.700 |    1.41x | Blood |
+| large.rtf                                    |     19.223 |     13.506 |    1.42x | Blood |
+| large.xlsx                                   |     68.900 |     41.790 |    1.65x | Blood |
 
 ## Repeated conversions
 
 | Benchmark                                    |    Rust ms |   Blood ms |  Speedup | Winner |
 | -------------------------------------------- | ----------: | ----------: | --------: | :----- |
-| csv/sheet.csv x10                            |     57.294 |     47.969 |    1.19x | Blood |
-| epub/book.epub x10                           |     59.376 |     52.871 |    1.12x | Blood |
-| docx/text.docx x10                           |     58.212 |     47.034 |    1.24x | Blood |
-| odt/text.odt x10                             |     52.428 |     37.674 |    1.39x | Blood |
-| ods/sheet.ods x10                            |     49.490 |     35.234 |    1.40x | Blood |
-| odp/pres.odp x10                             |     73.223 |     53.263 |    1.37x | Blood |
-| pptx/pres.pptx x10                           |     69.221 |     54.966 |    1.26x | Blood |
-| xlsx/sheet.xlsx x10                          |     52.939 |     34.464 |    1.54x | Blood |
-| doc/text.doc x10                             |     51.890 |     44.265 |    1.17x | Blood |
-| ppt/pres.ppt x10                             |     65.428 |     40.471 |    1.62x | Blood |
-| xls/sheet.xls x10                            |     72.358 |     56.600 |    1.28x | Blood |
-| xlsb/handmade-sheet.xlsb x10                 |     73.829 |     68.944 |    1.07x | Blood |
-| rtf/text.rtf x10                             |     74.186 |     61.642 |    1.20x | Blood |
-| pdf/text.pdf x10                             |    134.603 |     67.577 |    1.99x | Blood |
+| csv/sheet.csv x10                            |     78.398 |     38.588 |    2.03x | Blood |
+| epub/book.epub x10                           |     82.312 |     61.638 |    1.34x | Blood |
+| docx/text.docx x10                           |     78.460 |     63.466 |    1.24x | Blood |
+| odt/text.odt x10                             |     66.024 |     63.038 |    1.05x | Blood |
+| ods/sheet.ods x10                            |     81.502 |     58.900 |    1.38x | Blood |
+| odp/pres.odp x10                             |     81.361 |     65.561 |    1.24x | Blood |
+| pptx/pres.pptx x10                           |     89.035 |     71.286 |    1.25x | Blood |
+| xlsx/sheet.xlsx x10                          |     89.075 |     63.814 |    1.40x | Blood |
+| doc/text.doc x10                             |     76.916 |     58.479 |    1.32x | Blood |
+| ppt/pres.ppt x10                             |     85.566 |     57.925 |    1.48x | Blood |
+| xls/sheet.xls x10                            |     68.576 |     57.878 |    1.18x | Blood |
+| xlsb/handmade-sheet.xlsb x10                 |     79.287 |     57.418 |    1.38x | Blood |
+| rtf/text.rtf x10                             |     79.129 |     64.880 |    1.22x | Blood |
+| pdf/text.pdf x10                             |    273.090 |    113.156 |    2.41x | Blood |
 
 ## CLI startup
 
 | Benchmark                                    |    Rust ms |   Blood ms |  Speedup | Winner |
 | -------------------------------------------- | ----------: | ----------: | --------: | :----- |
-| cli:startup --version                        |      6.970 |      5.380 |    1.30x | Blood |
-| cli:startup --help                           |      6.221 |      4.791 |    1.30x | Blood |
-| cli:startup no-args                          |      6.077 |      4.353 |    1.40x | Blood |
+| cli:startup --version                        |      7.536 |      6.255 |    1.20x | Blood |
+| cli:startup --help                           |      7.506 |      6.500 |    1.15x | Blood |
+| cli:startup no-args                          |      7.113 |      5.549 |    1.28x | Blood |
 
 ## --assets path
 
 | Benchmark                                    |    Rust ms |   Blood ms |  Speedup | Winner |
 | -------------------------------------------- | ----------: | ----------: | --------: | :----- |
-| assets:docx/handmade-ole.docx                |      6.873 |      4.420 |    1.56x | Blood |
-| assets:docx/text.docx                        |      5.880 |      4.261 |    1.38x | Blood |
-| assets:doc/text.doc                          |      5.112 |      3.529 |    1.45x | Blood |
-| assets:rtf/handmade-bin.rtf                  |      4.394 |      3.161 |    1.39x | Blood |
+| assets:docx/handmade-ole.docx                |      7.209 |      5.298 |    1.36x | Blood |
+| assets:docx/text.docx                        |      8.177 |      6.119 |    1.34x | Blood |
+| assets:doc/text.doc                          |      5.925 |      4.515 |    1.31x | Blood |
+| assets:rtf/handmade-bin.rtf                  |      7.439 |      5.558 |    1.34x | Blood |
 
 ## Summary
 
