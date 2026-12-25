@@ -13,8 +13,8 @@ Lock {
       name: "pdf_inspector"
       url: "https://github.com/bangedorrunt/bloody-pdf-inspector.git"
       version: "0.1.0"
-      commit: "a78520d77d8f8f090fd70179ee368450f1585a76"
-      hash: "blake3:da58b543fdae067f0c16043235e23ea2ef493bb6da3b380f9dc223ffa15a70d5"
+      commit: "462c65f6c98abc198b36abff8c766a57ce88773b"
+      hash: "blake3:e7f5d3c4468bdb719d987697de0578c74e233ec2c0fbf6a6d0fd033fe3023a86"
       deps: ["pdf"]
       caps: [.Clock, .Env, .Fs]
     }

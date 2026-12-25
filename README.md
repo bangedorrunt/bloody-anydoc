@@ -52,11 +52,18 @@ tests).
   `package.blood`/`package.lock`, cached under `.blood/pkgs/`).
 - Git dependency `pdf_inspector` from
   `https://github.com/bangedorrunt/bloody-pdf-inspector.git`, pinned to
-  `a78520d77d8f8f090fd70179ee368450f1585a76` (Blood pdf-inspector main at
-  `a78520d`, including the CHIE-46 parity/Phase 2 work at `eab546a` and the
-  CHIE-53 bfrange-array, full text-quality, spaced-dot-leader, and page-font-cache fixes;
-  hash `blake3:da58b543…`). It depends on `pkg/pdf`; the anydoc seam grants
-  it `.Fs`, `.Clock`, and `.Env` for its file entry points and CMap override.
+  `462c65f6c98abc198b36abff8c766a57ce88773b` (Blood pdf-inspector main at
+  `462c65f`, including the CHIE-46 parity/Phase 2 work at `eab546a`, the
+  CHIE-53 bfrange-array, full text-quality, spaced-dot-leader, and page-font-cache
+  fixes, and the CHIE-54 deep dive: TrueType fallback/subset remap through
+  CIDToGIDMap, Form XObjects text-only, simple-font ToUnicode fallback chain,
+  zero space-width fallback + Tw word gap, white-filled form text skip, TOC
+  dot-leader trimming, Form XObject state isolation + FormWalkBudget,
+  `has_encoding_issues` excludes detector reasons, cp1252 fallback gating +
+  TeXCMMathsSymbols remap; 1,125 tests, 14 verify models, detect 1.84x,
+  pdf2md 7.80x, PDFI_DIFF exit 0; hash `blake3:e7f5d3c4…`). It depends on
+  `pkg/pdf`; the anydoc seam grants it `.Fs`, `.Clock`, and `.Env` for its
+  file entry points and CMap override.
 - The Rust reference source is vendored under `reference/anydoc/` at the
   pinned commit (`reference/anydoc/PINNED_COMMIT`) for fixtures, snapshots,
   and differential comparison. It is not built by the Blood gates.
@@ -102,8 +109,8 @@ python3 scripts/bench.py --ref /tmp/anydoc-ref/target/release/examples/convert
 ```
 
 Latest results on Mikasa (macOS arm64, Apple M4 Max): Blood wins all 114
-benchmarks (99 individual + 14 format totals + total), 1.05x-2.41x faster
-(median 1.39x; total 1.41x, 170.4 ms vs 239.6 ms across 56 fixtures); full
+benchmarks (99 individual + 14 format totals + total), 1.21x-1.86x faster
+(median 1.39x; total 1.39x, 140.1 ms vs 194.5 ms across 56 fixtures); full
 table in `reports/bench.md`.
 
 `scripts/diff.sh` builds `./anydoc` if needed and runs the differential tests
@@ -403,31 +410,37 @@ exactly-once span invariant).
 
 - **PDF backend and pdf-inspector version drift**: PDFs now go through the
   pure-Blood `pdf_inspector` port (Git dep pinned to
-  `a78520d77d8f8f090fd70179ee368450f1585a76`), which emits Markdown directly
+  `462c65f6c98abc198b36abff8c766a57ce88773b`), which emits Markdown directly
   and mirrors the reference `src/formats/pdf.rs` call sequence
   (`process_pdf_mem`, then `extract_pages_markdown_mem` for flagged pages,
   then `NeedsOcr`/`Unsupported`/`Encrypted`/`Malformed` mapping). The
   reference anydoc binary uses pdf-inspector **1.14.2**, while the Blood port
-  tracks pdf-inspector **main** (`a78520d`, including the CHIE-46 parity and
-  Phase 2 work at `eab546a` and the CHIE-53 fixes). On `pdf/text.pdf` the Markdown therefore
-  differs from the reference 1.14.2 snapshot in heading/table layout (the H2
-  overuse threshold is tipped by main's line grouping), endnote superscript
-  (`<sup>i</sup>` vs inline `i`), and bidi order (logical Persian
-  `میخواهم` vs 1.14.2 visual `مهاوخیم`); the Blood output matches the Rust
-  pdf-inspector main output and is recorded in
+  tracks pdf-inspector **main** (`462c65f`, including the CHIE-46 parity and
+  Phase 2 work at `eab546a`, the CHIE-53 fixes, and the CHIE-54 deep dive).
+  On `pdf/text.pdf` the Markdown therefore differs from the reference 1.14.2
+  snapshot in heading/table layout (the H2 overuse threshold is tipped by
+  main's line grouping), endnote superscript (`<sup>i</sup>` vs inline `i`),
+  and bidi order (logical Persian `میخواهم` vs 1.14.2 visual `مهاوخیم`); the
+  Blood output matches the Rust pdf-inspector main output and is recorded in
   `tests/snapshots/pdf_text.md`. The OCR error cases match the reference
-  exactly. Remaining pdf-inspector Phase 1 gaps: structure-tree table
-  detection for `2013-app2` (deferred to pdf-inspector Phase 2), full
-  layout/table complexity, complete bidi/RTL, embedded TrueType glyph names,
-  region/table APIs, math, furniture stripping, and Symbol/ZapfDingbats
-  base-14 widths. pdf-inspector has no `ResourceLimit` error variant; its
-  parse/limit failures map through `Parse` to `Malformed`, matching the
-  reference `map_error`. OCR/vision (pdfium/ort/oar-ocr, hosted OCR) is out
-  of scope. CHIE-53 119-PDF sweep on `~/workspace/notetoself/raw/papers`:
-  Blood extracts 115/119 (all 15 previously Blood-only no-text PDFs now
-  extract), Rust anydoc extracts 112/119; 0 Blood-only no-text, 3
+  exactly. pdf-inspector main now implements the Phase 2 APIs (structure
+  tree/tagged tables, region text/table extraction, vector grid, math/LaTeX,
+  form bbox) and the CHIE-54 fixes; remaining divergences are intentional
+  improvements documented in pdf-inspector's README (ActualText named
+  property lists, TOC dot-leader trimming, footnote order/table headers,
+  reference URLs, line grouping/math spacing). pdf-inspector has no
+  `ResourceLimit` error variant; its parse/limit failures map through `Parse`
+  to `Malformed`, matching the reference `map_error`. OCR/vision
+  (pdfium/ort/oar-ocr, hosted OCR) is out of scope. CHIE-55 119-PDF sweep on
+  `~/workspace/notetoself/raw/papers` after the `462c65f` pin bump: Blood
+  extracts 115/119, Rust anydoc extracts 112/119; 0 Blood-only no-text, 3
   Blood-only extract (2108.09750, 2112.13213, 2603.20105), 4 both no-text
-  (1308.1237, 20261121174542-mikasa-learninglean4, 2112.02947, 2503.04628).
+  with identical error text (1308.1237, 20261121174542-mikasa-learninglean4,
+  2112.02947, 2503.04628), 2 byte-identical extract (2205.11122,
+  2605.04004). The previously noted `2609.26550` shifted-cipher and
+  `2610.34073` encoding gaps are closed by CHIE-54: `2609.26550` now emits
+  `GPT-4.1 (120/120)` (no `GPTgohlOalmjilmjb`), and `2610.34073` output is
+  141,772 B vs Rust 141,068 B with only layout/heading grouping differences.
   On byte-mutated PDFs the Blood pdf-inspector parser is more tolerant than
   pdf-inspector 1.14.2 and can emit different bold markers; the anydoc seam
   itself matches the reference `src/formats/pdf.rs`.
