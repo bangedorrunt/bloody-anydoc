@@ -361,16 +361,30 @@ test "detect: fixtures detect from content" {
 }
 
 test "pdf: encrypted input is reported" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = std.sys.Fs.read("tests/fixtures/encrypted.pdf")?
+        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(anydoc.Format.Pdf))
+        let encrypted: bool = match res {
+            .Err(e) => match e {
+                anydoc.error.ConvertError.Encrypted => true,
+                _ => false,
+            },
+            .Ok(_) => false,
+        }
+        assert encrypted
+    }
+}
+
+test "pdf: malformed /Encrypt marker is malformed like the reference" {
     let bytes: Vec<u8> = std.bytes.of_str("%PDF-1.7\n1 0 obj << /Encrypt 2 0 R >> endobj\n")
     let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(anydoc.Format.Pdf))
-    let encrypted: bool = match res {
-        .Err(e) => match e {
-            anydoc.error.ConvertError.Encrypted => true,
-            _ => false,
+    match res {
+        .Err(e) => {
+            assert e.code() == "malformed"
+            assert e.message() == "malformed document: invalid PDF structure"
         },
-        .Ok(_) => false,
+        .Ok(_) => assert false,
     }
-    assert encrypted
 }
 
 test "pdf: text fixture extracts pdf-inspector Markdown" {

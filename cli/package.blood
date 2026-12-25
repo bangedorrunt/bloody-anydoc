@@ -4,6 +4,6 @@ Package {
     src: "src"
     entry: "anydoc.main"
     deps: [
-        Dep { name: "anydoc", source: .Path { path: ".." }, caps: [.Fs] }
+        Dep { name: "anydoc", source: .Path { path: ".." }, caps: [.Fs, .Clock, .Env] }
     ]
 }

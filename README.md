@@ -47,10 +47,11 @@ tests).
   `package.blood`/`package.lock`, cached under `.blood/pkgs/`).
 - Git dependency `pdf_inspector` from
   `https://github.com/bangedorrunt/bloody-pdf-inspector.git`, pinned to
-  `e561bb0961b1288fba9d62fe74cb24be3ef8f678` (Blood pdf-inspector main at
-  `e561bb0`, including the URL boundary fix `c900117` and the `cluster_rects`
-  fix `e561bb0`; hash `blake3:96a2ed0a…`). It depends on `pkg/pdf`; the
-  anydoc seam grants it `.Fs` for its file entry points.
+  `a78520d77d8f8f090fd70179ee368450f1585a76` (Blood pdf-inspector main at
+  `a78520d`, including the CHIE-46 parity/Phase 2 work at `eab546a` and the
+  CHIE-53 bfrange-array, full text-quality, spaced-dot-leader, and page-font-cache fixes;
+  hash `blake3:da58b543…`). It depends on `pkg/pdf`; the anydoc seam grants
+  it `.Fs`, `.Clock`, and `.Env` for its file entry points and CMap override.
 - The Rust reference source is vendored under `reference/anydoc/` at the
   pinned commit (`reference/anydoc/PINNED_COMMIT`) for fixtures, snapshots,
   and differential comparison. It is not built by the Blood gates.
@@ -338,13 +339,13 @@ exactly-once span invariant).
 
 - **PDF backend and pdf-inspector version drift**: PDFs now go through the
   pure-Blood `pdf_inspector` port (Git dep pinned to
-  `e561bb0961b1288fba9d62fe74cb24be3ef8f678`), which emits Markdown directly
+  `a78520d77d8f8f090fd70179ee368450f1585a76`), which emits Markdown directly
   and mirrors the reference `src/formats/pdf.rs` call sequence
   (`process_pdf_mem`, then `extract_pages_markdown_mem` for flagged pages,
   then `NeedsOcr`/`Unsupported`/`Encrypted`/`Malformed` mapping). The
   reference anydoc binary uses pdf-inspector **1.14.2**, while the Blood port
-  tracks pdf-inspector **main** (`e561bb0`, including the URL boundary fix
-  `c900117` and the `cluster_rects` fix `e561bb0`). On `pdf/text.pdf` the Markdown therefore
+  tracks pdf-inspector **main** (`a78520d`, including the CHIE-46 parity and
+  Phase 2 work at `eab546a` and the CHIE-53 fixes). On `pdf/text.pdf` the Markdown therefore
   differs from the reference 1.14.2 snapshot in heading/table layout (the H2
   overuse threshold is tipped by main's line grouping), endnote superscript
   (`<sup>i</sup>` vs inline `i`), and bidi order (logical Persian
@@ -358,7 +359,11 @@ exactly-once span invariant).
   base-14 widths. pdf-inspector has no `ResourceLimit` error variant; its
   parse/limit failures map through `Parse` to `Malformed`, matching the
   reference `map_error`. OCR/vision (pdfium/ort/oar-ocr, hosted OCR) is out
-  of scope.
+  of scope. CHIE-53 119-PDF sweep on `~/workspace/notetoself/raw/papers`:
+  Blood extracts 115/119 (all 15 previously Blood-only no-text PDFs now
+  extract), Rust anydoc extracts 112/119; 0 Blood-only no-text, 3
+  Blood-only extract (2108.09750, 2112.13213, 2603.20105), 4 both no-text
+  (1308.1237, 20261121174542-mikasa-learninglean4, 2112.02947, 2503.04628).
 - **Legacy format gaps**: all legacy parsers are ported with no stubs. The
   CFB reader implements the `cfb` crate's permissive mode (header, FAT/DIFAT,
   directory tree with sorted root-storage traversal, mini stream reading only
