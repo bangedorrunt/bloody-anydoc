@@ -294,7 +294,6 @@ pub fn Table.from_rows(move rows: Vec<Vec<Cell>>, header_rows: u64, kind: TableK
             match b.place(move flat) {
                 .Ok(_) => {},
                 .Err(e) => {
-                    let _ = dbg(e.message())
                     assert false
                 },
             }
