@@ -57,6 +57,19 @@ pub fn Delims.insert_closers(mut d: Delims, text: str) {
         }
         return
     }
+    let has_delim: bool = false
+    let k: u64 = 0u64
+    while k < text.len() {
+        let b: u8 = text.byte(k)
+        if b == 42u8 || b == 95u8 || b == 126u8 || b == 96u8 || b == 93u8 || b == 36u8 {
+            has_delim = true
+            break
+        }
+        k = k + 1u64
+    }
+    if !has_delim {
+        return
+    }
     let chars: Vec<u32> = []
     for ch in text.chars() {
         chars.push(ch.to_u64().to_u32())
@@ -380,14 +393,12 @@ pub fn escape_text(text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
         let c: u8 = text.byte(scan)
         if c >= 128u8 {
             ascii = false
-            break
-        }
-        if !special && (c == 92u8 || c == 36u8 || c == 96u8 || c == 42u8 || c == 95u8 || c == 126u8 || c == 91u8 || c == 60u8 || c == 38u8 || c == 33u8 || c == 35u8 || c == 45u8 || c == 43u8 || c == 62u8 || c == 61u8 || c == 10u8 || (c >= 48u8 && c <= 57u8 && opts.at_line_start && ctx == InlineContext.Block) || (c == 124u8 && ctx == InlineContext.TableCell) || (c == 93u8 && opts.in_label)) {
+        } else if !special && (c == 92u8 || c == 36u8 || c == 96u8 || c == 42u8 || c == 95u8 || c == 126u8 || c == 91u8 || c == 60u8 || c == 38u8 || c == 33u8 || c == 35u8 || c == 45u8 || c == 43u8 || c == 62u8 || c == 61u8 || c == 10u8 || (c >= 48u8 && c <= 57u8 && opts.at_line_start && ctx == InlineContext.Block) || (c == 124u8 && ctx == InlineContext.TableCell) || (c == 93u8 && opts.in_label)) {
             special = true
         }
         scan = scan + 1u64
     }
-    if ascii && !special {
+    if !special {
         return std.text.concat(text, "")
     }
     if ascii {

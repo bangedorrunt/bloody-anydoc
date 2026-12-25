@@ -744,3 +744,17 @@ test "sheet: legacy xls and xlsb malformed inputs report malformed" {
     assert malformed2
 }
 
+test "numfmt: ties round half to even at 15 significant digits" {
+    assert fmt("0", 100000000000004.5) == "100000000000004"
+    assert fmt("0", 100000000000005.5) == "100000000000006"
+    assert fmt("0", 100000000000006.5) == "100000000000006"
+    assert fmt("0", 123456789012344.5) == "123456789012344"
+    assert fmt("0.00", 100000000000004.5) == "100000000000004.00"
+    assert fmt("#,##0.00", 100000000000004.5) == "100,000,000,000,004.00"
+    assert fmt("0.00E+00", 100000000000004.5) == "1.00E+14"
+    assert fmt("0.00E+00", 1.7976931348623157e308) == "1.80E+308"
+    assert fmt("##0.0E+0", 123456789012344.5) == "123.5E+12"
+    assert fmt("0.0E-0", 123456789012344.5) == "1.2E14"
+    assert fmt("0", -100000000000004.5) == "-100000000000004"
+}
+

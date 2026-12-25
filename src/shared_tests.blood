@@ -140,6 +140,11 @@ test "header: a mixed column abstains rather than voting against" {
     assert detect_header([["kind", "value"], ["percent", "15.5%"], ["date", "2026-03-15"]]) == 1u64
 }
 
+test "header: a mixed column still checks for a repeated label" {
+    assert detect_header([["1"], ["1"], ["\u{00fe}"]]) == 0u64
+    assert detect_header([["kind"], ["percent"], ["date"]]) == 1u64
+}
+
 test "header: declared rows clamp to grid" {
     let table: anydoc.model.Table = anydoc.model.Table.from_rows([[anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain("a")])]], 5u64, anydoc.model.TableKind.Data)
     assert anydoc.shared.header.resolve_header_rows(table, 5u64) == 1u64
@@ -776,4 +781,26 @@ test "header: value kinds classify" {
         .None => {},
         .Some(_) => assert false,
     }
+}
+
+test "encoding: reconsume table rows use 64-char stride" {
+    let sj: Vec<u32> = anydoc.shared.encoding.decode_pair(anydoc.shared.encoding.Encoding.ShiftJis, 130u8, 64u8)
+    assert sj == [65533u32, 64u32]
+    let kr: Vec<u32> = anydoc.shared.encoding.decode_pair(anydoc.shared.encoding.Encoding.EucKr, 254u8, 0u8)
+    assert kr == [65533u32, 0u32]
+    let b5: Vec<u32> = anydoc.shared.encoding.decode_pair(anydoc.shared.encoding.Encoding.Big5, 134u8, 64u8)
+    assert b5 == [65533u32, 64u32]
+    let gbk: Vec<u32> = anydoc.shared.encoding.decode_pair(anydoc.shared.encoding.Encoding.Gbk, 130u8, 0u8)
+    assert gbk == [65533u32, 0u32]
+}
+
+test "encoding: gbk four-byte sequences and reconsume" {
+    let ok: Vec<u32> = anydoc.shared.encoding.decode_whole(anydoc.shared.encoding.Encoding.Gbk, [129u8, 48u8, 129u8, 48u8])
+    assert ok == [128u32]
+    let bad: Vec<u32> = anydoc.shared.encoding.decode_whole(anydoc.shared.encoding.Encoding.Gbk, [129u8, 48u8, 65u8])
+    assert bad == [65533u32, 48u32, 65u32]
+    let trunc: Vec<u32> = anydoc.shared.encoding.decode_whole(anydoc.shared.encoding.Encoding.Gbk, [129u8, 48u8])
+    assert trunc == [65533u32]
+    let supp: Vec<u32> = anydoc.shared.encoding.decode_whole(anydoc.shared.encoding.Encoding.Gbk, [144u8, 48u8, 129u8, 48u8])
+    assert supp == [65536u32]
 }

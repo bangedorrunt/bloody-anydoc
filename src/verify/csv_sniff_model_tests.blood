@@ -1,0 +1,94 @@
+namespace anydoc.verify.csv_sniff_model
+
+test "csv model: exhaustive exploration and conformance over real csv.parse" {
+    let model = CsvModel { bug: 0 }
+    let sp = verify.spec<CsvModel, CsvState, CsvAct>(model)
+    let found = sp.try_explore(.{ name: "csv_sniff_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "csv_sniff_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "csv model: planted doubled-quote bug is caught" {
+    let mutant = verify.spec<CsvModel, CsvState, CsvAct>(CsvModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "csv_model_mutant_escape" }).verdict
+    let verdict = verify.breaks("ignore-doubled-quote", proof, op: .Some("escaped-quote"), kind: .Some(verify.FailureKind.Custom("doubled-quote-ignored")))
+    verdict.assert_caught()
+}
+
+test "csv model: planted crlf bug is caught" {
+    let mutant = verify.spec<CsvModel, CsvState, CsvAct>(CsvModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "csv_model_mutant_crlf" }).verdict
+    let verdict = verify.breaks("crlf-two-records", proof, op: .Some("crlf-record"), kind: .Some(verify.FailureKind.Custom("crlf-split-record")))
+    verdict.assert_caught()
+}
+
+test "csv model: planted unclosed-quote bug is caught" {
+    let mutant = verify.spec<CsvModel, CsvState, CsvAct>(CsvModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "csv_model_mutant_unclosed" }).verdict
+    let verdict = verify.breaks("drop-unclosed", proof, op: .Some("unclosed-quote"), kind: .Some(verify.FailureKind.Custom("unclosed-row-dropped")))
+    verdict.assert_caught()
+}
+
+test "csv model: planted ragged-row bug is caught" {
+    let mutant = verify.spec<CsvModel, CsvState, CsvAct>(CsvModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "csv_model_mutant_ragged" }).verdict
+    let verdict = verify.breaks("truncate-ragged", proof, op: .Some("ragged-row"), kind: .Some(verify.FailureKind.Custom("ragged-row-truncated")))
+    verdict.assert_caught()
+}
+
+test "csv model: planted quoted-comma bug is caught" {
+    let mutant = verify.spec<CsvModel, CsvState, CsvAct>(CsvModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "csv_model_mutant_quoted" }).verdict
+    let verdict = verify.breaks("split-quoted", proof, op: .Some("quoted-comma"), kind: .Some(verify.FailureKind.Custom("quoted-field-split")))
+    verdict.assert_caught()
+}
+
+test "csv model: honest proof survives the mutation gate" {
+    let honest = verify.spec<CsvModel, CsvState, CsvAct>(CsvModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "csv_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "csv model: conformance catches a broken SUT that ignores doubled quotes" {
+    let sp = verify.spec<CsvModel, CsvState, CsvAct>(CsvModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "csv_model_sut_escape" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "csv_model_sut_escape" })
+    let verdict = verify.breaks("sut-ignore-escape", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "csv model: conformance catches a broken SUT that splits quoted fields" {
+    let sp = verify.spec<CsvModel, CsvState, CsvAct>(CsvModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "csv_model_sut_quoted" })
+    let broken = new_sut()
+    broken.bug = 5u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "csv_model_sut_quoted" })
+    let verdict = verify.breaks("sut-split-quoted", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "csv model: conformance catches a broken SUT that drops unclosed rows" {
+    let sp = verify.spec<CsvModel, CsvState, CsvAct>(CsvModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "csv_model_sut_unclosed" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "csv_model_sut_unclosed" })
+    let verdict = verify.breaks("sut-drop-unclosed", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

@@ -117,8 +117,9 @@ fn decode_single(bytes: [u8], table: [u32]) -> str {
     }
     if ascii {
         let parsed: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
-        if parsed is .Some(s) {
-            return s.clone()
+        match move parsed {
+            .Some(s) => return s,
+            .None => {},
         }
     }
     let out: str = ""

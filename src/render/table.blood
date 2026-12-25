@@ -218,7 +218,7 @@ fn cell_block_text(block: anydoc.model.Block, rc: anydoc.render.ctx.Ctx, mut par
             parts.push(s)
         }
     } else if block is .Math(tex) {
-        if !anydoc.shared.text.trim_unicode(tex).is_empty() {
+        if !anydoc.shared.text.trim_view_unicode(tex).is_empty() {
             let s: str = ""
             anydoc.render.inline.push_math_span(tex, anydoc.render.escape.InlineContext.TableCell, mut s)
             parts.push(s)

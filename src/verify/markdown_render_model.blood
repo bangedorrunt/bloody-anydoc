@@ -1,0 +1,517 @@
+namespace anydoc.verify.markdown_render_model
+
+// Abstract state of the Markdown renderer: duplicate heading anchor slugs,
+// code fence length, nested list depth, note numbering, and table rendering.
+// Bounded to 3 appended blocks.
+
+const MAX_STEPS: u8 = 3u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct MdState {
+    pub steps: u8
+    pub headings: u8
+    pub last_suffix: u8
+    pub fence_len: u8
+    pub list_depth: u8
+    pub notes: u8
+    pub tables: u8
+    pub anchor_ok: bool
+    pub fence_ok: bool
+    pub list_ok: bool
+    pub note_ok: bool
+    pub table_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum MdAct {
+    Heading
+    Code
+    CodePlain
+    List
+    ListNested
+    Note
+    Table
+}
+
+/// `bug` 0 honest; 1 reuses the first heading anchor; 2 uses a fence as long
+/// as the content's backtick run; 3 flattens nested lists; 4 drops the note
+/// definition; 5 drops the table.
+@derive(Copy)
+pub struct MdModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> MdState {
+    MdState {
+        steps: 0u8,
+        headings: 0u8,
+        last_suffix: 0u8,
+        fence_len: 0u8,
+        list_depth: 0u8,
+        notes: 0u8,
+        tables: 0u8,
+        anchor_ok: true,
+        fence_ok: true,
+        list_ok: true,
+        note_ok: true,
+        table_ok: true,
+    }
+}
+
+fn action_name(a: MdAct) -> str {
+    match a {
+        MdAct.Heading => "heading",
+        MdAct.Code => "code-fence",
+        MdAct.CodePlain => "code-plain",
+        MdAct.List => "list",
+        MdAct.ListNested => "list-nested",
+        MdAct.Note => "note",
+        MdAct.Table => "table",
+    }
+}
+
+impl verify.Named<MdAct> for MdModel {
+    fn action_name(_m: Self, a: MdAct) -> str { action_name(a) }
+}
+
+fn max_u8(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
+}
+
+fn model_step(m: MdModel, s: MdState, a: MdAct) -> Option<MdState> {
+    if s.steps >= MAX_STEPS {
+        return .None
+    }
+    match a {
+        MdAct.Heading => {
+            if m.bug == 1u8 {
+                .Some(MdState {
+                    steps: s.steps + 1u8,
+                    headings: s.headings + 1u8,
+                    last_suffix: 0u8,
+                    anchor_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(MdState {
+                    steps: s.steps + 1u8,
+                    headings: s.headings + 1u8,
+                    last_suffix: s.headings,
+                    ..s
+                })
+            }
+        },
+        MdAct.Code => {
+            if m.bug == 2u8 {
+                .Some(MdState {
+                    steps: s.steps + 1u8,
+                    fence_len: 3u8,
+                    fence_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(MdState {
+                    steps: s.steps + 1u8,
+                    fence_len: 4u8,
+                    ..s
+                })
+            }
+        },
+        MdAct.CodePlain => .Some(MdState {
+            steps: s.steps + 1u8,
+            fence_len: 3u8,
+            ..s
+        }),
+        MdAct.List => .Some(MdState {
+            steps: s.steps + 1u8,
+            list_depth: max_u8(s.list_depth, 1u8),
+            ..s
+        }),
+        MdAct.ListNested => {
+            if m.bug == 3u8 {
+                .Some(MdState {
+                    steps: s.steps + 1u8,
+                    list_depth: max_u8(s.list_depth, 1u8),
+                    list_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(MdState {
+                    steps: s.steps + 1u8,
+                    list_depth: max_u8(s.list_depth, 2u8),
+                    ..s
+                })
+            }
+        },
+        MdAct.Note => {
+            if m.bug == 4u8 {
+                .Some(MdState {
+                    steps: s.steps + 1u8,
+                    note_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(MdState {
+                    steps: s.steps + 1u8,
+                    notes: s.notes + 1u8,
+                    ..s
+                })
+            }
+        },
+        MdAct.Table => {
+            if m.bug == 5u8 {
+                .Some(MdState {
+                    steps: s.steps + 1u8,
+                    table_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(MdState {
+                    steps: s.steps + 1u8,
+                    tables: s.tables + 1u8,
+                    ..s
+                })
+            }
+        },
+    }
+}
+
+fn model_check(s: MdState, mut broken: Vec<verify.FailureId>) {
+    if !s.anchor_ok {
+        broken.push(verify.FailureId.invariant("anchor-dedupe", verify.FailureKind.Custom("duplicate-anchor")))
+    }
+    if !s.fence_ok {
+        broken.push(verify.FailureId.invariant("fence-length", verify.FailureKind.Custom("fence-too-short")))
+    }
+    if !s.list_ok {
+        broken.push(verify.FailureId.invariant("list-nesting", verify.FailureKind.Custom("list-flattened")))
+    }
+    if !s.note_ok {
+        broken.push(verify.FailureId.invariant("note-definition", verify.FailureKind.Custom("note-dropped")))
+    }
+    if !s.table_ok {
+        broken.push(verify.FailureId.invariant("table-render", verify.FailureKind.Custom("table-dropped")))
+    }
+}
+
+impl verify.Model<MdState, MdAct> for MdModel {
+    fn init(_m: Self, mut out: Vec<MdState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: MdState, mut out: Vec<MdAct>) {
+        if s.steps >= MAX_STEPS {
+            return
+        }
+        let cands: Vec<MdAct> = [
+            MdAct.Heading,
+            MdAct.Code,
+            MdAct.CodePlain,
+            MdAct.List,
+            MdAct.ListNested,
+            MdAct.Note,
+            MdAct.Table,
+        ]
+        for a in cands {
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: MdState, a: MdAct) -> Option<MdState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: MdState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real Markdown renderer on an accumulated Document
+// ---------------------------------------------------------------------------
+
+pub struct MdSut {
+    pub steps: u8,
+    pub blocks: Vec<anydoc.model.Block>,
+    pub notes: Vec<anydoc.model.Note>,
+    pub headings: u8,
+    pub note_seq: u8,
+    pub anchor_ok: bool,
+    pub fence_ok: bool,
+    pub list_ok: bool,
+    pub note_ok: bool,
+    pub table_ok: bool,
+    pub bug: u8,
+}
+
+pub fn new_sut() -> MdSut {
+    MdSut {
+        steps: 0u8,
+        blocks: [],
+        notes: [],
+        headings: 0u8,
+        note_seq: 0u8,
+        anchor_ok: true,
+        fence_ok: true,
+        list_ok: true,
+        note_ok: true,
+        table_ok: true,
+        bug: 0u8,
+    }
+}
+
+fn bullet_list(move items: Vec<anydoc.model.ListItem>) -> anydoc.model.List {
+    anydoc.model.List { marker: anydoc.model.MarkerKind.Bullet, start: 1u64, items }
+}
+
+fn item(move blocks: Vec<anydoc.model.Block>) -> anydoc.model.ListItem {
+    anydoc.model.ListItem { blocks, marker_label: .None }
+}
+
+fn cell(text: str) -> anydoc.model.Cell {
+    anydoc.model.Cell.from_inlines([anydoc.model.Inline.plain(text)])
+}
+
+fn table_2x2() -> anydoc.model.Table {
+    anydoc.model.Table.from_rows([
+        [cell("a"), cell("b")],
+        [cell("1"), cell("2")],
+    ], 1u64, anydoc.model.TableKind.Data)
+}
+
+fn append_action(mut sut: MdSut, a: MdAct) {
+    match a {
+        MdAct.Heading => {
+            let id: str = if sut.bug == 1u8 { "h0" } else { "h${sut.headings}" }
+            sut.blocks.push(anydoc.model.Block.Heading {
+                level: 1u8,
+                anchor: .Some(id.clone()),
+                content: [anydoc.model.Inline.plain("Same")],
+            })
+            sut.blocks.push(anydoc.model.Block.Paragraph([
+                anydoc.model.Inline.Link {
+                    content: [anydoc.model.Inline.plain("go")],
+                    target: anydoc.model.LinkTarget.Anchor(id),
+                },
+            ]))
+            sut.headings = sut.headings + 1u8
+        },
+        MdAct.Code => {
+            let text: str = if sut.bug == 2u8 { "x" } else { "```" }
+            sut.blocks.push(anydoc.model.Block.CodeBlock { lang: .None, text })
+        },
+        MdAct.CodePlain => sut.blocks.push(anydoc.model.Block.CodeBlock { lang: .None, text: "x" }),
+        MdAct.List => {
+            sut.blocks.push(anydoc.model.Block.List(bullet_list(move [
+                item(move [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("a")])]),
+            ])))
+        },
+        MdAct.ListNested => {
+            if sut.bug == 3u8 {
+                sut.blocks.push(anydoc.model.Block.List(bullet_list(move [
+                    item(move [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Outer")])]),
+                ])))
+            } else {
+                let inner: anydoc.model.List = bullet_list(move [
+                    item(move [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Inner")])]),
+                ])
+                sut.blocks.push(anydoc.model.Block.List(bullet_list(move [
+                    item(move [
+                        anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Outer")]),
+                        anydoc.model.Block.List(inner),
+                    ]),
+                ])))
+            }
+        },
+        MdAct.Note => {
+            let id: str = "n${sut.note_seq}"
+            sut.note_seq = sut.note_seq + 1u8
+            sut.blocks.push(anydoc.model.Block.Paragraph([anydoc.model.Inline.NoteRef(id.clone())]))
+            if sut.bug != 4u8 {
+                sut.notes.push(anydoc.model.Note {
+                    id,
+                    kind: anydoc.model.NoteKind.Footnote,
+                    blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("note text")])],
+                })
+            }
+        },
+        MdAct.Table => {
+            if sut.bug != 5u8 {
+                sut.blocks.push(anydoc.model.Block.Table(table_2x2()))
+            }
+        },
+    }
+}
+
+fn count_headings(md: str) -> u8 {
+    let n: u8 = 0u8
+    for line in md.lines() {
+        if line.starts_with("# ") {
+            n = n + 1u8
+        }
+    }
+    n
+}
+
+fn last_anchor_suffix(md: str) -> u8 {
+    let needle: str = "](#same"
+    let last: i64 = -1i64
+    let i: u64 = 0u64
+    while i + needle.len() <= md.len() {
+        let hit: bool = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if md.byte(i + j) != needle.byte(j) {
+                hit = false
+                break
+            }
+            j = j + 1u64
+        }
+        if hit {
+            last = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last < 0i64 {
+        return 0u8
+    }
+    let after: u64 = last.to_u64() + needle.len()
+    if after >= md.len() {
+        return 0u8
+    }
+    let c: u8 = md.byte(after)
+    if c == 41u8 {
+        return 0u8
+    }
+    if c != 45u8 {
+        return 0u8
+    }
+    let n: u8 = 0u8
+    let k: u64 = after + 1u64
+    while k < md.len() {
+        let b: u8 = md.byte(k)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        n = n * 10u8 + (b - 48u8)
+        k = k + 1u64
+    }
+    n
+}
+
+fn fence_length(md: str) -> u8 {
+    let len: u8 = 0u8
+    for line in md.lines() {
+        if line.starts_with("```") {
+            let n: u8 = 0u8
+            let i: u64 = 0u64
+            while i < line.len() && line.byte(i) == 96u8 {
+                n = n + 1u8
+                i = i + 1u64
+            }
+            len = n
+        }
+    }
+    len
+}
+
+fn max_list_depth(md: str) -> u8 {
+    let depth: u8 = 0u8
+    for line in md.lines() {
+        let spaces: u64 = 0u64
+        while spaces < line.len() && line.byte(spaces) == 32u8 {
+            spaces = spaces + 1u64
+        }
+        if spaces + 2u64 <= line.len() && line.byte(spaces) == 45u8 && line.byte(spaces + 1u64) == 32u8 {
+            let d: u8 = (spaces / 2u64).to_u8() + 1u8
+            if d > depth {
+                depth = d
+            }
+        }
+    }
+    depth
+}
+
+fn count_note_defs(md: str) -> u8 {
+    let n: u8 = 0u8
+    for line in md.lines() {
+        if line.starts_with("[^") && line.contains("]: ") {
+            n = n + 1u8
+        }
+    }
+    n
+}
+
+fn count_tables(md: str) -> u8 {
+    let n: u8 = 0u8
+    for line in md.lines() {
+        if line.starts_with("| ---") {
+            n = n + 1u8
+        }
+    }
+    n
+}
+
+impl verify.Sut<MdState, MdAct> for MdSut {
+    fn reset(mut sut: Self) {
+        sut.steps = 0u8
+        sut.blocks = []
+        sut.notes = []
+        sut.headings = 0u8
+        sut.note_seq = 0u8
+        sut.anchor_ok = true
+        sut.fence_ok = true
+        sut.list_ok = true
+        sut.note_ok = true
+        sut.table_ok = true
+    }
+
+    fn apply(mut sut: Self, a: MdAct) fails { verify.Refused } {
+        if sut.steps >= MAX_STEPS {
+            fail verify.Refused {}
+        }
+        sut.steps = sut.steps + 1u8
+        append_action(mut sut, a)
+        if a == MdAct.Heading && sut.bug == 1u8 {
+            sut.anchor_ok = false
+        }
+        if a == MdAct.Code && sut.bug == 2u8 {
+            sut.fence_ok = false
+        }
+        if a == MdAct.ListNested && sut.bug == 3u8 {
+            sut.list_ok = false
+        }
+        if a == MdAct.Note && sut.bug == 4u8 {
+            sut.note_ok = false
+        }
+        if a == MdAct.Table && sut.bug == 5u8 {
+            sut.table_ok = false
+        }
+    }
+
+    fn observe(sut: Self) -> MdState {
+        let doc: anydoc.model.Document = anydoc.model.Document {
+            blocks: sut.blocks.clone(),
+            notes: sut.notes.clone(),
+            assets: [],
+        }
+        let md: str = anydoc.render.markdown.document_to_markdown(doc)
+        MdState {
+            steps: sut.steps,
+            headings: count_headings(md),
+            last_suffix: last_anchor_suffix(md),
+            fence_len: fence_length(md),
+            list_depth: max_list_depth(md),
+            notes: count_note_defs(md),
+            tables: count_tables(md),
+            anchor_ok: sut.anchor_ok,
+            fence_ok: sut.fence_ok,
+            list_ok: sut.list_ok,
+            note_ok: sut.note_ok,
+            table_ok: sut.table_ok,
+        }
+    }
+}

@@ -1,0 +1,94 @@
+namespace anydoc.verify.doc_piece_model
+
+test "doc piece model: exhaustive exploration and conformance over real doc.parse" {
+    let model = DocModel { bug: 0 }
+    let sp = verify.spec<DocModel, DocState, DocAct>(model)
+    let found = sp.try_explore(.{ name: "doc_piece_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "doc_piece_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "doc piece model: planted compressed-fc bug is caught" {
+    let mutant = verify.spec<DocModel, DocState, DocAct>(DocModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "doc_model_mutant_compressed" }).verdict
+    let verdict = verify.breaks("unhalved-fc", proof, op: .Some("compressed"), kind: .Some(verify.FailureKind.Custom("compressed-fc-unhalved")))
+    verdict.assert_caught()
+}
+
+test "doc piece model: planted wide-compressed bug is caught" {
+    let mutant = verify.spec<DocModel, DocState, DocAct>(DocModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "doc_model_mutant_wide" }).verdict
+    let verdict = verify.breaks("wide-compressed", proof, op: .Some("wide"), kind: .Some(verify.FailureKind.Custom("wide-marked-compressed")))
+    verdict.assert_caught()
+}
+
+test "doc piece model: planted surrogate-split bug is caught" {
+    let mutant = verify.spec<DocModel, DocState, DocAct>(DocModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "doc_model_mutant_surrogate" }).verdict
+    let verdict = verify.breaks("split-surrogate", proof, op: .Some("surrogate"), kind: .Some(verify.FailureKind.Custom("surrogate-split")))
+    verdict.assert_caught()
+}
+
+test "doc piece model: planted prc-ignored bug is caught" {
+    let mutant = verify.spec<DocModel, DocState, DocAct>(DocModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "doc_model_mutant_prc" }).verdict
+    let verdict = verify.breaks("ignore-prc", proof, op: .Some("prc"), kind: .Some(verify.FailureKind.Custom("prc-ignored")))
+    verdict.assert_caught()
+}
+
+test "doc piece model: planted prm0-ignored bug is caught" {
+    let mutant = verify.spec<DocModel, DocState, DocAct>(DocModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "doc_model_mutant_prm0" }).verdict
+    let verdict = verify.breaks("ignore-prm0", proof, op: .Some("prm0"), kind: .Some(verify.FailureKind.Custom("prm0-ignored")))
+    verdict.assert_caught()
+}
+
+test "doc piece model: honest proof survives the mutation gate" {
+    let honest = verify.spec<DocModel, DocState, DocAct>(DocModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "doc_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "doc piece model: conformance catches a broken SUT that leaves compressed FC unhalved" {
+    let sp = verify.spec<DocModel, DocState, DocAct>(DocModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "doc_model_sut_compressed" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "doc_model_sut_compressed" })
+    let verdict = verify.breaks("sut-unhalved-fc", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "doc piece model: conformance catches a broken SUT that splits surrogates" {
+    let sp = verify.spec<DocModel, DocState, DocAct>(DocModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "doc_model_sut_surrogate" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "doc_model_sut_surrogate" })
+    let verdict = verify.breaks("sut-split-surrogate", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "doc piece model: conformance catches a broken SUT that ignores Prm0" {
+    let sp = verify.spec<DocModel, DocState, DocAct>(DocModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "doc_model_sut_prm0" })
+    let broken = new_sut()
+    broken.bug = 5u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "doc_model_sut_prm0" })
+    let verdict = verify.breaks("sut-ignore-prm0", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

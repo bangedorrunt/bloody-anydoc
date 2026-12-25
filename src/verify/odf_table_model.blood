@@ -1,0 +1,534 @@
+namespace anydoc.verify.odf_table_model
+
+// Abstract state of ODF spreadsheet table expansion: repeated rows and
+// columns, covered cells, column spans, and buffered empty-row gaps.
+// Bounded to 3 appended rows.
+
+const MAX_STEPS: u8 = 3u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct OdfState {
+    pub steps: u8
+    pub rows: u8
+    pub cols: u8
+    pub origins: u8
+    pub covered: u8
+    pub spans: u8
+    pub pending: u8
+    pub last_code: u8
+    pub row_ok: bool
+    pub col_ok: bool
+    pub covered_ok: bool
+    pub span_ok: bool
+    pub gap_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum OdfAct {
+    Row1
+    RowRepeat
+    ColRepeat
+    Covered
+    Span
+    EmptyRow
+}
+
+/// `bug` 0 honest; 1 ignores number-rows-repeated; 2 ignores
+/// number-columns-repeated; 3 counts a covered cell as an origin; 4 ignores
+/// number-columns-spanned; 5 drops buffered empty-row gaps.
+@derive(Copy)
+pub struct OdfModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> OdfState {
+    OdfState {
+        steps: 0u8,
+        rows: 0u8,
+        cols: 0u8,
+        origins: 0u8,
+        covered: 0u8,
+        spans: 0u8,
+        pending: 0u8,
+        last_code: 0u8,
+        row_ok: true,
+        col_ok: true,
+        covered_ok: true,
+        span_ok: true,
+        gap_ok: true,
+    }
+}
+
+fn action_name(a: OdfAct) -> str {
+    match a {
+        OdfAct.Row1 => "row-1",
+        OdfAct.RowRepeat => "row-repeat",
+        OdfAct.ColRepeat => "col-repeat",
+        OdfAct.Covered => "covered-cell",
+        OdfAct.Span => "col-span",
+        OdfAct.EmptyRow => "empty-row",
+    }
+}
+
+impl verify.Named<OdfAct> for OdfModel {
+    fn action_name(_m: Self, a: OdfAct) -> str { action_name(a) }
+}
+
+fn max_u8(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
+}
+
+fn materialized_rows(m: OdfModel, s: OdfState) -> (u8, bool) {
+    if s.pending == 0u8 {
+        return (s.rows, s.gap_ok)
+    }
+    if m.bug == 5u8 {
+        return (s.rows, false)
+    }
+    (s.rows + s.pending, s.gap_ok)
+}
+
+fn model_step(m: OdfModel, s: OdfState, a: OdfAct) -> Option<OdfState> {
+    if s.steps >= MAX_STEPS {
+        return .None
+    }
+    if a == OdfAct.EmptyRow {
+        return .Some(OdfState {
+            steps: s.steps + 1u8,
+            pending: s.pending + 1u8,
+            ..s
+        })
+    }
+    let (base_rows, gap_ok) = materialized_rows(m, s)
+    match a {
+        OdfAct.Row1 => .Some(OdfState {
+            steps: s.steps + 1u8,
+            rows: base_rows + 1u8,
+            cols: max_u8(s.cols, 2u8),
+            origins: s.origins + 2u8,
+            pending: 0u8,
+            last_code: 2u8,
+            gap_ok,
+            ..s
+        }),
+        OdfAct.RowRepeat => {
+            if m.bug == 1u8 {
+                .Some(OdfState {
+                    steps: s.steps + 1u8,
+                    rows: base_rows + 1u8,
+                    cols: max_u8(s.cols, 2u8),
+                    origins: s.origins + 2u8,
+                    pending: 0u8,
+                    last_code: 4u8,
+                    row_ok: false,
+                    gap_ok,
+                    ..s
+                })
+            } else {
+                .Some(OdfState {
+                    steps: s.steps + 1u8,
+                    rows: base_rows + 2u8,
+                    cols: max_u8(s.cols, 2u8),
+                    origins: s.origins + 4u8,
+                    pending: 0u8,
+                    last_code: 4u8,
+                    gap_ok,
+                    ..s
+                })
+            }
+        },
+        OdfAct.ColRepeat => {
+            if m.bug == 2u8 {
+                .Some(OdfState {
+                    steps: s.steps + 1u8,
+                    rows: base_rows + 1u8,
+                    cols: max_u8(s.cols, 2u8),
+                    origins: s.origins + 2u8,
+                    pending: 0u8,
+                    last_code: 25u8,
+                    col_ok: false,
+                    gap_ok,
+                    ..s
+                })
+            } else {
+                .Some(OdfState {
+                    steps: s.steps + 1u8,
+                    rows: base_rows + 1u8,
+                    cols: max_u8(s.cols, 3u8),
+                    origins: s.origins + 3u8,
+                    pending: 0u8,
+                    last_code: 25u8,
+                    gap_ok,
+                    ..s
+                })
+            }
+        },
+        OdfAct.Covered => {
+            if m.bug == 3u8 {
+                .Some(OdfState {
+                    steps: s.steps + 1u8,
+                    rows: base_rows + 1u8,
+                    cols: max_u8(s.cols, 1u8),
+                    origins: s.origins + 1u8,
+                    pending: 0u8,
+                    last_code: 26u8,
+                    covered_ok: false,
+                    gap_ok,
+                    ..s
+                })
+            } else {
+                .Some(OdfState {
+                    steps: s.steps + 1u8,
+                    rows: base_rows + 1u8,
+                    cols: max_u8(s.cols, 2u8),
+                    origins: s.origins + 2u8,
+                    pending: 0u8,
+                    last_code: 26u8,
+                    gap_ok,
+                    ..s
+                })
+            }
+        },
+        OdfAct.Span => {
+            if m.bug == 4u8 {
+                .Some(OdfState {
+                    steps: s.steps + 1u8,
+                    rows: base_rows + 1u8,
+                    cols: max_u8(s.cols, 2u8),
+                    origins: s.origins + 2u8,
+                    pending: 0u8,
+                    last_code: 19u8,
+                    span_ok: false,
+                    gap_ok,
+                    ..s
+                })
+            } else {
+                .Some(OdfState {
+                    steps: s.steps + 1u8,
+                    rows: base_rows + 1u8,
+                    cols: max_u8(s.cols, 2u8),
+                    origins: s.origins + 1u8,
+                    covered: s.covered + 1u8,
+                    spans: s.spans + 1u8,
+                    pending: 0u8,
+                    last_code: 19u8,
+                    gap_ok,
+                    ..s
+                })
+            }
+        },
+        OdfAct.EmptyRow => .None,
+    }
+}
+
+fn model_check(s: OdfState, mut broken: Vec<verify.FailureId>) {
+    if !s.row_ok {
+        broken.push(verify.FailureId.invariant("row-repeat", verify.FailureKind.Custom("row-repeat-ignored")))
+    }
+    if !s.col_ok {
+        broken.push(verify.FailureId.invariant("col-repeat", verify.FailureKind.Custom("col-repeat-ignored")))
+    }
+    if !s.covered_ok {
+        broken.push(verify.FailureId.invariant("covered-cell", verify.FailureKind.Custom("covered-cell-dropped")))
+    }
+    if !s.span_ok {
+        broken.push(verify.FailureId.invariant("col-span", verify.FailureKind.Custom("span-ignored")))
+    }
+    if !s.gap_ok {
+        broken.push(verify.FailureId.invariant("empty-gap", verify.FailureKind.Custom("gap-dropped")))
+    }
+}
+
+impl verify.Model<OdfState, OdfAct> for OdfModel {
+    fn init(_m: Self, mut out: Vec<OdfState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: OdfState, mut out: Vec<OdfAct>) {
+        if s.steps >= MAX_STEPS {
+            return
+        }
+        let cands: Vec<OdfAct> = [
+            OdfAct.Row1,
+            OdfAct.RowRepeat,
+            OdfAct.ColRepeat,
+            OdfAct.Covered,
+            OdfAct.Span,
+            OdfAct.EmptyRow,
+        ]
+        for a in cands {
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: OdfState, a: OdfAct) -> Option<OdfState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: OdfState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real ODF parser on a synthetic ODS package
+// ---------------------------------------------------------------------------
+
+pub struct OdfSut {
+    pub steps: u8,
+    pub pending: u8,
+    pub rows_xml: str,
+    pub row_ok: bool,
+    pub col_ok: bool,
+    pub covered_ok: bool,
+    pub span_ok: bool,
+    pub gap_ok: bool,
+    pub bug: u8,
+}
+
+pub fn new_sut() -> OdfSut {
+    OdfSut {
+        steps: 0u8,
+        pending: 0u8,
+        rows_xml: "",
+        row_ok: true,
+        col_ok: true,
+        covered_ok: true,
+        span_ok: true,
+        gap_ok: true,
+        bug: 0u8,
+    }
+}
+
+fn cell_xml(text: str) -> str {
+    "<table:table-cell office:value-type=\"string\"><text:p>${text}</text:p></table:table-cell>"
+}
+
+fn append_action(mut sut: OdfSut, a: OdfAct) {
+    match a {
+        OdfAct.Row1 => {
+            sut.rows_xml.push("<table:table-row>")
+            sut.rows_xml.push(cell_xml("A"))
+            sut.rows_xml.push(cell_xml("B"))
+            sut.rows_xml.push("</table:table-row>")
+        },
+        OdfAct.RowRepeat => {
+            if sut.bug == 1u8 {
+                sut.rows_xml.push("<table:table-row>")
+            } else {
+                sut.rows_xml.push("<table:table-row table:number-rows-repeated=\"2\">")
+            }
+            sut.rows_xml.push(cell_xml("C"))
+            sut.rows_xml.push(cell_xml("D"))
+            sut.rows_xml.push("</table:table-row>")
+        },
+        OdfAct.ColRepeat => {
+            sut.rows_xml.push("<table:table-row>")
+            if sut.bug == 2u8 {
+                sut.rows_xml.push(cell_xml("X"))
+            } else {
+                sut.rows_xml.push("<table:table-cell table:number-columns-repeated=\"2\" office:value-type=\"string\"><text:p>X</text:p></table:table-cell>")
+            }
+            sut.rows_xml.push(cell_xml("Y"))
+            sut.rows_xml.push("</table:table-row>")
+        },
+        OdfAct.Covered => {
+            sut.rows_xml.push("<table:table-row>")
+            if sut.bug != 3u8 {
+                sut.rows_xml.push("<table:covered-table-cell/>")
+            }
+            sut.rows_xml.push(cell_xml("Z"))
+            sut.rows_xml.push("</table:table-row>")
+        },
+        OdfAct.Span => {
+            sut.rows_xml.push("<table:table-row>")
+            if sut.bug == 4u8 {
+                sut.rows_xml.push(cell_xml("S"))
+            } else {
+                sut.rows_xml.push("<table:table-cell table:number-columns-spanned=\"2\" office:value-type=\"string\"><text:p>S</text:p></table:table-cell>")
+            }
+            sut.rows_xml.push("<table:covered-table-cell/>")
+            sut.rows_xml.push("</table:table-row>")
+        },
+        OdfAct.EmptyRow => {
+            if sut.bug != 5u8 {
+                sut.rows_xml.push("<table:table-row/>")
+            }
+        },
+    }
+}
+
+fn build_ods(rows_xml: str) -> Vec<u8> {
+    let content: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\"><office:body><office:spreadsheet><table:table table:name=\"S\">${rows_xml}</table:table></office:spreadsheet></office:body></office:document-content>"
+    let za: zip.Archive = zip.Archive.new()
+    let ok: bool = try {
+        za.put("mimetype", std.bytes.of_str("application/vnd.oasis.opendocument.spreadsheet").view_of(), zip.Method.Stored)?
+        za.put("content.xml", std.bytes.of_str(content).view_of(), zip.Method.Stored)?
+        true
+    } catch {
+        zip.Error.Truncated => false,
+        zip.Error.Malformed => false,
+        zip.Error.InvalidName { .. } => false,
+        zip.Error.DuplicateEntry => false,
+        zip.Error.Overlap => false,
+        zip.Error.Unsupported { .. } => false,
+        zip.Error.TooManyEntries { .. } => false,
+        zip.Error.ArchiveTooLarge { .. } => false,
+        zip.Error.EntryTooLarge { .. } => false,
+        zip.Error.AggregateTooLarge { .. } => false,
+        zip.Error.InflatedTooLarge { .. } => false,
+        zip.Error.SizeMismatch => false,
+        zip.Error.CrcMismatch => false,
+        zip.Error.Missing => false,
+    }
+    if !ok {
+        return []
+    }
+    za.to_bytes()
+}
+
+fn cell_code(text: str) -> u8 {
+    if text == "A" {
+        1u8
+    } else if text == "B" {
+        2u8
+    } else if text == "C" {
+        3u8
+    } else if text == "D" {
+        4u8
+    } else if text == "X" {
+        24u8
+    } else if text == "Y" {
+        25u8
+    } else if text == "Z" {
+        26u8
+    } else if text == "S" {
+        19u8
+    } else {
+        0u8
+    }
+}
+
+fn observe_grid(rows_xml: str) -> (u8, u8, u8, u8, u8, u8) {
+    let bytes: Vec<u8> = build_ods(rows_xml)
+    let doc_res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.formats.odf.parse(bytes)
+    let doc: anydoc.model.Document = match doc_res {
+        .Ok(d) => d,
+        .Err(_) => return (0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+    }
+    let table_opt: Option<anydoc.model.Table> = .None
+    for b in move doc.blocks {
+        if b is .Table(t) {
+            table_opt = .Some(t)
+            break
+        }
+    }
+    let table: anydoc.model.Table = match table_opt {
+        .Some(t) => t,
+        .None => return (0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+    }
+    let rows: u8 = table.grid.len().to_u8()
+    let cols: u8 = 0u8
+    let origins: u8 = 0u8
+    let covered: u8 = 0u8
+    let spans: u8 = 0u8
+    let last_code: u8 = 0u8
+    let r: u64 = 0u64
+    while r < table.grid.len() {
+        let row: Vec<anydoc.model.CellSlot> = table.grid[r].clone()
+        let w: u8 = row.len().to_u8()
+        if w > cols {
+            cols = w
+        }
+        let c: u64 = 0u64
+        while c < row.len() {
+            match row[c] {
+                anydoc.model.CellSlot.Origin(cell) => {
+                    origins = origins + 1u8
+                    if cell.col_span > 1u32 {
+                        spans = spans + 1u8
+                    }
+                    let text: str = ""
+                    for blk in cell.blocks {
+                        if blk is .Paragraph(inlines) {
+                            text.push(anydoc.model.inlines_to_plain_text(inlines))
+                        }
+                    }
+                    let code: u8 = cell_code(text)
+                    if code != 0u8 {
+                        last_code = code
+                    }
+                },
+                anydoc.model.CellSlot.Covered { .. } => {
+                    covered = covered + 1u8
+                },
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    (rows, cols, origins, covered, spans, last_code)
+}
+
+impl verify.Sut<OdfState, OdfAct> for OdfSut {
+    fn reset(mut sut: Self) {
+        sut.steps = 0u8
+        sut.pending = 0u8
+        sut.rows_xml = ""
+        sut.row_ok = true
+        sut.col_ok = true
+        sut.covered_ok = true
+        sut.span_ok = true
+        sut.gap_ok = true
+    }
+
+    fn apply(mut sut: Self, a: OdfAct) fails { verify.Refused } {
+        if sut.steps >= MAX_STEPS {
+            fail verify.Refused {}
+        }
+        sut.steps = sut.steps + 1u8
+        if a == OdfAct.EmptyRow {
+            sut.pending = sut.pending + 1u8
+        } else {
+            sut.pending = 0u8
+        }
+        append_action(mut sut, a)
+        if a == OdfAct.RowRepeat && sut.bug == 1u8 {
+            sut.row_ok = false
+        }
+        if a == OdfAct.ColRepeat && sut.bug == 2u8 {
+            sut.col_ok = false
+        }
+        if a == OdfAct.Covered && sut.bug == 3u8 {
+            sut.covered_ok = false
+        }
+        if a == OdfAct.Span && sut.bug == 4u8 {
+            sut.span_ok = false
+        }
+        if a == OdfAct.EmptyRow && sut.bug == 5u8 {
+            sut.gap_ok = false
+        }
+    }
+
+    fn observe(sut: Self) -> OdfState {
+        let (rows, cols, origins, covered, spans, last_code) = observe_grid(sut.rows_xml)
+        OdfState {
+            steps: sut.steps,
+            rows,
+            cols,
+            origins,
+            covered,
+            spans,
+            pending: sut.pending,
+            last_code,
+            row_ok: sut.row_ok,
+            col_ok: sut.col_ok,
+            covered_ok: sut.covered_ok,
+            span_ok: sut.span_ok,
+            gap_ok: sut.gap_ok,
+        }
+    }
+}

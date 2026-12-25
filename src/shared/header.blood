@@ -101,28 +101,32 @@ pub fn resolve_header_rows(table: anydoc.model.Table, declared: u64) -> u64 {
             c2 = c2 + 1u64
             continue
         }
-        match dominant_kind(values) {
+        let typed: bool = match dominant_kind(values) {
             .Some(kind) => {
                 if kind != Kind.Text {
                     match classify(label) {
                         .Some(Kind.Text) => header_votes = header_votes + 1u64,
                         _ => data_votes = data_votes + 1u64,
                     }
+                    true
                 } else {
-                    let fl: str = fold(label)
-                    let repeated: bool = false
-                    for v in values {
-                        if fold(v) == fl {
-                            repeated = true
-                            break
-                        }
-                    }
-                    if repeated {
-                        repeat_votes = repeat_votes + 1u64
-                    }
+                    false
                 }
             },
-            .None => {},
+            .None => false,
+        }
+        if !typed {
+            let fl: str = fold(label)
+            let repeated: bool = false
+            for v in values {
+                if fold(v) == fl {
+                    repeated = true
+                    break
+                }
+            }
+            if repeated {
+                repeat_votes = repeat_votes + 1u64
+            }
         }
         c2 = c2 + 1u64
     }
@@ -147,7 +151,7 @@ pub fn resolve_header_rows(table: anydoc.model.Table, declared: u64) -> u64 {
 fn content_width(row: Vec<str>) -> u64 {
     let i: u64 = row.len()
     while i > 0u64 {
-        if !anydoc.shared.text.trim_unicode(row[i - 1u64]).is_empty() {
+        if !anydoc.shared.text.trim_view_unicode(row[i - 1u64]).is_empty() {
             return i
         }
         i = i - 1u64

@@ -97,7 +97,7 @@ fn walk_elem(dom: anydoc.package.xml.Dom, id: u64, mut tex: anydoc.shared.math.t
         "mo" => operator(dom, id, mut tex),
         "mtext" => {
             let text: str = dom.text(id)
-            if !anydoc.shared.text.trim_unicode(text).is_empty() {
+            if !anydoc.shared.text.trim_view_unicode(text).is_empty() {
                 tex.push_text_mode(trim_crlf(text))
             }
         },

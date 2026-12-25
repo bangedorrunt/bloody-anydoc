@@ -1,0 +1,152 @@
+namespace anydoc.malformed_property_tests
+
+// Property tests for malformed inputs: every parser must return a typed
+// result (Ok or ConvertError) on arbitrary bytes, never panic, trap, or hang.
+
+fn random_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.uint_span(0u64, max_len)
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.uint_span(0u64, 255u64).to_u8())
+        i = i + 1u64
+    }
+    out
+}
+
+fn prefixed(prefix: [u8], mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in prefix {
+        out.push(b)
+    }
+    for b in random_bytes(mut t, max_len) {
+        out.push(b)
+    }
+    out
+}
+
+test "property: xml parser never panics on arbitrary bytes" {
+    verify.property(seed: 901, trials: 250) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 48u64)
+        let _ = anydoc.package.xml.parse_xml(raw)
+        let tagged: Vec<u8> = prefixed(std.bytes.of_str("<r a=\"1\">"), mut t, 32u64)
+        let _ = anydoc.package.xml.parse_xml(tagged)
+        true
+    }
+}
+
+test "property: zip package open never panics on arbitrary bytes" {
+    verify.property(seed: 902, trials: 250) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.package.archive.Package.open(raw)
+        let local: Vec<u8> = prefixed([80u8, 75u8, 3u8, 4u8], mut t, 48u64)
+        let _ = anydoc.package.archive.Package.open(local)
+        true
+    }
+}
+
+test "property: cfb reader never panics on arbitrary bytes" {
+    verify.property(seed: 903, trials: 250) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.shared.binary.CompoundFile.open(move raw)
+        let ole: Vec<u8> = prefixed([208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8], mut t, 64u64)
+        let _ = anydoc.shared.binary.CompoundFile.open(move ole)
+        true
+    }
+}
+
+test "property: csv parser never panics on arbitrary bytes" {
+    verify.property(seed: 904, trials: 250) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.formats.csv.parse(raw)
+        let quoted: Vec<u8> = prefixed(std.bytes.of_str("a,b\n\"x"), mut t, 32u64)
+        let _ = anydoc.formats.csv.parse(quoted)
+        true
+    }
+}
+
+test "property: rtf parser never panics on arbitrary bytes" {
+    verify.property(seed: 905, trials: 250) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.formats.rtf.parse(raw)
+        let rtf: Vec<u8> = prefixed(std.bytes.of_str("{\\rtf1\\ansi "), mut t, 48u64)
+        let _ = anydoc.formats.rtf.parse(rtf)
+        true
+    }
+}
+
+test "property: epub parser never panics on arbitrary bytes" {
+    verify.property(seed: 906, trials: 200) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.formats.epub.parse(raw)
+        let zipped: Vec<u8> = prefixed([80u8, 75u8, 3u8, 4u8], mut t, 48u64)
+        let _ = anydoc.formats.epub.parse(zipped)
+        true
+    }
+}
+
+test "property: odf parser never panics on arbitrary bytes" {
+    verify.property(seed: 907, trials: 200) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.formats.odf.parse(raw)
+        let zipped: Vec<u8> = prefixed([80u8, 75u8, 3u8, 4u8], mut t, 48u64)
+        let _ = anydoc.formats.odf.parse(zipped)
+        true
+    }
+}
+
+test "property: docx parser never panics on arbitrary bytes" {
+    verify.property(seed: 908, trials: 200) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.formats.docx.parse(raw)
+        let zipped: Vec<u8> = prefixed([80u8, 75u8, 3u8, 4u8], mut t, 48u64)
+        let _ = anydoc.formats.docx.parse(zipped)
+        true
+    }
+}
+
+test "property: pptx parser never panics on arbitrary bytes" {
+    verify.property(seed: 909, trials: 200) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.formats.pptx.parse(raw)
+        let zipped: Vec<u8> = prefixed([80u8, 75u8, 3u8, 4u8], mut t, 48u64)
+        let _ = anydoc.formats.pptx.parse(zipped)
+        true
+    }
+}
+
+test "property: sheet parser never panics on arbitrary bytes" {
+    verify.property(seed: 910, trials: 200) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.formats.sheet.parse(raw)
+        let zipped: Vec<u8> = prefixed([80u8, 75u8, 3u8, 4u8], mut t, 48u64)
+        let _ = anydoc.formats.sheet.parse(zipped)
+        let ole: Vec<u8> = prefixed([208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8], mut t, 64u64)
+        let _ = anydoc.formats.sheet.parse(ole)
+        true
+    }
+}
+
+test "property: legacy doc and ppt parsers never panic on arbitrary bytes" {
+    verify.property(seed: 911, trials: 200) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.formats.doc.parse(raw)
+        let raw2: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.formats.ppt.parse(raw2)
+        let ole: Vec<u8> = prefixed([208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8], mut t, 64u64)
+        let _ = anydoc.formats.doc.parse(ole)
+        let ole2: Vec<u8> = prefixed([208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8], mut t, 64u64)
+        let _ = anydoc.formats.ppt.parse(ole2)
+        true
+    }
+}
+
+test "property: pdf seam never panics on arbitrary bytes" {
+    verify.property(seed: 912, trials: 60) { mut t =>
+        let raw: Vec<u8> = random_bytes(mut t, 64u64)
+        let _ = anydoc.to_markdown_bytes(move raw, .Some(anydoc.Format.Pdf))
+        let pdf: Vec<u8> = prefixed(std.bytes.of_str("%PDF-1.7\n"), mut t, 48u64)
+        let _ = anydoc.to_markdown_bytes(move pdf, .Some(anydoc.Format.Pdf))
+        true
+    }
+}

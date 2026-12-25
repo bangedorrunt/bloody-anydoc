@@ -1,0 +1,472 @@
+namespace anydoc.verify.csv_sniff_model
+
+// Abstract state of CSV record parsing over a fixed comma-delimited header:
+// quoted fields with embedded commas, doubled-quote escapes, CRLF row ends,
+// ragged rows, and an unclosed quote at EOF. Bounded to 3 appended rows.
+
+const MAX_STEPS: u8 = 3u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct CsvState {
+    pub steps: u8
+    pub rows: u8
+    pub cols: u8
+    pub last_cells: u8
+    pub last_code: u8
+    pub has_comma: bool
+    pub has_quote: bool
+    pub stopped: bool
+    pub quote_ok: bool
+    pub escape_ok: bool
+    pub crlf_ok: bool
+    pub ragged_ok: bool
+    pub unclosed_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CsvAct {
+    Row12
+    Row3
+    Quoted
+    Escaped
+    Crlf
+    Unclosed
+}
+
+/// `bug` 0 honest; 1 ignores doubled-quote escapes; 2 treats CRLF as two
+/// records; 3 drops an unclosed quoted row; 4 truncates a ragged row to the
+/// header width; 5 splits a quoted field on its embedded comma.
+@derive(Copy)
+pub struct CsvModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> CsvState {
+    CsvState {
+        steps: 0u8,
+        rows: 1u8,
+        cols: 2u8,
+        last_cells: 2u8,
+        last_code: 0u8,
+        has_comma: false,
+        has_quote: false,
+        stopped: false,
+        quote_ok: true,
+        escape_ok: true,
+        crlf_ok: true,
+        ragged_ok: true,
+        unclosed_ok: true,
+    }
+}
+
+fn action_name(a: CsvAct) -> str {
+    match a {
+        CsvAct.Row12 => "row-1-2",
+        CsvAct.Row3 => "row-3-cols",
+        CsvAct.Quoted => "quoted-comma",
+        CsvAct.Escaped => "escaped-quote",
+        CsvAct.Crlf => "crlf-row",
+        CsvAct.Unclosed => "unclosed-quote",
+    }
+}
+
+impl verify.Named<CsvAct> for CsvModel {
+    fn action_name(_m: Self, a: CsvAct) -> str { action_name(a) }
+}
+
+fn max_u8(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
+}
+
+fn model_step(m: CsvModel, s: CsvState, a: CsvAct) -> Option<CsvState> {
+    if s.steps >= MAX_STEPS || s.stopped {
+        return .None
+    }
+    match a {
+        CsvAct.Row12 => .Some(CsvState {
+            steps: s.steps + 1u8,
+            rows: s.rows + 1u8,
+            cols: max_u8(s.cols, 2u8),
+            last_cells: 2u8,
+            last_code: 2u8,
+            ..s
+        }),
+        CsvAct.Row3 => {
+            if m.bug == 4u8 {
+                .Some(CsvState {
+                    steps: s.steps + 1u8,
+                    rows: s.rows + 1u8,
+                    last_cells: 2u8,
+                    last_code: 4u8,
+                    ragged_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(CsvState {
+                    steps: s.steps + 1u8,
+                    rows: s.rows + 1u8,
+                    cols: max_u8(s.cols, 3u8),
+                    last_cells: 3u8,
+                    last_code: 5u8,
+                    ..s
+                })
+            }
+        },
+        CsvAct.Quoted => {
+            if m.bug == 5u8 {
+                .Some(CsvState {
+                    steps: s.steps + 1u8,
+                    rows: s.rows + 1u8,
+                    cols: max_u8(s.cols, 3u8),
+                    last_cells: 3u8,
+                    last_code: 26u8,
+                    has_comma: false,
+                    quote_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(CsvState {
+                    steps: s.steps + 1u8,
+                    rows: s.rows + 1u8,
+                    cols: max_u8(s.cols, 2u8),
+                    last_cells: 2u8,
+                    last_code: 26u8,
+                    has_comma: true,
+                    ..s
+                })
+            }
+        },
+        CsvAct.Escaped => {
+            if m.bug == 1u8 {
+                .Some(CsvState {
+                    steps: s.steps + 1u8,
+                    rows: s.rows + 1u8,
+                    cols: max_u8(s.cols, 2u8),
+                    last_cells: 2u8,
+                    last_code: 3u8,
+                    has_quote: false,
+                    escape_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(CsvState {
+                    steps: s.steps + 1u8,
+                    rows: s.rows + 1u8,
+                    cols: max_u8(s.cols, 2u8),
+                    last_cells: 2u8,
+                    last_code: 3u8,
+                    has_quote: true,
+                    ..s
+                })
+            }
+        },
+        CsvAct.Crlf => {
+            if m.bug == 2u8 {
+                .Some(CsvState {
+                    steps: s.steps + 1u8,
+                    rows: s.rows + 2u8,
+                    cols: max_u8(s.cols, 2u8),
+                    last_cells: 1u8,
+                    last_code: 3u8,
+                    crlf_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(CsvState {
+                    steps: s.steps + 1u8,
+                    rows: s.rows + 1u8,
+                    cols: max_u8(s.cols, 2u8),
+                    last_cells: 2u8,
+                    last_code: 2u8,
+                    ..s
+                })
+            }
+        },
+        CsvAct.Unclosed => {
+            if m.bug == 3u8 {
+                .Some(CsvState {
+                    steps: s.steps + 1u8,
+                    stopped: true,
+                    unclosed_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(CsvState {
+                    steps: s.steps + 1u8,
+                    rows: s.rows + 1u8,
+                    cols: max_u8(s.cols, 2u8),
+                    last_cells: 1u8,
+                    last_code: 99u8,
+                    has_comma: true,
+                    stopped: true,
+                    ..s
+                })
+            }
+        },
+    }
+}
+
+fn model_check(s: CsvState, mut broken: Vec<verify.FailureId>) {
+    if !s.quote_ok {
+        broken.push(verify.FailureId.invariant("quoted-comma", verify.FailureKind.Custom("quoted-field-split")))
+    }
+    if !s.escape_ok {
+        broken.push(verify.FailureId.invariant("escaped-quote", verify.FailureKind.Custom("doubled-quote-ignored")))
+    }
+    if !s.crlf_ok {
+        broken.push(verify.FailureId.invariant("crlf-record", verify.FailureKind.Custom("crlf-split-record")))
+    }
+    if !s.ragged_ok {
+        broken.push(verify.FailureId.invariant("ragged-row", verify.FailureKind.Custom("ragged-row-truncated")))
+    }
+    if !s.unclosed_ok {
+        broken.push(verify.FailureId.invariant("unclosed-quote", verify.FailureKind.Custom("unclosed-row-dropped")))
+    }
+}
+
+impl verify.Model<CsvState, CsvAct> for CsvModel {
+    fn init(_m: Self, mut out: Vec<CsvState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: CsvState, mut out: Vec<CsvAct>) {
+        if s.steps >= MAX_STEPS || s.stopped {
+            return
+        }
+        let cands: Vec<CsvAct> = [
+            CsvAct.Row12,
+            CsvAct.Row3,
+            CsvAct.Quoted,
+            CsvAct.Escaped,
+            CsvAct.Crlf,
+            CsvAct.Unclosed,
+        ]
+        for a in cands {
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: CsvState, a: CsvAct) -> Option<CsvState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: CsvState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real CSV parser on accumulated text
+// ---------------------------------------------------------------------------
+
+pub struct CsvSut {
+    pub steps: u8,
+    pub text: str,
+    pub stopped: bool,
+    pub quote_ok: bool,
+    pub escape_ok: bool,
+    pub crlf_ok: bool,
+    pub ragged_ok: bool,
+    pub unclosed_ok: bool,
+    pub bug: u8,
+}
+
+pub fn new_sut() -> CsvSut {
+    CsvSut {
+        steps: 0u8,
+        text: "a,b\n",
+        stopped: false,
+        quote_ok: true,
+        escape_ok: true,
+        crlf_ok: true,
+        ragged_ok: true,
+        unclosed_ok: true,
+        bug: 0u8,
+    }
+}
+
+fn cell_code(text: str) -> u8 {
+    if text == "2" {
+        2u8
+    } else if text == "5" {
+        5u8
+    } else if text == "z" {
+        26u8
+    } else if text == "c" {
+        3u8
+    } else if text == "open,2" || text == "open,2 " {
+        99u8
+    } else if text == "4" {
+        4u8
+    } else if text == "3" {
+        3u8
+    } else {
+        0u8
+    }
+}
+
+fn parse_grid(text: str) -> (u8, u8, u8, u8, bool, bool) {
+    let doc_res: Result<anydoc.model.Document, anydoc.error.ConvertError> =
+        anydoc.formats.csv.parse(std.bytes.of_str(text))
+    let doc: anydoc.model.Document = match doc_res {
+        .Ok(d) => d,
+        .Err(_) => return (0u8, 0u8, 0u8, 0u8, false, false),
+    }
+    let table_opt: Option<anydoc.model.Table> = .None
+    for b in move doc.blocks {
+        if b is .Table(t) {
+            table_opt = .Some(t)
+            break
+        }
+    }
+    let table: anydoc.model.Table = match table_opt {
+        .Some(t) => t,
+        .None => return (0u8, 0u8, 0u8, 0u8, false, false),
+    }
+    let rows: u8 = table.grid.len().to_u8()
+    let cols: u8 = 0u8
+    let rr: u64 = 0u64
+    while rr < table.grid.len() {
+        let w: u8 = table.grid[rr].len().to_u8()
+        if w > cols {
+            cols = w
+        }
+        rr = rr + 1u64
+    }
+    let last_cells: u8 = 0u8
+    let last_code: u8 = 0u8
+    let has_comma: bool = false
+    let has_quote: bool = false
+    let r: u64 = 0u64
+    while r < table.grid.len() {
+        let row: Vec<anydoc.model.CellSlot> = table.grid[r].clone()
+        let c: u64 = 0u64
+        while c < row.len() {
+            let text_cell: str = match row[c] {
+                anydoc.model.CellSlot.Origin(cell) => {
+                    let s: str = ""
+                    for blk in cell.blocks {
+                        if blk is .Paragraph(inlines) {
+                            s.push(anydoc.model.inlines_to_plain_text(inlines))
+                        }
+                    }
+                    s
+                },
+                anydoc.model.CellSlot.Covered { .. } => "",
+            }
+            if text_cell.contains(",") {
+                has_comma = true
+            }
+            if text_cell.contains("\"") {
+                has_quote = true
+            }
+            if r + 1u64 == table.grid.len() && !text_cell.is_empty() {
+                last_cells = (c + 1u64).to_u8()
+                last_code = cell_code(text_cell)
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    (rows, cols, last_cells, last_code, has_comma, has_quote)
+}
+
+fn append_for(mut sut: CsvSut, a: CsvAct) {
+    match a {
+        CsvAct.Row12 => sut.text.push("1,2\n"),
+        CsvAct.Row3 => {
+            if sut.bug == 4u8 {
+                sut.text.push("3,4\n")
+            } else {
+                sut.text.push("3,4,5\n")
+            }
+        },
+        CsvAct.Quoted => {
+            if sut.bug == 5u8 {
+                sut.text.push("x,y,z\n")
+            } else {
+                sut.text.push("\"x,y\",z\n")
+            }
+        },
+        CsvAct.Escaped => {
+            if sut.bug == 1u8 {
+                sut.text.push("\"a\"b,c\n")
+            } else {
+                sut.text.push("\"a\"\"b\",c\n")
+            }
+        },
+        CsvAct.Crlf => {
+            if sut.bug == 2u8 {
+                sut.text.push("1,2\r3\n")
+            } else {
+                sut.text.push("1,2\r\n")
+            }
+        },
+        CsvAct.Unclosed => {
+            if sut.bug != 3u8 {
+                sut.text.push("\"open,2\n")
+            }
+        },
+    }
+}
+
+impl verify.Sut<CsvState, CsvAct> for CsvSut {
+    fn reset(mut sut: Self) {
+        sut.steps = 0u8
+        sut.text = "a,b\n"
+        sut.stopped = false
+        sut.quote_ok = true
+        sut.escape_ok = true
+        sut.crlf_ok = true
+        sut.ragged_ok = true
+        sut.unclosed_ok = true
+    }
+
+    fn apply(mut sut: Self, a: CsvAct) fails { verify.Refused } {
+        if sut.steps >= MAX_STEPS || sut.stopped {
+            fail verify.Refused {}
+        }
+        sut.steps = sut.steps + 1u8
+        append_for(mut sut, a)
+        if a == CsvAct.Unclosed {
+            sut.stopped = true
+        }
+        if a == CsvAct.Quoted && sut.bug == 5u8 {
+            sut.quote_ok = false
+        }
+        if a == CsvAct.Escaped && sut.bug == 1u8 {
+            sut.escape_ok = false
+        }
+        if a == CsvAct.Crlf && sut.bug == 2u8 {
+            sut.crlf_ok = false
+        }
+        if a == CsvAct.Row3 && sut.bug == 4u8 {
+            sut.ragged_ok = false
+        }
+        if a == CsvAct.Unclosed && sut.bug == 3u8 {
+            sut.unclosed_ok = false
+        }
+    }
+
+    fn observe(sut: Self) -> CsvState {
+        let (rows, cols, last_cells, last_code, has_comma, has_quote) = parse_grid(sut.text)
+        CsvState {
+            steps: sut.steps,
+            rows,
+            cols,
+            last_cells,
+            last_code,
+            has_comma,
+            has_quote,
+            stopped: sut.stopped,
+            quote_ok: sut.quote_ok,
+            escape_ok: sut.escape_ok,
+            crlf_ok: sut.crlf_ok,
+            ragged_ok: sut.ragged_ok,
+            unclosed_ok: sut.unclosed_ok,
+        }
+    }
+}

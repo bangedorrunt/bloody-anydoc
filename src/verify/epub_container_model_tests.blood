@@ -1,0 +1,94 @@
+namespace anydoc.verify.epub_container_model
+
+test "epub container model: exhaustive exploration and conformance over real epub.parse" {
+    let model = EpubModel { bug: 0 }
+    let sp = verify.spec<EpubModel, EpubState, EpubAct>(model)
+    let found = sp.try_explore(.{ name: "epub_container_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "epub_container_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "epub container model: planted dedup bug is caught" {
+    let mutant = verify.spec<EpubModel, EpubState, EpubAct>(EpubModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "epub_model_mutant_dedup" }).verdict
+    let verdict = verify.breaks("ignore-dedup", proof, op: .Some("dedup"), kind: .Some(verify.FailureKind.Custom("dedup-ignored")))
+    verdict.assert_caught()
+}
+
+test "epub container model: planted missing-chapter bug is caught" {
+    let mutant = verify.spec<EpubModel, EpubState, EpubAct>(EpubModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "epub_model_mutant_missing" }).verdict
+    let verdict = verify.breaks("convert-missing", proof, op: .Some("missing"), kind: .Some(verify.FailureKind.Custom("missing-converted")))
+    verdict.assert_caught()
+}
+
+test "epub container model: planted error-dropped bug is caught" {
+    let mutant = verify.spec<EpubModel, EpubState, EpubAct>(EpubModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "epub_model_mutant_error" }).verdict
+    let verdict = verify.breaks("drop-error", proof, op: .None, kind: .Some(verify.FailureKind.Custom("error-dropped")))
+    verdict.assert_caught()
+}
+
+test "epub container model: planted title-dropped bug is caught" {
+    let mutant = verify.spec<EpubModel, EpubState, EpubAct>(EpubModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "epub_model_mutant_title" }).verdict
+    let verdict = verify.breaks("drop-title", proof, op: .None, kind: .Some(verify.FailureKind.Custom("title-dropped")))
+    verdict.assert_caught()
+}
+
+test "epub container model: planted no-html bug is caught" {
+    let mutant = verify.spec<EpubModel, EpubState, EpubAct>(EpubModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "epub_model_mutant_nohtml" }).verdict
+    let verdict = verify.breaks("convert-no-html", proof, op: .Some("no-html"), kind: .Some(verify.FailureKind.Custom("no-html-converted")))
+    verdict.assert_caught()
+}
+
+test "epub container model: honest proof survives the mutation gate" {
+    let honest = verify.spec<EpubModel, EpubState, EpubAct>(EpubModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "epub_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "epub container model: conformance catches a broken SUT that ignores dedup" {
+    let sp = verify.spec<EpubModel, EpubState, EpubAct>(EpubModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "epub_model_sut_dedup" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "epub_model_sut_dedup" })
+    let verdict = verify.breaks("sut-ignore-dedup", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "epub container model: conformance catches a broken SUT that converts missing chapters" {
+    let sp = verify.spec<EpubModel, EpubState, EpubAct>(EpubModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "epub_model_sut_missing" })
+    let broken = new_sut()
+    broken.bug = 2u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "epub_model_sut_missing" })
+    let verdict = verify.breaks("sut-convert-missing", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "epub container model: conformance catches a broken SUT that converts no-html files" {
+    let sp = verify.spec<EpubModel, EpubState, EpubAct>(EpubModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "epub_model_sut_nohtml" })
+    let broken = new_sut()
+    broken.bug = 5u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "epub_model_sut_nohtml" })
+    let verdict = verify.breaks("sut-convert-no-html", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

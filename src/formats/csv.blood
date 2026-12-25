@@ -14,44 +14,59 @@ const ST_END_FIELD_DELIM: u8 = 4u8
 const ST_END_RECORD: u8 = 5u8
 const ST_CRLF: u8 = 6u8
 
-fn decode(bytes: Vec<u8>) -> str {
-    if bytes.len() >= 2u64 && bytes[0] == 255u8 && bytes[1] == 254u8 {
-        let units: Vec<u16> = []
-        let i: u64 = 2u64
-        while i + 1u64 < bytes.len() {
+fn decode_utf16(bytes: [u8], little: bool) -> str {
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i + 1u64 < bytes.len() {
+        if little {
             units.push(bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u8))
-            i = i + 2u64
+        } else {
+            units.push((bytes[i].to_u16() << 8u8) | bytes[i + 1u64].to_u16())
         }
-        if i < bytes.len() {
-            units.push(65533u16)
-        }
-        return std.utf16.utf16_to_utf8_lossy(units.view_of())
+        i = i + 2u64
+    }
+    if i < bytes.len() {
+        units.push(65533u16)
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// `encoding_rs::Encoding::decode` sniffs and strips a leading BOM before
+/// decoding with the selected encoding, so the Windows-1252 fallback can
+/// still switch to UTF-8 or UTF-16 when a BOM is present.
+fn decode_windows_1252(bytes: [u8]) -> str {
+    if bytes.len() >= 3u64 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 {
+        return std.text.from_utf8_lossy(bytes[3u64..])
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 255u8 && bytes[1] == 254u8 {
+        return decode_utf16(bytes[2u64..], true)
     }
     if bytes.len() >= 2u64 && bytes[0] == 254u8 && bytes[1] == 255u8 {
-        let units: Vec<u16> = []
-        let i: u64 = 2u64
-        while i + 1u64 < bytes.len() {
-            units.push((bytes[i].to_u16() << 8u8) | bytes[i + 1u64].to_u16())
-            i = i + 2u64
-        }
-        if i < bytes.len() {
-            units.push(65533u16)
-        }
-        return std.utf16.utf16_to_utf8_lossy(units.view_of())
+        return decode_utf16(bytes[2u64..], false)
+    }
+    std.text.from_windows_1252(bytes)
+}
+
+fn decode(bytes: Vec<u8>) -> str {
+    if bytes.len() >= 2u64 && bytes[0] == 255u8 && bytes[1] == 254u8 {
+        return decode_utf16(bytes.view_of()[2u64..], true)
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 254u8 && bytes[1] == 255u8 {
+        return decode_utf16(bytes.view_of()[2u64..], false)
     }
     if bytes.len() >= 3u64 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 {
         let rest: Vec<u8> = bytes[3u64..].to_vec()
         let parsed: Result<str, std.Malformed> = try { .Ok(std.text.from_utf8(rest)?) } catch { e => .Err(e) }
-        let .Ok(s) = parsed else { return std.text.from_windows_1252(bytes.view_of()[3u64..]) }
+        let .Ok(s) = parsed else { return decode_windows_1252(bytes.view_of()[3u64..]) }
         return s
     }
     let valid: bool = try { std.bytes.validate_utf8(bytes.view_of())?; true } catch { std.Malformed { .. } => false }
     if valid {
         let parsed: Result<str, std.Malformed> = try { .Ok(std.text.from_utf8(bytes)?) } catch { e => .Err(e) }
-        let .Ok(s) = parsed else { return std.text.from_windows_1252(bytes.view_of()) }
+        let .Ok(s) = parsed else { return decode_windows_1252(bytes.view_of()) }
         return s
     }
-    std.text.from_windows_1252(bytes.view_of())
+    decode_windows_1252(bytes.view_of())
 }
 
 fn bytes_to_str(bytes: [u8]) -> str {
@@ -238,9 +253,20 @@ fn Reader.next_record(mut r: Reader, text: str) -> Option<Vec<str>> {
     .Some(fields)
 }
 
+/// The Rust `csv` crate strips one leading UTF-8 BOM from the stream before
+/// parsing (and before delimiter sniffing, which also goes through it).
+fn strip_bom(text: str) -> str {
+    if text.len() >= 3u64 && text.byte(0u64) == 239u8 && text.byte(1u64) == 187u8 && text.byte(2u64) == 191u8 {
+        let v: view str = text[3u64..]
+        return v.to_owned()
+    }
+    text.clone()
+}
+
 /// Trial-parse each candidate over the leading records and score by field
 /// consistency; comma wins ties.
-pub fn sniff_delimiter(text: str) -> u8 {
+pub fn sniff_delimiter(text_in: str) -> u8 {
+    let text: str = strip_bom(text_in)
     let candidates: [u8; 4] = [44u8, 59u8, 9u8, 124u8]
     let best_d: u8 = 44u8
     let best_score: u64 = 0u64
@@ -284,7 +310,7 @@ pub fn sniff_delimiter(text: str) -> u8 {
 }
 
 pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.ConvertError> {
-    let text: str = decode(bytes)
+    let text: str = strip_bom(decode(bytes))
     let delimiter: u8 = sniff_delimiter(text)
     let r: Reader = Reader.new(delimiter)
     let rows: Vec<Vec<anydoc.model.Cell>> = []

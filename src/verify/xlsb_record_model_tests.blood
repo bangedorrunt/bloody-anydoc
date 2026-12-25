@@ -1,0 +1,94 @@
+namespace anydoc.verify.xlsb_record_model
+
+test "xlsb record model: exhaustive exploration and conformance over real reader" {
+    let model = XlsbModel { bug: 0 }
+    let sp = verify.spec<XlsbModel, XlsbState, XlsbAct>(model)
+    let found = sp.try_explore(.{ name: "xlsb_record_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "xlsb_record_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "xlsb record model: planted budget bug is caught" {
+    let mutant = verify.spec<XlsbModel, XlsbState, XlsbAct>(XlsbModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "xlsb_record_model_mutant_budget" }).verdict
+    let verdict = verify.breaks("ignore-budget", proof, op: .Some("record-budget"), kind: .Some(verify.FailureKind.Custom("budget-not-enforced")))
+    verdict.assert_caught()
+}
+
+test "xlsb record model: planted size-continuation bug is caught" {
+    let mutant = verify.spec<XlsbModel, XlsbState, XlsbAct>(XlsbModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "xlsb_record_model_mutant_size" }).verdict
+    let verdict = verify.breaks("accept-size-continuation", proof, op: .Some("size-four-bytes"), kind: .Some(verify.FailureKind.Custom("size-continuation-accepted")))
+    verdict.assert_caught()
+}
+
+test "xlsb record model: planted truncated-payload bug is caught" {
+    let mutant = verify.spec<XlsbModel, XlsbState, XlsbAct>(XlsbModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "xlsb_record_model_mutant_payload" }).verdict
+    let verdict = verify.breaks("accept-truncated-payload", proof, op: .Some("payload-bounds"), kind: .Some(verify.FailureKind.Custom("truncated-payload-accepted")))
+    verdict.assert_caught()
+}
+
+test "xlsb record model: planted id-misdecode bug is caught" {
+    let mutant = verify.spec<XlsbModel, XlsbState, XlsbAct>(XlsbModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "xlsb_record_model_mutant_id" }).verdict
+    let verdict = verify.breaks("misdecode-id", proof, op: .Some("two-byte-id"), kind: .Some(verify.FailureKind.Custom("id-misdecoded")))
+    verdict.assert_caught()
+}
+
+test "xlsb record model: planted empty-stream bug is caught" {
+    let mutant = verify.spec<XlsbModel, XlsbState, XlsbAct>(XlsbModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "xlsb_record_model_mutant_empty" }).verdict
+    let verdict = verify.breaks("empty-as-malformed", proof, op: .Some("empty-stream"), kind: .Some(verify.FailureKind.Custom("empty-not-none")))
+    verdict.assert_caught()
+}
+
+test "xlsb record model: honest proof survives the mutation gate" {
+    let honest = verify.spec<XlsbModel, XlsbState, XlsbAct>(XlsbModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "xlsb_record_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "xlsb record model: conformance catches a broken SUT that ignores the budget" {
+    let sp = verify.spec<XlsbModel, XlsbState, XlsbAct>(XlsbModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "xlsb_record_model_sut_budget" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "xlsb_record_model_sut_budget" })
+    let verdict = verify.breaks("sut-ignore-budget", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "xlsb record model: conformance catches a broken SUT that accepts a truncated payload" {
+    let sp = verify.spec<XlsbModel, XlsbState, XlsbAct>(XlsbModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "xlsb_record_model_sut_payload" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "xlsb_record_model_sut_payload" })
+    let verdict = verify.breaks("sut-accept-payload", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "xlsb record model: conformance catches a broken SUT that misdecodes ids" {
+    let sp = verify.spec<XlsbModel, XlsbState, XlsbAct>(XlsbModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "xlsb_record_model_sut_id" })
+    let broken = new_sut()
+    broken.bug = 4u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "xlsb_record_model_sut_id" })
+    let verdict = verify.breaks("sut-misdecode-id", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

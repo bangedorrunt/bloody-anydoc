@@ -106,6 +106,15 @@ test "differential: every fixture matches Rust anydoc (ANYDOC_DIFF=1)" {
                     failures.push(msg)
                 }
             }
+            let extra_entries: Vec<std.fs_ops.WalkEntry> = std.fs_ops.walk_dir("tests/fixtures/extra")?
+            for e in extra_entries {
+                if !e.is_dir {
+                    let msg: str = compare_case("extra/${e.path}", ref_bin, our_bin, e.path.clone())
+                    if !msg.is_empty() {
+                        failures.push(msg)
+                    }
+                }
+            }
             // text.pdf: the reference anydoc uses pdf-inspector 1.14.2 while
             // the Blood port tracks pdf-inspector main (bidi, superscript,
             // heading/layout changes), so the Markdown bytes differ; both must
@@ -201,6 +210,46 @@ test "differential: CLI edge cases match Rust (ANYDOC_DIFF=1)" {
             }
         } else {
             assert gate != .Some("1")
+        }
+    }
+}
+
+test "differential: corpus directory matches Rust (ANYDOC_DIFF_CORPUS=dir)" {
+    provide { std.sys.Host } {
+        let dir_opt: Option<str> = std.sys.Env.var("ANYDOC_DIFF_CORPUS")
+        match dir_opt {
+            .Some(dir) => {
+                if dir.is_empty() {
+                    assert true
+                } else {
+                    let ref_bin: str = std.sys.Env.var("ANYDOC_REF_BIN") ?? "reference/anydoc/target/debug/examples/convert"
+                    let our_bin: str = std.sys.Env.var("ANYDOC_BLOOD_BIN") ?? "./anydoc"
+                    let entries: Vec<std.fs_ops.WalkEntry> = std.fs_ops.walk_dir(dir)?
+                    let failures: Vec<str> = []
+                    let count: u64 = 0u64
+                    for e in entries {
+                        if !e.is_dir {
+                            count = count + 1u64
+                            let msg: str = compare_case(e.path.clone(), ref_bin, our_bin, e.path.clone())
+                            if !msg.is_empty() {
+                                failures.push(msg)
+                            }
+                        }
+                    }
+                    let _ = dbg("corpus files compared: ${count}")
+                    if !failures.is_empty() {
+                        let msg: str = ""
+                        for f in failures {
+                            msg.push(f)
+                            msg.push("\n")
+                        }
+                        let _ = dbg(msg.clone())
+                        assert false
+                    }
+                    assert count > 0u64
+                }
+            },
+            .None => assert true,
         }
     }
 }

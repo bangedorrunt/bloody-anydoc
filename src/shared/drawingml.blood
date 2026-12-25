@@ -10,7 +10,7 @@ pub fn chart_blocks(dom: anydoc.package.xml.Dom, root: u64) -> Vec<anydoc.model.
     match dom.first_descendant(root, anydoc.package.xml.NS_CHART, "title") {
         .Some(t) => {
             let title: str = anydoc.shared.text.clean_text(drawing_text(dom, t))
-            if !anydoc.shared.text.trim_unicode(title).is_empty() {
+            if !anydoc.shared.text.trim_view_unicode(title).is_empty() {
                 blocks.push(anydoc.model.Block.Paragraph([
                     anydoc.model.Inline.Text {
                         text: title,
@@ -107,7 +107,7 @@ pub fn diagram_blocks(dom: anydoc.package.xml.Dom, root: u64) -> Vec<anydoc.mode
         match dom.find(pt, anydoc.package.xml.NS_DGM, "t") {
             .Some(t) => {
                 let text: str = anydoc.shared.text.clean_text(dom.text(t))
-                if !anydoc.shared.text.trim_unicode(text).is_empty() {
+                if !anydoc.shared.text.trim_view_unicode(text).is_empty() {
                     items.push(anydoc.model.ListItem {
                         blocks: [anydoc.model.Block.Paragraph([anydoc.model.Inline.plain(text)])],
                         marker_label: .None,
@@ -132,7 +132,7 @@ pub fn drawing_text(dom: anydoc.package.xml.Dom, elem: u64) -> str {
     let parts: Vec<str> = []
     for p in dom.descendants(elem, anydoc.package.xml.NS_A, "p") {
         let text: str = dom.text(p)
-        if !anydoc.shared.text.trim_unicode(text).is_empty() {
+        if !anydoc.shared.text.trim_view_unicode(text).is_empty() {
             parts.push(text)
         }
     }

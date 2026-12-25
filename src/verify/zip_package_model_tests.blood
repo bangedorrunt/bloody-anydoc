@@ -1,0 +1,94 @@
+namespace anydoc.verify.zip_package_model
+
+test "zip package model: exhaustive exploration and conformance over real Package" {
+    let model = ZipModel { bug: 0 }
+    let sp = verify.spec<ZipModel, ZipState, ZipAct>(model)
+    let found = sp.try_explore(.{ name: "zip_package_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "zip_package_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "zip package model: planted cache bug is caught" {
+    let mutant = verify.spec<ZipModel, ZipState, ZipAct>(ZipModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "zip_package_model_mutant_cache" }).verdict
+    let verdict = verify.breaks("ignore-cache", proof, op: .Some("cache-hit"), kind: .Some(verify.FailureKind.Custom("cache-not-used")))
+    verdict.assert_caught()
+}
+
+test "zip package model: planted slash bug is caught" {
+    let mutant = verify.spec<ZipModel, ZipState, ZipAct>(ZipModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "zip_package_model_mutant_slash" }).verdict
+    let verdict = verify.breaks("ignore-slash-trim", proof, op: .Some("leading-slash"), kind: .Some(verify.FailureKind.Custom("slash-not-trimmed")))
+    verdict.assert_caught()
+}
+
+test "zip package model: planted optional-corrupt bug is caught" {
+    let mutant = verify.spec<ZipModel, ZipState, ZipAct>(ZipModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "zip_package_model_mutant_optional" }).verdict
+    let verdict = verify.breaks("optional-corrupt-fatal", proof, op: .Some("optional-corrupt"), kind: .Some(verify.FailureKind.Custom("optional-corrupt-fatal")))
+    verdict.assert_caught()
+}
+
+test "zip package model: planted required-missing bug is caught" {
+    let mutant = verify.spec<ZipModel, ZipState, ZipAct>(ZipModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "zip_package_model_mutant_required" }).verdict
+    let verdict = verify.breaks("required-missing-ok", proof, op: .Some("required-missing"), kind: .Some(verify.FailureKind.Custom("required-missing-ok")))
+    verdict.assert_caught()
+}
+
+test "zip package model: planted has-part charge bug is caught" {
+    let mutant = verify.spec<ZipModel, ZipState, ZipAct>(ZipModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "zip_package_model_mutant_has" }).verdict
+    let verdict = verify.breaks("has-part-charged", proof, op: .Some("has-part"), kind: .Some(verify.FailureKind.Custom("has-part-charged")))
+    verdict.assert_caught()
+}
+
+test "zip package model: honest proof survives the mutation gate" {
+    let honest = verify.spec<ZipModel, ZipState, ZipAct>(ZipModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "zip_package_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "zip package model: conformance catches a broken SUT that ignores the cache" {
+    let sp = verify.spec<ZipModel, ZipState, ZipAct>(ZipModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "zip_package_model_sut_cache" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "zip_package_model_sut_cache" })
+    let verdict = verify.breaks("sut-ignore-cache", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "zip package model: conformance catches a broken SUT that treats optional corruption as fatal" {
+    let sp = verify.spec<ZipModel, ZipState, ZipAct>(ZipModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "zip_package_model_sut_optional" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "zip_package_model_sut_optional" })
+    let verdict = verify.breaks("sut-optional-fatal", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "zip package model: conformance catches a broken SUT that charges has_part" {
+    let sp = verify.spec<ZipModel, ZipState, ZipAct>(ZipModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "zip_package_model_sut_has" })
+    let broken = new_sut()
+    broken.bug = 5u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "zip_package_model_sut_has" })
+    let verdict = verify.breaks("sut-has-charge", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

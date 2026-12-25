@@ -1568,6 +1568,7 @@ fn Parser.flush_top_table(mut p: Parser) -> Result<(), anydoc.error.ConvertError
 
 fn Parser.end_paragraph(mut p: Parser) -> Result<(), anydoc.error.ConvertError> {
     let inlines: Vec<anydoc.model.Inline> = std.mem.take(mut p.inlines)
+    p.inlines = Vec.with_capacity(8u64)
     let listtext: Option<str> = std.mem.take(mut p.dest.listtext)
     let math_display: bool = p.dest.math_display
     p.dest.math_display = false
@@ -1769,7 +1770,7 @@ fn Parser.list_entry(
     // (some producers omit \ls); its text is the literal marker.
     match listtext.clone() {
         .Some(t) => {
-            if !anydoc.shared.text.trim_unicode(t).is_empty() {
+            if !anydoc.shared.text.trim_view_unicode(t).is_empty() {
                 return .Some((
                     anydoc.shared.list.ListKey {
                         instance: 18446744073709551614u64,

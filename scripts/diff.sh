@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Gated differential harness against the Rust reference anydoc binary.
-# Runs the 67-case differential test when ANYDOC_DIFF=1 (this script sets it).
+# Runs the differential test (114 fixture cases plus the extra corpus directory)
+# when ANYDOC_DIFF=1 (this script sets it).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-export PATH="$HOME/.blood/bin:$PATH"
+if ! command -v blood >/dev/null 2>&1 && [ -x "$HOME/.blood/bin/blood" ]; then
+  export PATH="$HOME/.blood/bin:$PATH"
+fi
 
 REF_BIN="${ANYDOC_REF_BIN:-}"
 if [ -z "$REF_BIN" ]; then

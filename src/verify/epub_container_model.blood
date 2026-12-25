@@ -1,0 +1,527 @@
+namespace anydoc.verify.epub_container_model
+
+// Abstract state of EPUB container/spine assembly: manifest lookup, path
+// dedup, chapter conversion, title heading, and the no-chapter error.
+// Bounded to 3 spine actions.
+
+const MAX_STEPS: u8 = 3u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct EpubState {
+    pub steps: u8
+    pub entries: u8
+    pub paths: u8
+    pub converted: u8
+    pub err: bool
+    pub blocks: u8
+    pub anchors: u8
+    pub headings: u8
+    pub paragraphs: u8
+    pub dedup_ok: bool
+    pub missing_ok: bool
+    pub error_ok: bool
+    pub title_ok: bool
+    pub nobody_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum EpubAct {
+    Chapter
+    Missing
+    Dup
+    Unknown
+    NoBody
+    NoHtml
+}
+
+/// `bug` 0 honest; 1 ignores path dedup; 2 converts a missing chapter; 3 drops
+/// the no-chapter error; 4 drops the title heading; 5 converts a no-html file.
+@derive(Copy)
+pub struct EpubModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> EpubState {
+    EpubState {
+        steps: 0u8,
+        entries: 0u8,
+        paths: 0u8,
+        converted: 0u8,
+        err: false,
+        blocks: 1u8,
+        anchors: 0u8,
+        headings: 1u8,
+        paragraphs: 0u8,
+        dedup_ok: true,
+        missing_ok: true,
+        error_ok: true,
+        title_ok: true,
+        nobody_ok: true,
+    }
+}
+
+fn action_name(a: EpubAct) -> str {
+    match a {
+        EpubAct.Chapter => "chapter",
+        EpubAct.Missing => "missing-chapter",
+        EpubAct.Dup => "duplicate-spine",
+        EpubAct.Unknown => "unknown-idref",
+        EpubAct.NoBody => "no-body",
+        EpubAct.NoHtml => "no-html",
+    }
+}
+
+impl verify.Named<EpubAct> for EpubModel {
+    fn action_name(_m: Self, a: EpubAct) -> str { action_name(a) }
+}
+
+fn finish_state(m: EpubModel, s: EpubState) -> EpubState {
+    let expected_err: bool = s.entries > 0u8 && s.converted == 0u8
+    let err: bool = if m.bug == 3u8 { false } else { expected_err }
+    let error_ok: bool = if m.bug == 3u8 { !expected_err } else { true }
+    if err {
+        return EpubState {
+            err: true,
+            blocks: 0u8,
+            anchors: 0u8,
+            headings: 0u8,
+            paragraphs: 0u8,
+            error_ok,
+            ..s
+        }
+    }
+    let headings: u8 = if m.bug == 4u8 { 0u8 } else { 1u8 }
+    let title_ok: bool = m.bug != 4u8
+    EpubState {
+        err: false,
+        blocks: headings + s.anchors + s.paragraphs,
+        headings,
+        error_ok,
+        title_ok,
+        ..s
+    }
+}
+
+fn model_step(m: EpubModel, s: EpubState, a: EpubAct) -> Option<EpubState> {
+    if s.steps >= MAX_STEPS {
+        return .None
+    }
+    if a == EpubAct.Dup && s.converted == 0u8 {
+        return .None
+    }
+    let next: EpubState = match a {
+        EpubAct.Chapter => EpubState {
+            steps: s.steps + 1u8,
+            entries: s.entries + 1u8,
+            paths: s.paths + 1u8,
+            converted: s.converted + 1u8,
+            anchors: s.anchors + 1u8,
+            paragraphs: s.paragraphs + 1u8,
+            ..s
+        },
+        EpubAct.Missing => {
+            if m.bug == 2u8 {
+                EpubState {
+                    steps: s.steps + 1u8,
+                    entries: s.entries + 1u8,
+                    paths: s.paths + 1u8,
+                    converted: s.converted + 1u8,
+                    anchors: s.anchors + 1u8,
+                    paragraphs: s.paragraphs + 1u8,
+                    missing_ok: false,
+                    ..s
+                }
+            } else {
+                EpubState {
+                    steps: s.steps + 1u8,
+                    entries: s.entries + 1u8,
+                    paths: s.paths + 1u8,
+                    ..s
+                }
+            }
+        },
+        EpubAct.Dup => {
+            if m.bug == 1u8 {
+                EpubState {
+                    steps: s.steps + 1u8,
+                    entries: s.entries + 1u8,
+                    paths: s.paths + 1u8,
+                    converted: s.converted + 1u8,
+                    anchors: s.anchors + 1u8,
+                    paragraphs: s.paragraphs + 1u8,
+                    dedup_ok: false,
+                    ..s
+                }
+            } else {
+                EpubState {
+                    steps: s.steps + 1u8,
+                    entries: s.entries + 1u8,
+                    ..s
+                }
+            }
+        },
+        EpubAct.Unknown => EpubState {
+            steps: s.steps + 1u8,
+            ..s
+        },
+        EpubAct.NoBody => EpubState {
+            steps: s.steps + 1u8,
+            entries: s.entries + 1u8,
+            paths: s.paths + 1u8,
+            converted: s.converted + 1u8,
+            anchors: s.anchors + 1u8,
+            ..s
+        },
+        EpubAct.NoHtml => {
+            if m.bug == 5u8 {
+                EpubState {
+                    steps: s.steps + 1u8,
+                    entries: s.entries + 1u8,
+                    paths: s.paths + 1u8,
+                    converted: s.converted + 1u8,
+                    anchors: s.anchors + 1u8,
+                    paragraphs: s.paragraphs + 1u8,
+                    nobody_ok: false,
+                    ..s
+                }
+            } else {
+                EpubState {
+                    steps: s.steps + 1u8,
+                    entries: s.entries + 1u8,
+                    paths: s.paths + 1u8,
+                    ..s
+                }
+            }
+        },
+    }
+    .Some(finish_state(m, next))
+}
+
+fn model_check(s: EpubState, mut broken: Vec<verify.FailureId>) {
+    if !s.dedup_ok {
+        broken.push(verify.FailureId.invariant("dedup", verify.FailureKind.Custom("dedup-ignored")))
+    }
+    if !s.missing_ok {
+        broken.push(verify.FailureId.invariant("missing", verify.FailureKind.Custom("missing-converted")))
+    }
+    if !s.error_ok {
+        broken.push(verify.FailureId.invariant("no-chapter-error", verify.FailureKind.Custom("error-dropped")))
+    }
+    if !s.title_ok {
+        broken.push(verify.FailureId.invariant("title", verify.FailureKind.Custom("title-dropped")))
+    }
+    if !s.nobody_ok {
+        broken.push(verify.FailureId.invariant("no-html", verify.FailureKind.Custom("no-html-converted")))
+    }
+}
+
+impl verify.Model<EpubState, EpubAct> for EpubModel {
+    fn init(_m: Self, mut out: Vec<EpubState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: EpubState, mut out: Vec<EpubAct>) {
+        if s.steps >= MAX_STEPS {
+            return
+        }
+        let cands: Vec<EpubAct> = [
+            EpubAct.Chapter,
+            EpubAct.Missing,
+            EpubAct.Dup,
+            EpubAct.Unknown,
+            EpubAct.NoBody,
+            EpubAct.NoHtml,
+        ]
+        for a in cands {
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: EpubState, a: EpubAct) -> Option<EpubState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: EpubState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real EPUB parser on a synthetic EPUB package
+// ---------------------------------------------------------------------------
+
+pub struct EpubSut {
+    pub steps: u8,
+    pub entries: u8,
+    pub paths: u8,
+    pub converted: u8,
+    pub anchors: u8,
+    pub paragraphs: u8,
+    pub dedup_ok: bool,
+    pub missing_ok: bool,
+    pub error_ok: bool,
+    pub title_ok: bool,
+    pub nobody_ok: bool,
+    pub bug: u8,
+    pub manifest: str,
+    pub spine: str,
+    pub files: Vec<(str, str)>,
+    pub last_id: str,
+    pub seq: u8,
+}
+
+pub fn new_sut() -> EpubSut {
+    EpubSut {
+        steps: 0u8,
+        entries: 0u8,
+        paths: 0u8,
+        converted: 0u8,
+        anchors: 0u8,
+        paragraphs: 0u8,
+        dedup_ok: true,
+        missing_ok: true,
+        error_ok: true,
+        title_ok: true,
+        nobody_ok: true,
+        bug: 0u8,
+        manifest: "",
+        spine: "",
+        files: [],
+        last_id: "",
+        seq: 0u8,
+    }
+}
+
+fn chapter_html(n: u8) -> str {
+    "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>t${n}</p></body></html>"
+}
+
+fn add_item(mut sut: EpubSut, id: str, href: str, itemref: bool) {
+    sut.manifest.push("<item id=\"${id}\" href=\"${href}\" media-type=\"application/xhtml+xml\"/>")
+    if itemref {
+        sut.spine.push("<itemref idref=\"${id}\"/>")
+    }
+}
+
+fn append_action(mut sut: EpubSut, a: EpubAct) {
+    sut.seq = sut.seq + 1u8
+    let n: u8 = sut.seq
+    match a {
+        EpubAct.Chapter => {
+            let id: str = "c${n}"
+            let href: str = "c${n}.xhtml"
+            add_item(mut sut, id.clone(), href.clone(), true)
+            sut.files.push(("OEBPS/${href}", chapter_html(n)))
+            sut.last_id = id
+            sut.entries = sut.entries + 1u8
+            sut.paths = sut.paths + 1u8
+            sut.converted = sut.converted + 1u8
+            sut.anchors = sut.anchors + 1u8
+            sut.paragraphs = sut.paragraphs + 1u8
+        },
+        EpubAct.Missing => {
+            let id: str = "m${n}"
+            let href: str = "m${n}.xhtml"
+            add_item(mut sut, id.clone(), href.clone(), true)
+            sut.entries = sut.entries + 1u8
+            sut.paths = sut.paths + 1u8
+            if sut.bug == 2u8 {
+                sut.files.push(("OEBPS/${href}", chapter_html(n)))
+                sut.converted = sut.converted + 1u8
+                sut.anchors = sut.anchors + 1u8
+                sut.paragraphs = sut.paragraphs + 1u8
+                sut.missing_ok = false
+            }
+        },
+        EpubAct.Dup => {
+            if sut.bug == 1u8 {
+                let id: str = "d${n}"
+                let href: str = "d${n}.xhtml"
+                add_item(mut sut, id.clone(), href.clone(), true)
+                sut.files.push(("OEBPS/${href}", chapter_html(n)))
+                sut.entries = sut.entries + 1u8
+                sut.paths = sut.paths + 1u8
+                sut.converted = sut.converted + 1u8
+                sut.anchors = sut.anchors + 1u8
+                sut.paragraphs = sut.paragraphs + 1u8
+                sut.dedup_ok = false
+            } else {
+                sut.spine.push("<itemref idref=\"${sut.last_id}\"/>")
+                sut.entries = sut.entries + 1u8
+            }
+        },
+        EpubAct.Unknown => {
+            sut.spine.push("<itemref idref=\"nope${n}\"/>")
+        },
+        EpubAct.NoBody => {
+            let id: str = "b${n}"
+            let href: str = "b${n}.xhtml"
+            add_item(mut sut, id.clone(), href.clone(), true)
+            sut.files.push(("OEBPS/${href}", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body></body></html>"))
+            sut.entries = sut.entries + 1u8
+            sut.paths = sut.paths + 1u8
+            sut.converted = sut.converted + 1u8
+            sut.anchors = sut.anchors + 1u8
+        },
+        EpubAct.NoHtml => {
+            let id: str = "h${n}"
+            let href: str = "h${n}.xhtml"
+            add_item(mut sut, id.clone(), href.clone(), true)
+            if sut.bug == 5u8 {
+                sut.files.push(("OEBPS/${href}", chapter_html(n)))
+                sut.converted = sut.converted + 1u8
+                sut.anchors = sut.anchors + 1u8
+                sut.paragraphs = sut.paragraphs + 1u8
+                sut.nobody_ok = false
+            } else {
+                sut.files.push(("OEBPS/${href}", "<div>no html here</div>"))
+            }
+            sut.entries = sut.entries + 1u8
+            sut.paths = sut.paths + 1u8
+        },
+    }
+}
+
+fn build_epub(sut: EpubSut) -> Vec<u8> {
+    let title_xml: str = if sut.bug == 4u8 {
+        ""
+    } else {
+        "<dc:title>T</dc:title>"
+    }
+    let opf: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">${title_xml}</metadata><manifest>${sut.manifest}</manifest><spine>${sut.spine}</spine></package>"
+    let container: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+    let za: zip.Archive = zip.Archive.new()
+    let ok: bool = try {
+        za.put("mimetype", std.bytes.of_str("application/epub+zip").view_of(), zip.Method.Stored)?
+        za.put("META-INF/container.xml", std.bytes.of_str(container).view_of(), zip.Method.Stored)?
+        za.put("OEBPS/content.opf", std.bytes.of_str(opf).view_of(), zip.Method.Stored)?
+        for (name, content) in sut.files {
+            za.put(name, std.bytes.of_str(content).view_of(), zip.Method.Stored)?
+        }
+        true
+    } catch {
+        zip.Error.Truncated => false,
+        zip.Error.Malformed => false,
+        zip.Error.InvalidName { .. } => false,
+        zip.Error.DuplicateEntry => false,
+        zip.Error.Overlap => false,
+        zip.Error.Unsupported { .. } => false,
+        zip.Error.TooManyEntries { .. } => false,
+        zip.Error.ArchiveTooLarge { .. } => false,
+        zip.Error.EntryTooLarge { .. } => false,
+        zip.Error.AggregateTooLarge { .. } => false,
+        zip.Error.InflatedTooLarge { .. } => false,
+        zip.Error.SizeMismatch => false,
+        zip.Error.CrcMismatch => false,
+        zip.Error.Missing => false,
+    }
+    if !ok {
+        return []
+    }
+    za.to_bytes()
+}
+
+fn observe_epub(sut: EpubSut) -> EpubState {
+    let bytes: Vec<u8> = build_epub(sut)
+    let doc_res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.formats.epub.parse(bytes)
+    match doc_res {
+        .Err(_) => EpubState {
+            steps: sut.steps,
+            entries: sut.entries,
+            paths: sut.paths,
+            converted: sut.converted,
+            err: true,
+            blocks: 0u8,
+            anchors: 0u8,
+            headings: 0u8,
+            paragraphs: 0u8,
+            dedup_ok: sut.dedup_ok,
+            missing_ok: sut.missing_ok,
+            error_ok: sut.error_ok,
+            title_ok: sut.title_ok,
+            nobody_ok: sut.nobody_ok,
+        },
+        .Ok(doc) => {
+            let blocks: u8 = doc.blocks.len().to_u8()
+            let anchors: u8 = 0u8
+            let headings: u8 = 0u8
+            let paragraphs: u8 = 0u8
+            for b in doc.blocks {
+                match b {
+                    anydoc.model.Block.Heading { .. } => {
+                        headings = headings + 1u8
+                    },
+                    anydoc.model.Block.Paragraph(inlines) => {
+                        let is_anchor: bool = false
+                        if inlines.len() == 1u64 {
+                            if inlines[0] is .Anchor(_) {
+                                is_anchor = true
+                            }
+                        }
+                        if is_anchor {
+                            anchors = anchors + 1u8
+                        } else {
+                            paragraphs = paragraphs + 1u8
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            EpubState {
+                steps: sut.steps,
+                entries: sut.entries,
+                paths: sut.paths,
+                converted: sut.converted,
+                err: false,
+                blocks,
+                anchors,
+                headings,
+                paragraphs,
+                dedup_ok: sut.dedup_ok,
+                missing_ok: sut.missing_ok,
+                error_ok: sut.error_ok,
+                title_ok: sut.title_ok,
+                nobody_ok: sut.nobody_ok,
+            }
+        },
+    }
+}
+
+impl verify.Sut<EpubState, EpubAct> for EpubSut {
+    fn reset(mut sut: Self) {
+        sut.steps = 0u8
+        sut.entries = 0u8
+        sut.paths = 0u8
+        sut.converted = 0u8
+        sut.anchors = 0u8
+        sut.paragraphs = 0u8
+        sut.dedup_ok = true
+        sut.missing_ok = true
+        sut.error_ok = true
+        sut.title_ok = true
+        sut.nobody_ok = true
+        sut.manifest = ""
+        sut.spine = ""
+        sut.files = []
+        sut.last_id = ""
+        sut.seq = 0u8
+    }
+
+    fn apply(mut sut: Self, a: EpubAct) fails { verify.Refused } {
+        if sut.steps >= MAX_STEPS {
+            fail verify.Refused {}
+        }
+        if a == EpubAct.Dup && sut.converted == 0u8 {
+            fail verify.Refused {}
+        }
+        sut.steps = sut.steps + 1u8
+        append_action(mut sut, a)
+    }
+
+    fn observe(sut: Self) -> EpubState {
+        observe_epub(sut)
+    }
+}

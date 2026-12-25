@@ -1,0 +1,96 @@
+namespace anydoc.verify.odf_table_model
+
+test "odf table model: exhaustive exploration and conformance over real odf.parse" {
+    let model = OdfModel { bug: 0 }
+    let sp = verify.spec<OdfModel, OdfState, OdfAct>(model)
+    let found = sp.try_explore(.{ name: "odf_table_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "odf_table_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "odf table model: planted row-repeat bug is caught" {
+    let mutant = verify.spec<OdfModel, OdfState, OdfAct>(OdfModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "odf_model_mutant_row" }).verdict
+    let verdict = verify.breaks("ignore-row-repeat", proof, op: .Some("row-repeat"), kind: .Some(verify.FailureKind.Custom("row-repeat-ignored")))
+    verdict.assert_caught()
+}
+
+test "odf table model: planted col-repeat bug is caught" {
+    let mutant = verify.spec<OdfModel, OdfState, OdfAct>(OdfModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "odf_model_mutant_col" }).verdict
+    let verdict = verify.breaks("ignore-col-repeat", proof, op: .Some("col-repeat"), kind: .Some(verify.FailureKind.Custom("col-repeat-ignored")))
+    verdict.assert_caught()
+}
+
+test "odf table model: planted covered-cell bug is caught" {
+    let mutant = verify.spec<OdfModel, OdfState, OdfAct>(OdfModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "odf_model_mutant_covered" }).verdict
+    let verdict = verify.breaks("count-covered-origin", proof, op: .Some("covered-cell"), kind: .Some(verify.FailureKind.Custom("covered-cell-dropped")))
+    verdict.assert_caught()
+}
+
+test "odf table model: planted col-span bug is caught" {
+    let mutant = verify.spec<OdfModel, OdfState, OdfAct>(OdfModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "odf_model_mutant_span" }).verdict
+    let verdict = verify.breaks("ignore-col-span", proof, op: .Some("col-span"), kind: .Some(verify.FailureKind.Custom("span-ignored")))
+    verdict.assert_caught()
+}
+
+test "odf table model: planted empty-gap bug is caught" {
+    let mutant = verify.spec<OdfModel, OdfState, OdfAct>(OdfModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "odf_model_mutant_gap" }).verdict
+    let verdict = verify.breaks("drop-empty-gap", proof, op: .None, kind: .Some(verify.FailureKind.Custom("gap-dropped")))
+    verdict.assert_caught()
+}
+
+test "odf table model: honest proof survives the mutation gate" {
+    let honest = verify.spec<OdfModel, OdfState, OdfAct>(OdfModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "odf_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "odf table model: conformance catches a broken SUT that ignores row repeats" {
+    let sp = verify.spec<OdfModel, OdfState, OdfAct>(OdfModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "odf_model_sut_row" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "odf_model_sut_row" })
+    let verdict = verify.breaks("sut-ignore-row-repeat", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "odf table model: conformance catches a broken SUT that ignores column spans" {
+    let sp = verify.spec<OdfModel, OdfState, OdfAct>(OdfModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "odf_model_sut_span" })
+    let broken = new_sut()
+    broken.bug = 4u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "odf_model_sut_span" })
+    let verdict = verify.breaks("sut-ignore-col-span", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "odf table model: conformance catches a broken SUT that drops empty-row gaps" {
+    let sp = verify.spec<OdfModel, OdfState, OdfAct>(OdfModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "odf_model_sut_gap" })
+    let broken = new_sut()
+    broken.bug = 5u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "odf_model_sut_gap" })
+    let verdict = verify.breaks("sut-drop-empty-gap", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+
