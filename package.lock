@@ -4,17 +4,17 @@ Lock {
       name: "pdf"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.21"
-      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
-      hash: "blake3:f488145d49f3458175f7d03f1e3c19286a8c85e129f0f74a3287860a8172c825"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:e87e6d19759a34967c53058e7b9bec12975fccd4f7e893c5787327aefc61be08"
       path: "pkg/pdf"
     }
     LockedDep {
       name: "pdf_inspector"
       url: "https://github.com/bangedorrunt/bloody-pdf-inspector.git"
       version: "0.1.0"
-      commit: "462c65f6c98abc198b36abff8c766a57ce88773b"
-      hash: "blake3:e7f5d3c4468bdb719d987697de0578c74e233ec2c0fbf6a6d0fd033fe3023a86"
+      commit: "83ec3872c7169f4d6b5b979e6c1950e07e023eee"
+      hash: "blake3:7064d35f8b305aea9c27626948639e416bd632c49f71a1767e46e2053025e0fe"
       deps: ["pdf"]
       caps: [.Clock, .Env, .Fs]
     }
@@ -22,18 +22,18 @@ Lock {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.21"
-      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
-      hash: "blake3:dc40d281d9ab28f910596b38fd177a0c8042bfa2a74fbcf88ef51d1455dc1e67"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:7f1213f55720b3b0205d1ee4b18657644a33faf885cdbeb1ea8a20c04e422ead"
       path: "pkg/verify"
     }
     LockedDep {
       name: "zip"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.21"
-      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
-      hash: "blake3:b565a5924f369cc5560af262e6ac2d805f5df79e6418978a1d16fef9f4764e19"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:951c1133ef0bbb5eb0bc53469f510a1b6b005c0ef0e2cbe7f255a96318cc5caa"
       path: "pkg/zip"
     }
   ]
