@@ -42,6 +42,14 @@ pub fn AssetSink.add(
     .Ok(id)
 }
 
+/// The asset already retained for a part, if any.
+pub fn AssetSink.lookup(sink: AssetSink, origin_part: str) -> Option<anydoc.model.AssetId> {
+    match sink.by_part.lookup(origin_part) {
+        .Some(id) => .Some(id),
+        .None => .None,
+    }
+}
+
 /// Resolve an image relationship to its source.
 pub fn rel_image_source(
     mut pkg: anydoc.package.archive.Package,
@@ -63,13 +71,22 @@ pub fn rel_image_source(
         },
         anydoc.package.relationships.TargetMode.Internal => {},
     }
-    match anydoc.package.relationships.rel_target_bytes(mut pkg, rels, base_part, rel_id)? {
-        .Some((part, bytes)) => {
-            let media: str = media_type_for(part)
-            let id: anydoc.model.AssetId = assets.add(media, part, bytes.view_of())?
+    let target: anydoc.package.path.Target = match anydoc.package.path.resolve(base_part, rel.target) {
+        .Ok(t) => t,
+        .Err(_) => return .Ok(.None),
+    }
+    match assets.lookup(target.path) {
+        .Some(id) => return .Ok(.Some(anydoc.model.ImageSource.Asset(id))),
+        .None => {},
+    }
+    match pkg.optional_part(target.path) {
+        .Ok(.Some(bytes)) => {
+            let media: str = media_type_for(target.path)
+            let id: anydoc.model.AssetId = assets.add(media, target.path, bytes.view_of())?
             .Ok(.Some(anydoc.model.ImageSource.Asset(id)))
         },
-        .None => .Ok(.None),
+        .Ok(.None) => .Ok(.None),
+        .Err(e) => .Err(e),
     }
 }
 

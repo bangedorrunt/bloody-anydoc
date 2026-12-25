@@ -12,7 +12,7 @@ pub fn math_lines(inlines: Vec<anydoc.model.Inline>) -> Option<Vec<str>> {
             anydoc.model.Inline.Math(tex) => lines.push(tex.clone()),
             anydoc.model.Inline.LineBreak => {},
             anydoc.model.Inline.Text { text, .. } => {
-                if !anydoc.shared.text.trim_unicode(text).is_empty() {
+                if !anydoc.shared.text.trim_view_unicode(text).is_empty() {
                     return .None
                 }
             },

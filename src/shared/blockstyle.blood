@@ -93,7 +93,7 @@ pub fn StyledRun.flush(mut r: StyledRun, mut out: Vec<anydoc.model.Block>) {
             let last: u64 = 0u64
             let i: u64 = 0u64
             while i < lines.len() {
-                if !anydoc.shared.text.trim_unicode(lines[i]).is_empty() {
+                if !anydoc.shared.text.trim_view_unicode(lines[i]).is_empty() {
                     first = i
                     break
                 }
@@ -101,7 +101,7 @@ pub fn StyledRun.flush(mut r: StyledRun, mut out: Vec<anydoc.model.Block>) {
             }
             let j: u64 = lines.len()
             while j > 0u64 {
-                if !anydoc.shared.text.trim_unicode(lines[j - 1u64]).is_empty() {
+                if !anydoc.shared.text.trim_view_unicode(lines[j - 1u64]).is_empty() {
                     last = j - 1u64
                     break
                 }

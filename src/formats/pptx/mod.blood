@@ -511,7 +511,7 @@ fn parse_shapes(
                     .None => .None,
                 }
                 let has_source: bool = source.is_some()
-                if has_source || !anydoc.shared.text.trim_unicode(descr).is_empty() {
+                if has_source || !anydoc.shared.text.trim_view_unicode(descr).is_empty() {
                     let src: anydoc.model.ImageSource = match source {
                         .Some(s) => s,
                         .None => anydoc.model.ImageSource.Unavailable,

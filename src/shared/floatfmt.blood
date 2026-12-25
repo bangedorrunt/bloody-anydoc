@@ -117,113 +117,232 @@ pub fn shortest(v: f64) -> str {
     expand_decimal(raw)
 }
 
-/// Round a finite f64 to `sig` significant decimal digits and return the
-/// rounded value.
+/// Multiply a base-10^9 little-endian big integer by a small factor.
+fn mul_small(move limbs: Vec<u32>, factor: u64) -> Vec<u32> {
+    let carry: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limbs.len() {
+        let prod: u64 = limbs[i].to_u64() * factor + carry
+        limbs[i] = (prod % 1000000000u64).to_u32()
+        carry = prod / 1000000000u64
+        i = i + 1u64
+    }
+    while carry > 0u64 {
+        limbs.push((carry % 1000000000u64).to_u32())
+        carry = carry / 1000000000u64
+    }
+    limbs
+}
+
+fn limbs_from_u64(x: u64) -> Vec<u32> {
+    let limbs: Vec<u32> = []
+    let v: u64 = x
+    while v > 0u64 {
+        limbs.push((v % 1000000000u64).to_u32())
+        v = v / 1000000000u64
+    }
+    limbs
+}
+
+fn limbs_to_digits(limbs: Vec<u32>) -> str {
+    let out: str = ""
+    let top: u64 = limbs.len() - 1u64
+    out.push("${limbs[top]}")
+    let idx: i64 = top.to_i64() - 1i64
+    while idx >= 0i64 {
+        let s: str = "${limbs[idx.to_u64()]}"
+        let pad: u64 = 9u64 - s.len()
+        let z: u64 = 0u64
+        while z < pad {
+            out.push("0")
+            z = z + 1u64
+        }
+        out.push(s)
+        idx = idx - 1i64
+    }
+    out
+}
+
+/// Exact decimal digits of a nonzero finite f64 rounded to `sig` significant
+/// digits, half to even, on the binary value: (negative, sig digits, e10).
+fn exact_digits(v: f64, sig: u64) -> (bool, str, i64) {
+    let bits: u64 = std.f64.to_bits(v)
+    let negative: bool = (bits >> 63u8) != 0u64
+    let exp_bits: u64 = (bits >> 52u8) & 0x7ffu64
+    let frac: u64 = bits & 0xfffffffffffffu64
+    let m: u64 = if exp_bits == 0u64 { frac } else { frac | 0x10000000000000u64 }
+    let e2: i64 = if exp_bits == 0u64 { -1074i64 } else { exp_bits.to_i64() - 1075i64 }
+    let limbs: Vec<u32> = limbs_from_u64(m)
+    let k: i64 = 0i64
+    if e2 >= 0i64 {
+        let rem: u64 = e2.to_u64()
+        while rem >= 29u64 {
+            limbs = mul_small(move limbs, 536870912u64)
+            rem = rem - 29u64
+        }
+        if rem > 0u64 {
+            limbs = mul_small(move limbs, 1u64 << rem.to_u8())
+        }
+    } else {
+        k = -e2
+        let rem: u64 = k.to_u64()
+        while rem >= 13u64 {
+            limbs = mul_small(move limbs, 1220703125u64)
+            rem = rem - 13u64
+        }
+        if rem > 0u64 {
+            let f: u64 = 1u64
+            let j: u64 = 0u64
+            while j < rem {
+                f = f * 5u64
+                j = j + 1u64
+            }
+            limbs = mul_small(move limbs, f)
+        }
+    }
+    let ds: str = limbs_to_digits(limbs)
+    let e10: i64 = ds.len().to_i64() - 1i64 - k
+    let kept: Vec<u8> = []
+    let keep: u64 = sig
+    if ds.len() > keep {
+        let round_up: bool = false
+        let d16: u8 = ds.byte(keep)
+        if d16 > 53u8 {
+            round_up = true
+        } else if d16 == 53u8 {
+            let nonzero: bool = false
+            let j: u64 = keep + 1u64
+            while j < ds.len() {
+                if ds.byte(j) != 48u8 {
+                    nonzero = true
+                    break
+                }
+                j = j + 1u64
+            }
+            if nonzero {
+                round_up = true
+            } else {
+                let last: u8 = ds.byte(keep - 1u64)
+                round_up = ((last - 48u8) & 1u8) != 0u8
+            }
+        }
+        let i: u64 = 0u64
+        while i < keep {
+            kept.push(ds.byte(i))
+            i = i + 1u64
+        }
+        if round_up {
+            let j: i64 = keep.to_i64() - 1i64
+            let carry: bool = true
+            while j >= 0i64 && carry {
+                let idx: u64 = j.to_u64()
+                if kept[idx] == 57u8 {
+                    kept[idx] = 48u8
+                    j = j - 1i64
+                } else {
+                    kept[idx] = kept[idx] + 1u8
+                    carry = false
+                }
+            }
+            if carry {
+                let nk: Vec<u8> = [49u8]
+                for x in kept {
+                    nk.push(x)
+                }
+                kept = nk
+                let _ = kept.pop() ?? 0u8
+                e10 = e10 + 1i64
+            }
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < ds.len() {
+            kept.push(ds.byte(i))
+            i = i + 1u64
+        }
+    }
+    if keep > kept.len() {
+        kept.resize_u8(keep, 48u8)
+    }
+    let digits: str = ""
+    let i: u64 = 0u64
+    while i < kept.len() {
+        digits.push(std.text.from_scalar(kept[i].to_u32()))
+        i = i + 1u64
+    }
+    (negative, digits, e10)
+}
+
+/// Rust `format!("{v:.14e}")` for a finite f64.
+pub fn sci15(v: f64) -> str {
+    let out: str = ""
+    if v == 0.0f64 {
+        if std.f64.to_bits(v) >> 63u8 != 0u64 {
+            out.push("-")
+        }
+        out.push("0.00000000000000e0")
+        return out
+    }
+    let (negative, digits, e10) = exact_digits(v, 15u64)
+    if negative {
+        out.push("-")
+    }
+    out.push(std.text.from_scalar(digits.byte(0u64).to_u32()))
+    out.push(".")
+    let j: u64 = 1u64
+    while j < 15u64 {
+        out.push(std.text.from_scalar(digits.byte(j).to_u32()))
+        j = j + 1u64
+    }
+    out.push("e")
+    out.push("${e10}")
+    out
+}
+
+/// Round a finite f64 to `sig` significant decimal digits, half to even, on
+/// the exact binary value, and return the rounded value. Matches Rust's
+/// `format!("{v:.14e}").parse::<f64>()`.
 fn round_significant(v: f64, sig: u64) -> f64 {
     if v == 0.0f64 {
         return v
     }
-    let raw: str = std.text.show(v)
-    let s: str = raw.clone()
-    let negative: bool = s.starts_with("-")
-    if negative {
-        let vv: view str = s[1u64..]
-        let tmp: str = vv.to_owned()
-        s = tmp
-    }
-    let exp: i64 = 0i64
-    let mantissa: str = s.clone()
-    let epos: Option<u64> = try { .Some(s.find("e")?) } catch { NotFound => .None }
-    let epos2: Option<u64> = match epos {
-        .Some(p) => .Some(p),
-        .None => try { .Some(s.find("E")?) } catch { NotFound => .None },
-    }
-    match epos2 {
-        .Some(p) => {
-            let mv: view str = s[0u64..p]
-            let mv_owned: str = mv.to_owned()
-            let ev: view str = s[p + 1u64..]
-            let ev_owned: str = ev.to_owned()
-            mantissa = mv_owned
-            exp = parse_i64_or(ev_owned, 0i64)
-        },
-        .None => {},
-    }
-    let dot: Option<u64> = try { .Some(mantissa.find(".")?) } catch { NotFound => .None }
-    let int_part: str = match dot {
-        .Some(p) => {
-            let iv: view str = mantissa[0u64..p]
-            iv.to_owned()
-        },
-        .None => mantissa.clone(),
-    }
-    let frac_part: str = match dot {
-        .Some(p) => {
-            let fv: view str = mantissa[p + 1u64..]
-            fv.to_owned()
-        },
-        .None => "",
-    }
-    let digits: str = int_part.clone()
-    digits.push(frac_part)
-    let e10: i64 = exp + int_part.len().to_i64() - 1i64
-    let start: u64 = 0u64
-    while start < digits.len() && digits.byte(start) == 48u8 {
-        start = start + 1u64
-        e10 = e10 - 1i64
-    }
-    let dv: view str = digits[start..]
-    let d: str = dv.to_owned()
-    if d.len() <= sig {
-        return v
-    }
-    let keep: u64 = sig
-    let next: u8 = d.byte(keep)
-    let kept: Vec<u8> = []
-    let i: u64 = 0u64
-    while i < keep {
-        kept.push(d.byte(i))
-        i = i + 1u64
-    }
-    if next >= 53u8 {
-        let j: i64 = keep.to_i64() - 1i64
-        let carry: bool = true
-        while j >= 0i64 && carry {
-            let idx: u64 = j.to_u64()
-            if kept[idx] == 57u8 {
-                kept[idx] = 48u8
-                j = j - 1i64
-            } else {
-                kept[idx] = kept[idx] + 1u8
-                carry = false
-            }
-        }
-        if carry {
-            let nk: Vec<u8> = [49u8]
-            for x in kept {
-                nk.push(x)
-            }
-            kept = nk
-            e10 = e10 + 1i64
-        }
-    }
-    // Strip trailing zeros.
-    while kept.len() > 1u64 && kept[kept.len() - 1u64] == 48u8 {
-        let _ = kept.pop() ?? 0u8
-    }
+    let (negative, digits, e10) = exact_digits(v, sig)
     let out: str = ""
     if negative {
         out.push("-")
     }
-    let k: u64 = 0u64
-    while k < kept.len() {
-        out.push(std.text.from_scalar(kept[k].to_u32()))
-        k = k + 1u64
+    out.push(std.text.from_scalar(digits.byte(0u64).to_u32()))
+    if digits.len() > 1u64 {
+        out.push(".")
+        let j: u64 = 1u64
+        while j < digits.len() {
+            out.push(std.text.from_scalar(digits.byte(j).to_u32()))
+            j = j + 1u64
+        }
     }
     out.push("e")
-    let exp_out: i64 = e10 - (kept.len().to_i64() - 1i64)
-    out.push("${exp_out}")
+    out.push("${e10}")
     try { std.num.parse_f64(out)? } catch { std.Malformed { .. } => v }
+}
+
+/// `10f64.powi(e)` as Rust's runtime `powi` computes it: repeated squaring
+/// with a final reciprocal for negative exponents.
+pub fn powi10(e: i64) -> f64 {
+    let recip: bool = e < 0i64
+    let exp: u64 = if recip { (-e).to_u64() } else { e.to_u64() }
+    let a: f64 = 10.0f64
+    let r: f64 = 1.0f64
+    while true {
+        if (exp & 1u64) != 0u64 {
+            r = r * a
+        }
+        exp = exp >> 1u8
+        if exp == 0u64 {
+            break
+        }
+        a = a * a
+    }
+    if recip { 1.0f64 / r } else { r }
 }
 
 /// Spreadsheet float formatting: round to 15 significant decimal digits,

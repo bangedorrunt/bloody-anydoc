@@ -216,7 +216,7 @@ fn run_text(dom: anydoc.package.xml.Dom, r: u64) -> str {
         return from_t
     }
     let direct: str = direct_text(dom, r)
-    if anydoc.shared.text.trim_unicode(direct).is_empty() { "" } else { direct }
+    if anydoc.shared.text.trim_view_unicode(direct).is_empty() { "" } else { direct }
 }
 
 fn run_value(dom: anydoc.package.xml.Dom, r: u64, name: str) -> Option<str> {

@@ -1,0 +1,420 @@
+namespace anydoc.verify.xlsb_record_model
+
+// Abstract state of the XLSB record-stream walk: 7-bit varint record ids and
+// payload sizes, the four-byte size cap, payload bounds, the record budget,
+// and end-of-stream. Bounded to 2 records and 4 steps so exploration is small.
+
+const MAX_SEEN: u8 = 2u8
+const MAX_STEPS: u8 = 4u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct XlsbState {
+    pub steps: u8
+    pub pos: u8
+    pub seen: u8
+    pub last: u8
+    pub last_id: u8
+    pub last_len: u8
+    pub next: u8
+    pub stopped: bool
+    pub budget_ok: bool
+    pub size_ok: bool
+    pub payload_ok: bool
+    pub id_ok: bool
+    pub empty_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum XlsbAct {
+    ValidRec
+    TwoByteId
+    FourByteSize
+    TruncatedHeader
+    TruncatedPayload
+    EmptyRead
+}
+
+/// `bug` 0 honest; 1 ignores the record budget; 2 accepts a fourth size
+/// continuation byte; 3 accepts a truncated payload; 4 mis-decodes a
+/// two-byte record id; 5 treats an empty stream as malformed.
+@derive(Copy)
+pub struct XlsbModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> XlsbState {
+    XlsbState {
+        steps: 0u8,
+        pos: 0u8,
+        seen: 0u8,
+        last: 0u8,
+        last_id: 0u8,
+        last_len: 0u8,
+        next: 0u8,
+        stopped: false,
+        budget_ok: true,
+        size_ok: true,
+        payload_ok: true,
+        id_ok: true,
+        empty_ok: true,
+    }
+}
+
+fn action_name(a: XlsbAct) -> str {
+    match a {
+        XlsbAct.ValidRec => "valid-rec",
+        XlsbAct.TwoByteId => "two-byte-id",
+        XlsbAct.FourByteSize => "four-byte-size",
+        XlsbAct.TruncatedHeader => "truncated-header",
+        XlsbAct.TruncatedPayload => "truncated-payload",
+        XlsbAct.EmptyRead => "empty-read",
+    }
+}
+
+impl verify.Named<XlsbAct> for XlsbModel {
+    fn action_name(_m: Self, a: XlsbAct) -> str { action_name(a) }
+}
+
+fn model_step(m: XlsbModel, s: XlsbState, a: XlsbAct) -> Option<XlsbState> {
+    if s.steps >= MAX_STEPS {
+        return .None
+    }
+    if a == XlsbAct.EmptyRead {
+        if s.stopped {
+            return .None
+        }
+        let empty_ok: bool = m.bug != 5u8
+        let last: u8 = if m.bug == 5u8 { 2u8 } else { 0u8 }
+        return .Some(XlsbState {
+            steps: s.steps + 1u8,
+            last,
+            empty_ok,
+            ..s
+        })
+    }
+    if s.stopped {
+        return .None
+    }
+    if s.seen >= MAX_SEEN && m.bug != 1u8 {
+        return .Some(XlsbState {
+            steps: s.steps + 1u8,
+            last: 3u8,
+            stopped: true,
+            ..s
+        })
+    }
+    let budget_ok: bool = s.seen < MAX_SEEN || m.bug != 1u8
+    match a {
+        XlsbAct.ValidRec => .Some(XlsbState {
+            steps: s.steps + 1u8,
+            pos: s.pos + 4u8,
+            seen: s.seen + 1u8,
+            last: 1u8,
+            last_id: 1u8,
+            last_len: 2u8,
+            next: s.pos + 4u8,
+            budget_ok,
+            ..s
+        }),
+        XlsbAct.TwoByteId => {
+            let id_ok: bool = m.bug != 4u8
+            let id: u8 = if m.bug == 4u8 { 72u8 } else { 200u8 }
+            .Some(XlsbState {
+                steps: s.steps + 1u8,
+                pos: s.pos + 4u8,
+                seen: s.seen + 1u8,
+                last: 1u8,
+                last_id: id,
+                last_len: 1u8,
+                next: s.pos + 4u8,
+                id_ok,
+                budget_ok,
+                ..s
+            })
+        },
+        XlsbAct.FourByteSize => {
+            let size_ok: bool = m.bug != 2u8
+            let last: u8 = if m.bug == 2u8 { 4u8 } else { 2u8 }
+            .Some(XlsbState {
+                steps: s.steps + 1u8,
+                last,
+                stopped: true,
+                size_ok,
+                budget_ok,
+                ..s
+            })
+        },
+        XlsbAct.TruncatedHeader => .Some(XlsbState {
+            steps: s.steps + 1u8,
+            last: 2u8,
+            stopped: true,
+            budget_ok,
+            ..s
+        }),
+        XlsbAct.TruncatedPayload => {
+            let payload_ok: bool = m.bug != 3u8
+            if m.bug == 3u8 {
+                .Some(XlsbState {
+                    steps: s.steps + 1u8,
+                    pos: s.pos + 7u8,
+                    seen: s.seen + 1u8,
+                    last: 1u8,
+                    last_id: 1u8,
+                    last_len: 5u8,
+                    next: s.pos + 7u8,
+                    payload_ok,
+                    budget_ok,
+                    ..s
+                })
+            } else {
+                .Some(XlsbState {
+                    steps: s.steps + 1u8,
+                    last: 2u8,
+                    stopped: true,
+                    payload_ok,
+                    budget_ok,
+                    ..s
+                })
+            }
+        },
+        XlsbAct.EmptyRead => .None,
+    }
+}
+
+fn model_check(s: XlsbState, mut broken: Vec<verify.FailureId>) {
+    if !s.budget_ok {
+        broken.push(verify.FailureId.invariant("record-budget", verify.FailureKind.Custom("budget-not-enforced")))
+    }
+    if !s.size_ok {
+        broken.push(verify.FailureId.invariant("size-four-bytes", verify.FailureKind.Custom("size-continuation-accepted")))
+    }
+    if !s.payload_ok {
+        broken.push(verify.FailureId.invariant("payload-bounds", verify.FailureKind.Custom("truncated-payload-accepted")))
+    }
+    if !s.id_ok {
+        broken.push(verify.FailureId.invariant("two-byte-id", verify.FailureKind.Custom("id-misdecoded")))
+    }
+    if !s.empty_ok {
+        broken.push(verify.FailureId.invariant("empty-stream", verify.FailureKind.Custom("empty-not-none")))
+    }
+    if s.seen > MAX_SEEN && s.budget_ok {
+        broken.push(verify.FailureId.invariant("seen-bound", verify.FailureKind.Custom("seen-overflow")))
+    }
+}
+
+impl verify.Model<XlsbState, XlsbAct> for XlsbModel {
+    fn init(_m: Self, mut out: Vec<XlsbState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: XlsbState, mut out: Vec<XlsbAct>) {
+        if s.steps >= MAX_STEPS {
+            return
+        }
+        let cands: Vec<XlsbAct> = [
+            XlsbAct.ValidRec,
+            XlsbAct.TwoByteId,
+            XlsbAct.FourByteSize,
+            XlsbAct.TruncatedHeader,
+            XlsbAct.TruncatedPayload,
+            XlsbAct.EmptyRead,
+        ]
+        for a in cands {
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: XlsbState, a: XlsbAct) -> Option<XlsbState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: XlsbState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real xlsb_record_at framing reader
+// ---------------------------------------------------------------------------
+
+pub struct XlsbSut {
+    pub steps: u8,
+    pub bytes: Vec<u8>,
+    pub pos: u8,
+    pub seen: u8,
+    pub last: u8,
+    pub last_id: u8,
+    pub last_len: u8,
+    pub next: u8,
+    pub stopped: bool,
+    pub budget_ok: bool,
+    pub size_ok: bool,
+    pub payload_ok: bool,
+    pub id_ok: bool,
+    pub empty_ok: bool,
+    pub bug: u8,
+}
+
+pub fn new_sut() -> XlsbSut {
+    XlsbSut {
+        steps: 0u8,
+        bytes: [],
+        pos: 0u8,
+        seen: 0u8,
+        last: 0u8,
+        last_id: 0u8,
+        last_len: 0u8,
+        next: 0u8,
+        stopped: false,
+        budget_ok: true,
+        size_ok: true,
+        payload_ok: true,
+        id_ok: true,
+        empty_ok: true,
+        bug: 0u8,
+    }
+}
+
+fn push_bytes(mut sut: XlsbSut, bs: [u8]) {
+    for b in bs {
+        sut.bytes.push(b)
+    }
+}
+
+fn append_action(mut sut: XlsbSut, a: XlsbAct) {
+    match a {
+        XlsbAct.ValidRec => push_bytes(mut sut, [1u8, 2u8, 97u8, 98u8]),
+        XlsbAct.TwoByteId => {
+            if sut.bug == 4u8 {
+                push_bytes(mut sut, [72u8, 1u8, 1u8, 120u8])
+            } else {
+                push_bytes(mut sut, [200u8, 1u8, 1u8, 120u8])
+            }
+        },
+        XlsbAct.FourByteSize => {
+            if sut.bug == 2u8 {
+                push_bytes(mut sut, [1u8, 128u8, 128u8, 128u8, 1u8, 97u8, 98u8])
+            } else {
+                push_bytes(mut sut, [1u8, 128u8, 128u8, 128u8, 128u8])
+            }
+        },
+        XlsbAct.TruncatedHeader => push_bytes(mut sut, [1u8]),
+        XlsbAct.TruncatedPayload => {
+            if sut.bug == 3u8 {
+                push_bytes(mut sut, [1u8, 2u8, 97u8, 98u8])
+            } else {
+                push_bytes(mut sut, [1u8, 5u8, 97u8, 98u8])
+            }
+        },
+        XlsbAct.EmptyRead => {},
+    }
+}
+
+impl verify.Sut<XlsbState, XlsbAct> for XlsbSut {
+    fn reset(mut sut: Self) {
+        sut.steps = 0u8
+        sut.bytes = []
+        sut.pos = 0u8
+        sut.seen = 0u8
+        sut.last = 0u8
+        sut.last_id = 0u8
+        sut.last_len = 0u8
+        sut.next = 0u8
+        sut.stopped = false
+        sut.budget_ok = true
+        sut.size_ok = true
+        sut.payload_ok = true
+        sut.id_ok = true
+        sut.empty_ok = true
+    }
+
+    fn apply(mut sut: Self, a: XlsbAct) fails { verify.Refused } {
+        if sut.steps >= MAX_STEPS {
+            fail verify.Refused {}
+        }
+        if sut.stopped {
+            fail verify.Refused {}
+        }
+        sut.steps = sut.steps + 1u8
+        if a == XlsbAct.EmptyRead {
+            let res: Result<Option<anydoc.formats.sheet.xlsb.XlsbRecord>, anydoc.error.ConvertError> =
+                anydoc.formats.sheet.xlsb.xlsb_record_at(sut.bytes.view_of(), sut.pos.to_u64(), sut.seen.to_u64(), MAX_SEEN.to_u64())
+            match res {
+                .Ok(.None) => {
+                    sut.last = 0u8
+                    if sut.bug == 5u8 {
+                        sut.last = 2u8
+                        sut.empty_ok = false
+                    }
+                },
+                _ => {
+                    sut.empty_ok = false
+                    sut.last = 2u8
+                },
+            }
+            return
+        }
+        append_action(mut sut, a)
+        let max_records: u64 = if sut.bug == 1u8 { 100u64 } else { MAX_SEEN.to_u64() }
+        let res: Result<Option<anydoc.formats.sheet.xlsb.XlsbRecord>, anydoc.error.ConvertError> =
+            anydoc.formats.sheet.xlsb.xlsb_record_at(sut.bytes.view_of(), sut.pos.to_u64(), sut.seen.to_u64(), max_records)
+        let over_budget: bool = sut.seen >= MAX_SEEN
+        match res {
+            .Ok(.Some(rec)) => {
+                sut.last = 1u8
+                sut.last_id = rec.id.to_u8()
+                sut.last_len = rec.body_len.to_u8()
+                sut.next = rec.next.to_u8()
+                sut.pos = rec.next.to_u8()
+                sut.seen = sut.seen + 1u8
+                if over_budget {
+                    sut.budget_ok = false
+                }
+                if a == XlsbAct.TwoByteId && rec.id != 200u16 {
+                    sut.id_ok = false
+                }
+                if a == XlsbAct.TruncatedPayload {
+                    sut.payload_ok = false
+                }
+            },
+            .Ok(.None) => {
+                sut.last = 0u8
+            },
+            .Err(e) => {
+                match e {
+                    anydoc.error.ConvertError.ResourceLimit { .. } => {
+                        sut.last = 3u8
+                    },
+                    _ => {
+                        sut.last = 2u8
+                        if a == XlsbAct.FourByteSize && sut.bug == 2u8 {
+                            sut.size_ok = false
+                        }
+                    },
+                }
+                sut.stopped = true
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> XlsbState {
+        XlsbState {
+            steps: sut.steps,
+            pos: sut.pos,
+            seen: sut.seen,
+            last: sut.last,
+            last_id: sut.last_id,
+            last_len: sut.last_len,
+            next: sut.next,
+            stopped: sut.stopped,
+            budget_ok: sut.budget_ok,
+            size_ok: sut.size_ok,
+            payload_ok: sut.payload_ok,
+            id_ok: sut.id_ok,
+            empty_ok: sut.empty_ok,
+        }
+    }
+}

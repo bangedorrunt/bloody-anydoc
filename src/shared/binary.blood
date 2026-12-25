@@ -56,6 +56,20 @@ pub fn utf16le_units(bytes: [u8]) -> Vec<u16> {
     units
 }
 
+fn hex4(v: u32) -> str {
+    let out: str = ""
+    for i in 0..4u64 {
+        let shift: u32 = ((3u64 - i) * 4u64).to_u32()
+        let nib: u32 = (v >> shift) & 15u32
+        if nib < 10u32 {
+            out.push(std.text.from_scalar(48u32 + nib))
+        } else {
+            out.push(std.text.from_scalar(55u32 + nib))
+        }
+    }
+    out
+}
+
 fn hex8(v: u32) -> str {
     let out: str = ""
     for i in 0..8u64 {
@@ -79,6 +93,17 @@ struct DirEntry {
     child: u32
     start_sector: u32
     stream_len: u64
+}
+
+/// `cfb::internal::ObjType`'s Debug name, used in directory validation errors.
+fn obj_type_debug(t: u8) -> str {
+    match t {
+        0u8 => "Unallocated",
+        1u8 => "Storage",
+        2u8 => "Stream",
+        5u8 => "Root",
+        _ => "${t}",
+    }
 }
 
 /// A parsed OLE2 compound file: header, FAT/DIFAT, directory, and MiniFAT.
@@ -351,13 +376,29 @@ pub fn CompoundFile.open(move data: Vec<u8>) -> Result<CompoundFile, str> {
     let m: u64 = 0u64
     while m < 8u64 {
         if data[m] != magic[m] {
-            return .Err("Invalid CFB file (wrong magic number)")
+            let shown: str = "["
+            let k: u64 = 0u64
+            while k < 8u64 {
+                if k > 0u64 {
+                    shown.push(", ")
+                }
+                let b: u32 = data[k].to_u32()
+                let hi: u32 = b >> 4u32
+                let lo: u32 = b & 15u32
+                if hi > 0u32 {
+                    shown.push(std.text.from_scalar(if hi < 10u32 { 48u32 + hi } else { 87u32 + hi }))
+                }
+                shown.push(std.text.from_scalar(if lo < 10u32 { 48u32 + lo } else { 87u32 + lo }))
+                k = k + 1u64
+            }
+            shown.push("]")
+            return .Err("Invalid CFB file (wrong magic number): ${shown}")
         }
         m = m + 1u64
     }
     let byte_order: u16 = get_u16(data.view_of(), 28u64) ?? 0u16
     if byte_order != 65534u16 {
-        return .Err("Invalid CFB byte order mark (expected 0xFFFE, found 0x${hex8(byte_order.to_u32())})")
+        return .Err("Invalid CFB byte order mark (expected 0xFFFE, found 0x${hex4(byte_order.to_u32())})")
     }
     let version: u32 = (get_u16(data.view_of(), 26u64) ?? 0u16).to_u32()
     if version != 3u32 && version != 4u32 {
@@ -552,10 +593,10 @@ pub fn CompoundFile.open(move data: Vec<u8>) -> Result<CompoundFile, str> {
         let de: DirEntry = entries[sid.to_u64()].clone()
         if sid == 0u32 {
             if de.obj_type != 5u8 {
-                return .Err("Malformed directory (root entry has object type ${de.obj_type})")
+                return .Err("Malformed directory (root entry has object type ${obj_type_debug(de.obj_type)})")
             }
         } else if de.obj_type != 1u8 && de.obj_type != 2u8 {
-            return .Err("Malformed directory (non-root entry with object type ${de.obj_type})")
+            return .Err("Malformed directory (non-root entry with object type ${obj_type_debug(de.obj_type)})")
         }
         let node_is_red: bool = de.color == 0u8
         if de.left != NO_STREAM {

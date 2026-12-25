@@ -26,43 +26,61 @@ pub fn normalize(inlines: Vec<anydoc.model.Inline>, rc: anydoc.render.ctx.Ctx) -
             let st: anydoc.model.Style = if anydoc.shared.text.trim_view_unicode(text).is_empty() { anydoc.model.Style.plain() } else { style }
             if !out.is_empty() {
                 let last_idx: u64 = out.len() - 1u64
-                let merged: Option<str> = .None
-                if out[last_idx] is .Text { text: prev, style: prev_style } {
-                    if prev_style == st {
-                        merged = .Some("${prev}${text}")
-                    }
+                let merged: Option<str> = match out[last_idx] {
+                    Norm.Text { text: prev, style: prev_style } => {
+                        if prev_style == st {
+                            let m: str = std.text.with_capacity(prev.len() + text.len())
+                            m.push(prev)
+                            m.push(text)
+                            .Some(m)
+                        } else {
+                            .None
+                        }
+                    },
+                    _ => .None,
                 }
-                if merged is .Some(m) {
-                    out.truncate(last_idx)
-                    out.push(Norm.Text { text: m.clone(), style: st })
-                    continue
+                match move merged {
+                    .Some(m) => {
+                        out.truncate(last_idx)
+                        out.push(Norm.Text { text: m, style: st })
+                        continue
+                    },
+                    .None => {},
                 }
             }
             if st != anydoc.model.Style.plain() && !st.code && out.len() >= 2u64 {
                 let last_idx: u64 = out.len() - 1u64
                 let prev_idx: u64 = out.len() - 2u64
-                let bridge: bool = false
-                let ws_text: str = ""
-                if out[last_idx] is .Text { text: ws, style: s } {
-                    if s == anydoc.model.Style.plain() && anydoc.shared.text.trim_view_unicode(ws).is_empty() {
-                        if out[prev_idx] is .Text { style: ps, .. } {
-                            if ps == st {
-                                bridge = true
-                                ws_text = ws.clone()
+                let bridged: Option<str> = match out[prev_idx] {
+                    Norm.Text { text: prev_text, style: ps } => {
+                        if ps == st {
+                            match out[last_idx] {
+                                Norm.Text { text: ws, style: s } => {
+                                    if s == anydoc.model.Style.plain() && anydoc.shared.text.trim_view_unicode(ws).is_empty() {
+                                        let m2: str = std.text.with_capacity(prev_text.len() + ws.len() + text.len())
+                                        m2.push(prev_text)
+                                        m2.push(ws)
+                                        m2.push(text)
+                                        .Some(m2)
+                                    } else {
+                                        .None
+                                    }
+                                },
+                                _ => .None,
                             }
+                        } else {
+                            .None
                         }
-                    }
+                    },
+                    _ => .None,
                 }
-                if bridge {
-                    let merged2: Option<str> = .None
-                    if out[prev_idx] is .Text { text: prev_text, .. } {
-                        merged2 = .Some("${prev_text}${ws_text}${text}")
-                    }
-                    if merged2 is .Some(m2) {
+                match move bridged {
+                    .Some(m2) => {
                         out.truncate(last_idx)
-                        out[prev_idx] = Norm.Text { text: m2.clone(), style: st }
+                        out[prev_idx] = Norm.Text { text: m2, style: st }
                         continue
-                    }
+                    },
+                    .None => {},
                 }
             }
             out.push(Norm.Text { text: text.clone(), style: st })
@@ -218,7 +236,7 @@ fn render_link(
             return
         }
     }
-    if anydoc.shared.text.trim_unicode(label).is_empty() {
+    if anydoc.shared.text.trim_view_unicode(label).is_empty() {
         if is_anchor {
             return
         }

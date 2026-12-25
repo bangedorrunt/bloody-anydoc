@@ -41,7 +41,12 @@ tests).
 
 ## Requirements
 
-- Blood 0.0.21 (`export PATH="$HOME/.blood/bin:$PATH"`).
+- Blood 0.0.21. `package.lock` pins the `verify` package ref to
+  `refs/tags/v0.0.21`; if the default `blood` has auto-updated to a newer
+  toolchain (0.0.23 refuses the lock until `blood pkg update`), run the pinned
+  toolchain explicitly, e.g.
+  `export PATH="$HOME/.blood/toolchains/v0.0.21:$PATH"`. The scripts use
+  whatever `blood` is first on `PATH` and only fall back to `~/.blood/bin`.
 - Built-in Blood packages resolved from the package registry: `zip`, `csv`,
   `verify`, and `pdf` (transitive via `pdf_inspector`; declared in
   `package.blood`/`package.lock`, cached under `.blood/pkgs/`).
@@ -62,7 +67,7 @@ tests).
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check              # type/ownership/effect check
-blood test               # 576 tests (unit, fixture snapshot, property, verify model, robustness)
+blood test               # 674 tests (unit, fixture snapshot, property, verify model, robustness)
 blood lint src cli/src   # 0 warnings (advice only)
 blood build              # builds ./anydoc
 ./anydoc reference/anydoc/tests/fixtures/csv/sheet.csv
@@ -101,16 +106,21 @@ benchmarks (99 individual + 14 format totals + total), 1.05x-3.54x faster;
 full table in `reports/bench.md`.
 
 `scripts/diff.sh` builds `./anydoc` if needed and runs the differential tests
-(`src/differential_tests.blood`): 73 fixture cases (53 format fixtures across
-the 13 CSV/EPUB/DOCX/ODT/ODS/ODP/PPTX/XLSX/DOC/PPT/XLS/XLSB/RTF directories,
-10 malformed fixtures, all 8 abuse fixtures, and the 2 `NeedsOcr` PDF
-fixtures) plus 6 CLI edge cases (missing file, directory input, dangling
-`-o`/`--assets`/`-f`, unknown format) and the `--help` extension list. It
-compares stdout, exit code, and (on failure) stderr. `pdf/text.pdf` must
-succeed for both converters and match the recorded Blood pdf-inspector
-snapshot (`tests/snapshots/pdf_text.md`); its bytes differ from the reference
-binary because the reference anydoc uses pdf-inspector 1.14.2 while the Blood
-port tracks pdf-inspector main (see gaps).
+(`src/differential_tests.blood`): 114 fixture cases — 73 base cases (53 format
+fixtures across the 13 CSV/EPUB/DOCX/ODT/ODS/ODP/PPTX/XLSX/DOC/PPT/XLS/XLSB/RTF
+directories, 10 malformed fixtures, all 8 abuse fixtures, and the 2 `NeedsOcr`
+PDF fixtures) plus 41 extra fixtures under `tests/fixtures/extra/` (generated
+by `scripts/gen_diff_fixtures.py`: encoding/BOM, CSV dialects, header
+collisions, XML entities/namespaces, float/number-format edge cases, empty
+and malformed packages) — plus 6 CLI edge cases (missing file, directory
+input, dangling `-o`/`--assets`/`-f`, unknown format), the `--help` extension
+list, and a gated corpus-directory test (`ANYDOC_DIFF_CORPUS=<dir>`). It
+compares stdout, exit code, and (on failure) stderr. `scripts/diff-corpus.sh
+<dir>...` sweeps arbitrary corpus directories through the same comparison.
+`pdf/text.pdf` must succeed for both converters and match the recorded Blood
+pdf-inspector snapshot (`tests/snapshots/pdf_text.md`); its bytes differ from
+the reference binary because the reference anydoc uses pdf-inspector 1.14.2
+while the Blood port tracks pdf-inspector main (see gaps).
 
 ## Public API
 
@@ -184,6 +194,8 @@ exactly-once span invariant).
 | `src/shared/officeart.blood` | `src/shared/officeart.rs` | OfficeArt record walk and blip extraction (DOC pictures, PPT Pictures stream) |
 | `src/shared/encoding.blood` | `encoding_rs` 0.8.35 | WHATWG code-page decoding (single-byte and East Asian double-byte pages, reconsume rule) |
 | `src/shared/encoding_tables.blood` | `encoding_rs` 0.8.35 | generated hex tables for the shared code pages |
+| `src/shared/xml_encoding.blood` | `encoding_rs` 0.8.35 | XML declaration encoding labels and decoding (UTF-8/16, single-byte, CJK) |
+| `src/shared/xml_encoding_tables.blood` | `encoding_rs` 0.8.35 | generated tables for the XML encoding decoder |
 | `src/shared/math/omml.blood` | `src/shared/math/omml.rs` | OMML → LaTeX |
 | `src/shared/math/mod.blood` | `src/shared/math/mod.rs` | math-line extraction |
 | `src/formats/detect.blood` | `src/formats/detect.rs` | content-based format detection |
@@ -209,8 +221,16 @@ exactly-once span invariant).
 | `src/verify/biff_model.blood` | — | `pkg/verify` XLS BIFF record-stream model + conformance SUT over `biff_walk_step` |
 | `src/verify/rtf_lexer_model.blood` | — | `pkg/verify` RTF lexer/group state model + conformance SUT over the real lexer |
 | `src/verify/pdf_seam_model.blood` | — | `pkg/verify` PDF seam protocol model + conformance SUT over the real seam helpers |
+| `src/verify/xlsb_record_model.blood` | — | `pkg/verify` XLSB record-stream model + conformance SUT over `xlsb_record_at` |
+| `src/verify/zip_package_model.blood` | — | `pkg/verify` ZIP package part lookup model + conformance SUT over `Package.open`/`part` |
+| `src/verify/csv_sniff_model.blood` | — | `pkg/verify` CSV delimiter/header sniff model + conformance SUT over `csv.parse` |
+| `src/verify/markdown_render_model.blood` | — | `pkg/verify` Markdown block render model + conformance SUT over `document_to_markdown` |
+| `src/verify/odf_table_model.blood` | — | `pkg/verify` ODF table grid model + conformance SUT over `odf.parse` |
+| `src/verify/epub_container_model.blood` | — | `pkg/verify` EPUB container/spine model + conformance SUT over `epub.parse` |
+| `src/verify/doc_piece_model.blood` | — | `pkg/verify` DOC piece-table model + conformance SUT over `doc.parse` |
 | `cli/src/main.blood` | `examples/convert.rs` | minimal CLI for tests/differential (`-f`, `-o`, `--assets`, help/version, timing line) |
 | `src/robustness_tests.blood` | `tests/robustness.rs` | deterministic mutation smoke sweep over every fixture |
+| `src/malformed_property_tests.blood` | — | `verify.property` arbitrary-byte tests across every parser and the PDF seam |
 
 ## Verification
 
@@ -230,15 +250,21 @@ exactly-once span invariant).
   suite (59 tests), and the `numfmt` closest-rational exhaustive search
   (2,000 iterations, places 1..=4).
 - **Robustness sweep** (`src/robustness_tests.blood`): port of
-  `tests/robustness.rs` — every non-abuse fixture is converted after 25
-  deterministic byte mutations (1,625 conversions); typed errors are allowed,
-  panics/traps are not.
+  `tests/robustness.rs` — every non-abuse fixture is converted after 40
+  deterministic byte mutations across 5 mutation kinds (2,600 conversions);
+  typed errors are allowed, panics/traps are not.
+- **Malformed property tests** (`src/malformed_property_tests.blood`): 12
+  `verify.property` tests feed arbitrary bytes through XML, ZIP, CFB, CSV,
+  RTF, EPUB, ODF, DOCX, PPTX, XLSX, DOC, PPT, and the PDF seam; every input
+  must return a typed `ConvertError` or a document, never panic.
 - **Header collision** (`src/formats_tests.blood`): CSV, XLSX and ODS × 8
   collision cases keep the header row.
 - **Abuse fixtures** (`src/formats_tests.blood`): all 8 abuse fixtures return
   `ResourceLimit` and match the Rust reference in the differential harness.
-- **Differential harness** (`src/differential_tests.blood`): 73 fixture cases
-  plus 6 CLI edge cases and the `--help` extension list.
+- **Differential harness** (`src/differential_tests.blood`): 114 fixture cases
+  (73 base + 41 extra under `tests/fixtures/extra/`), 6 CLI edge cases, the
+  `--help` extension list, and the gated corpus-directory test
+  (`scripts/diff-corpus.sh`).
 - **Property tests** (`src/property_tests.blood`): `gfm_slug`,
   `sanitize_id`, `clean_text`, `backtick_fence`, CSV delimiter sniffing,
   header detection, and `escape_text`.
@@ -334,6 +360,43 @@ exactly-once span invariant).
   (`skip-extraction`, `encrypted-to-malformed`, `drop-newline`,
   `wrong-type-name`, `empty-as-ok`) caught by `verify.breaks`; honest proof
   survives; five broken SUTs caught as `ConformDrift`.
+- **`pkg/verify` XLSB record model** (`src/verify/xlsb_record_model.blood` +
+  `xlsb_record_model_tests.blood`): bounded XLSB record-stream walk over the
+  real `xlsb_record_at`; five planted bugs caught; three broken SUTs caught.
+- **`pkg/verify` ZIP package model** (`src/verify/zip_package_model.blood` +
+  `zip_package_model_tests.blood`): package part lookup over a synthetic ZIP
+  with a corrupt optional part, exercising the real `Package.open`/`part`/
+  `optional_part`/`required_part`/`has_part`; five planted bugs caught; three
+  broken SUTs caught.
+- **`pkg/verify` CSV sniff model** (`src/verify/csv_sniff_model.blood` +
+  `csv_sniff_model_tests.blood`): delimiter/header sniffing over the real
+  `csv.parse`; five planted bugs caught; three broken SUTs caught.
+- **`pkg/verify` Markdown render model** (`src/verify/markdown_render_model.blood` +
+  `markdown_render_model_tests.blood`): block rendering over the real
+  `document_to_markdown`; five planted bugs caught; three broken SUTs caught.
+- **`pkg/verify` ODF table model** (`src/verify/odf_table_model.blood` +
+  `odf_table_model_tests.blood`): row/column repeats, covered cells, spans,
+  and gaps over the real `odf.parse` on a synthetic ODS; five planted bugs
+  caught; three broken SUTs caught.
+- **`pkg/verify` EPUB container model** (`src/verify/epub_container_model.blood` +
+  `epub_container_model_tests.blood`): spine order, dedup, missing/unknown
+  parts, no-body/no-HTML chapters, and title handling over the real
+  `epub.parse` on a synthetic EPUB; five planted bugs caught; three broken
+  SUTs caught.
+- **`pkg/verify` DOC piece model** (`src/verify/doc_piece_model.blood` +
+  `doc_piece_model_tests.blood`): compressed/wide/surrogate pieces, `Prc`
+  grpprl, and `Prm0` over the real `doc.parse` on a synthetic OLE2 CFB; five
+  planted bugs caught; three broken SUTs caught.
+- **Encoding and formatting parity tests**: CSV UTF-16/Windows-1252 BOM
+  sniffing and BOM stripping (`src/formats_tests.blood`), mixed-column
+  header repeat detection and encoding reconsume stride/GBK four-byte
+  decoding (`src/shared_tests.blood`), XML declared-encoding decoding and
+  BOM precedence (`src/package_tests.blood`), ties-to-even 15-digit float
+  rounding, `sci15`, and `powi10` (`src/shared/floatfmt_tests.blood`), and
+  spreadsheet number-format ties (`src/formats/sheet_tests.blood`). The XML
+  decoder was verified against 138,984 encoding vectors and 1,176 labels
+  from `encoding_rs` 0.8.35; the float formatter against 20,025 vectors and
+  632 `powi` exponents from Rust.
 
 ## Documented gaps and divergences
 
@@ -364,6 +427,9 @@ exactly-once span invariant).
   extract), Rust anydoc extracts 112/119; 0 Blood-only no-text, 3
   Blood-only extract (2108.09750, 2112.13213, 2603.20105), 4 both no-text
   (1308.1237, 20261121174542-mikasa-learninglean4, 2112.02947, 2503.04628).
+  On byte-mutated PDFs the Blood pdf-inspector parser is more tolerant than
+  pdf-inspector 1.14.2 and can emit different bold markers; the anydoc seam
+  itself matches the reference `src/formats/pdf.rs`.
 - **Legacy format gaps**: all legacy parsers are ported with no stubs. The
   CFB reader implements the `cfb` crate's permissive mode (header, FAT/DIFAT,
   directory tree with sorted root-storage traversal, mini stream reading only
@@ -387,13 +453,9 @@ exactly-once span invariant).
   fatal `ResourceLimit`. The blanket EOCD rewrite in `docx.parse` and the
   blanket `not a readable workbook container` mapping in `sheet.parse` are
   removed, preserving the underlying zip error detail. The reader keeps the
-  reference limits (100,000 entries, 128 MiB per entry, 512 MiB total) and a
-  1 GiB archive byte cap; the central-directory size threshold assumes a
-  128-byte entry record and is only reachable with absurd EOCD64 values.
-- **Spreadsheet float formatting**: `numfmt` uses `std.text.fmt_f64_sci`
-  (half-away rounding) instead of Rust `{:.14e}` (ties-to-even); only exact
-  15-significant-digit decimal ties could differ. `render_scientific` uses
-  `std.f64.pow` vs Rust `powi`; all ported cases match.
+  reference limits (100,000 entries, 128 MiB per entry, 512 MiB total); the
+  central-directory size threshold assumes a 128-byte entry record and is
+  only reachable with absurd EOCD64 values.
 - **XML entity overflow**: numeric character references accumulate with
   checked arithmetic and fall through to literal text on overflow
   (`&#x100000000;`, `&#99999999999;`), matching Rust. There is no entity
@@ -424,9 +486,6 @@ exactly-once span invariant).
   bytes.
 - **Logging**: reference `log::debug`/`log::warn` calls are omitted; they do
   not change conversion behavior.
-- **XML encoding**: the lenient DOM parser handles UTF-8, UTF-16LE/BE BOMs,
-  and a `windows-1252`/`latin1` declaration; other declared encodings fall
-  back to lossy UTF-8 (the reference uses `encoding_rs`).
 - **API shape**: `to_markdown_bytes`/`to_document` take `Option<Format>`
   rather than `impl Into<Option<Format>>`; `Format::from_path` takes `str`.
 - **CLI**: minimal mirror of `examples/convert.rs` (`<file>`, `-f/--format`,

@@ -1,0 +1,94 @@
+namespace anydoc.verify.markdown_render_model
+
+test "markdown render model: exhaustive exploration and conformance over real renderer" {
+    let model = MdModel { bug: 0 }
+    let sp = verify.spec<MdModel, MdState, MdAct>(model)
+    let found = sp.try_explore(.{ name: "markdown_render_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "markdown_render_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "markdown render model: planted anchor bug is caught" {
+    let mutant = verify.spec<MdModel, MdState, MdAct>(MdModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "md_model_mutant_anchor" }).verdict
+    let verdict = verify.breaks("reuse-anchor", proof, op: .Some("anchor-dedupe"), kind: .Some(verify.FailureKind.Custom("duplicate-anchor")))
+    verdict.assert_caught()
+}
+
+test "markdown render model: planted fence bug is caught" {
+    let mutant = verify.spec<MdModel, MdState, MdAct>(MdModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "md_model_mutant_fence" }).verdict
+    let verdict = verify.breaks("short-fence", proof, op: .Some("fence-length"), kind: .Some(verify.FailureKind.Custom("fence-too-short")))
+    verdict.assert_caught()
+}
+
+test "markdown render model: planted list bug is caught" {
+    let mutant = verify.spec<MdModel, MdState, MdAct>(MdModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "md_model_mutant_list" }).verdict
+    let verdict = verify.breaks("flatten-list", proof, op: .Some("list-nesting"), kind: .Some(verify.FailureKind.Custom("list-flattened")))
+    verdict.assert_caught()
+}
+
+test "markdown render model: planted note bug is caught" {
+    let mutant = verify.spec<MdModel, MdState, MdAct>(MdModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "md_model_mutant_note" }).verdict
+    let verdict = verify.breaks("drop-note", proof, op: .Some("note-definition"), kind: .Some(verify.FailureKind.Custom("note-dropped")))
+    verdict.assert_caught()
+}
+
+test "markdown render model: planted table bug is caught" {
+    let mutant = verify.spec<MdModel, MdState, MdAct>(MdModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "md_model_mutant_table" }).verdict
+    let verdict = verify.breaks("drop-table", proof, op: .Some("table-render"), kind: .Some(verify.FailureKind.Custom("table-dropped")))
+    verdict.assert_caught()
+}
+
+test "markdown render model: honest proof survives the mutation gate" {
+    let honest = verify.spec<MdModel, MdState, MdAct>(MdModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "md_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "markdown render model: conformance catches a broken SUT that reuses anchors" {
+    let sp = verify.spec<MdModel, MdState, MdAct>(MdModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "md_model_sut_anchor" })
+    let broken = new_sut()
+    broken.bug = 1u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "md_model_sut_anchor" })
+    let verdict = verify.breaks("sut-reuse-anchor", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "markdown render model: conformance catches a broken SUT that flattens lists" {
+    let sp = verify.spec<MdModel, MdState, MdAct>(MdModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "md_model_sut_list" })
+    let broken = new_sut()
+    broken.bug = 3u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "md_model_sut_list" })
+    let verdict = verify.breaks("sut-flatten-list", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "markdown render model: conformance catches a broken SUT that drops tables" {
+    let sp = verify.spec<MdModel, MdState, MdAct>(MdModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "md_model_sut_table" })
+    let broken = new_sut()
+    broken.bug = 5u8
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "md_model_sut_table" })
+    let verdict = verify.breaks("sut-drop-table", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

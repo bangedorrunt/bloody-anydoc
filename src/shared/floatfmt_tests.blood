@@ -42,3 +42,33 @@ test "floatfmt: time of day and durations" {
     let neg: f64 = -0.5
     assert anydoc.shared.floatfmt.duration_days(neg) == "-12:00:00"
 }
+
+test "floatfmt: spreadsheet ties round half to even" {
+    assert anydoc.shared.floatfmt.spreadsheet(100000000000004.5) == "100000000000004"
+    assert anydoc.shared.floatfmt.spreadsheet(100000000000005.5) == "100000000000006"
+    assert anydoc.shared.floatfmt.spreadsheet(100000000000006.5) == "100000000000006"
+    assert anydoc.shared.floatfmt.spreadsheet(123456789012344.5) == "123456789012344"
+    assert anydoc.shared.floatfmt.spreadsheet(999999999999999.5) == "1000000000000000"
+    assert anydoc.shared.floatfmt.spreadsheet(-100000000000004.5) == "-100000000000004"
+    assert anydoc.shared.floatfmt.spreadsheet(5e-324) == "0.${std.text.repeat("0", 323u64)}5"
+}
+
+test "floatfmt: sci15 matches Rust fixed scientific formatting" {
+    assert anydoc.shared.floatfmt.sci15(100000000000004.5) == "1.00000000000004e14"
+    assert anydoc.shared.floatfmt.sci15(100000000000005.5) == "1.00000000000006e14"
+    assert anydoc.shared.floatfmt.sci15(5e-324) == "4.94065645841247e-324"
+    assert anydoc.shared.floatfmt.sci15(12.0) == "1.20000000000000e1"
+    assert anydoc.shared.floatfmt.sci15(0.0) == "0.00000000000000e0"
+    assert anydoc.shared.floatfmt.sci15(-0.0) == "-0.00000000000000e0"
+    assert anydoc.shared.floatfmt.sci15(1.7976931348623157e308) == "1.79769313486232e308"
+}
+
+test "floatfmt: powi10 matches Rust runtime powi" {
+    assert std.f64.to_bits(anydoc.shared.floatfmt.powi10(-323i64)) == 0u64
+    assert std.f64.to_bits(anydoc.shared.floatfmt.powi10(-308i64)) == 0x000730d67819e8d1u64
+    assert std.f64.to_bits(anydoc.shared.floatfmt.powi10(-1i64)) == 0x3fb999999999999au64
+    assert std.f64.to_bits(anydoc.shared.floatfmt.powi10(0i64)) == 0x3ff0000000000000u64
+    assert std.f64.to_bits(anydoc.shared.floatfmt.powi10(33i64)) == 5100510072459938205u64
+    assert std.f64.to_bits(anydoc.shared.floatfmt.powi10(308i64)) == 0x7fe1ccf385ebc8a3u64
+    assert std.f64.to_bits(anydoc.shared.floatfmt.powi10(309i64)) == 0x7ff0000000000000u64
+}

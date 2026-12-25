@@ -53,14 +53,64 @@ test "robustness: mutated fixtures never panic" {
                 continue
             }
             let k: u64 = 0u64
-            while k < 25u64 {
+            while k < 40u64 {
                 let bytes: Vec<u8> = original.clone()
-                let burst: u64 = 1u64 + (rng.next() % 8u64)
-                let b: u64 = 0u64
-                while b < burst {
+                let kind: u64 = rng.next() % 5u64
+                if kind == 0u64 {
+                    let burst: u64 = 1u64 + (rng.next() % 8u64)
+                    let b: u64 = 0u64
+                    while b < burst {
+                        let pos: u64 = rng.next() % bytes.len()
+                        bytes[pos] = (rng.next() & 0xFFu64).to_u8()
+                        b = b + 1u64
+                    }
+                } else if kind == 1u64 {
+                    let cut: u64 = rng.next() % bytes.len()
+                    let keep: u64 = if cut > 1u64 { cut } else { 1u64 }
+                    bytes.truncate(keep)
+                } else if kind == 2u64 {
                     let pos: u64 = rng.next() % bytes.len()
-                    bytes[pos] = (rng.next() & 0xFFu64).to_u8()
-                    b = b + 1u64
+                    let n: u64 = 1u64 + (rng.next() % 8u64)
+                    let ins: Vec<u8> = []
+                    let i2: u64 = 0u64
+                    while i2 < n {
+                        ins.push((rng.next() & 0xFFu64).to_u8())
+                        i2 = i2 + 1u64
+                    }
+                    let out: Vec<u8> = []
+                    let j: u64 = 0u64
+                    while j < bytes.len() {
+                        if j == pos {
+                            for x in ins {
+                                out.push(x)
+                            }
+                        }
+                        out.push(bytes[j])
+                        j = j + 1u64
+                    }
+                    bytes = out
+                } else if kind == 3u64 {
+                    let pos: u64 = rng.next() % bytes.len()
+                    let n: u64 = 1u64 + (rng.next() % 16u64)
+                    let end: u64 = if pos + n < bytes.len() { pos + n } else { bytes.len() }
+                    let out: Vec<u8> = []
+                    let j: u64 = 0u64
+                    while j < bytes.len() {
+                        if j < pos || j >= end {
+                            out.push(bytes[j])
+                        }
+                        j = j + 1u64
+                    }
+                    bytes = out
+                } else {
+                    let pos: u64 = rng.next() % bytes.len()
+                    let n: u64 = 1u64 + (rng.next() % 16u64)
+                    let end: u64 = if pos + n < bytes.len() { pos + n } else { bytes.len() }
+                    let j: u64 = pos
+                    while j < end {
+                        bytes[j] = 0u8
+                        j = j + 1u64
+                    }
                 }
                 if rng.next() % 4u64 == 0u64 {
                     let cut: u64 = rng.next() % bytes.len()

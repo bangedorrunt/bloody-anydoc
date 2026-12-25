@@ -147,7 +147,7 @@ pub fn clean_text_owned(move text: str) -> str {
         let i: u64 = 0u64
         while i < text.len() {
             let b: u8 = text.byte(i)
-            if b < 32u8 || b == 127u8 {
+            if (b < 32u8 && b != 9u8) || b == 127u8 {
                 needs = true
                 break
             }
@@ -156,8 +156,66 @@ pub fn clean_text_owned(move text: str) -> str {
         if !needs {
             return text
         }
+        return clean_text(text)
+    }
+    let needs: bool = false
+    for ch in text.chars() {
+        let c: u32 = ch.to_u64().to_u32()
+        if c == 160u32 || c == 173u32 || c == 8203u32 || c == 65279u32 || c == 10u32 || c == 13u32 || is_control(c) {
+            needs = true
+            break
+        }
+    }
+    if !needs {
+        return text
     }
     clean_text(text)
+}
+
+/// `collapse_ws(clean_text(text))` in one pass, reusing `text` when clean.
+pub fn clean_collapse_ws(text: str) -> str {
+    if is_ascii_str(text) {
+        let needs: bool = false
+        let prev_ws: bool = false
+        let i: u64 = 0u64
+        while i < text.len() {
+            let b: u8 = text.byte(i)
+            if b < 32u8 || b == 127u8 {
+                needs = true
+                break
+            }
+            let ws: bool = b == 32u8
+            if ws && prev_ws {
+                needs = true
+                break
+            }
+            prev_ws = ws
+            i = i + 1u64
+        }
+        if !needs {
+            return text.clone()
+        }
+        return collapse_ws(clean_text(text))
+    }
+    let needs: bool = false
+    let prev_ws: bool = false
+    for ch in text.chars() {
+        let c: u32 = ch.to_u64().to_u32()
+        if c == 160u32 || c == 173u32 || c == 8203u32 || c == 65279u32 || c == 9u32 || c == 10u32 || c == 13u32 || is_control(c) {
+            needs = true
+            break
+        }
+        let ws: bool = is_whitespace(c)
+        if ws && (prev_ws || c != 32u32) {
+            needs = true
+            break
+        }
+        prev_ws = ws
+    }
+    if !needs {
+        return text.clone()
+    }
+    collapse_ws(clean_text(text))
 }
 
 /// Collapse whitespace runs to single spaces.

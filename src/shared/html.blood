@@ -254,7 +254,7 @@ fn parse_declarations(body: str) -> DeclProps {
             .Some(pos) => {
                 let afterv: view str = value[pos + 1u64..]
                 let after: str = afterv.to_owned()
-                if anydoc.shared.text.trim_unicode(after) == "important" {
+                if anydoc.shared.text.trim_view_unicode(after) == "important" {
                     important = true
                 }
                 let beforev: view str = value[0u64..pos]
@@ -336,15 +336,14 @@ fn keeps_paragraph(inlines: Vec<anydoc.model.Inline>) -> bool {
 fn at_space_boundary(inlines: Vec<anydoc.model.Inline>, start: bool) -> bool {
     let i: u64 = inlines.len()
     while i > 0u64 {
-        let cur: anydoc.model.Inline = inlines[i - 1u64].clone()
-        match cur {
+        match inlines[i - 1u64] {
             anydoc.model.Inline.Anchor(_) => {},
             anydoc.model.Inline.Text { text, .. } => {
                 if text.is_empty() {
                     i = i - 1u64
                     continue
                 }
-                return text.trim_end().len() < text.len()
+                return anydoc.shared.text.trim_end_view_unicode(text).len() < text.len()
             },
             anydoc.model.Inline.LineBreak => return true,
             anydoc.model.Inline.Link { content, .. } => {
@@ -363,8 +362,7 @@ fn at_space_boundary(inlines: Vec<anydoc.model.Inline>, start: bool) -> bool {
 
 fn flush_paragraph(mut b: Builder) {
     if !b.inlines.is_empty() {
-        let inlines: Vec<anydoc.model.Inline> = b.inlines.clone()
-        b.inlines = []
+        let inlines: Vec<anydoc.model.Inline> = std.mem.take(mut b.inlines)
         if keeps_paragraph(inlines) {
             b.blocks.push(anydoc.model.Block.Paragraph(inlines))
         }
@@ -485,13 +483,18 @@ fn walk_children(
 }
 
 fn push_text(mut b: Builder, text: str, delta: anydoc.shared.delta.StyleDelta) {
-    let collapsed: str = anydoc.shared.text.collapse_ws(anydoc.shared.text.clean_text(text))
+    let collapsed: str = anydoc.shared.text.clean_collapse_ws(text)
     if collapsed.is_empty() {
         return
     }
     let boundary: bool = at_space_boundary(b.inlines, b.start_boundary)
     let final_text: str = if boundary {
-        collapsed.trim_start().clone()
+        let trimmed: view str = anydoc.shared.text.trim_start_view_unicode(collapsed)
+        if trimmed.len() < collapsed.len() {
+            trimmed.to_owned()
+        } else {
+            collapsed
+        }
     } else {
         collapsed
     }
@@ -518,8 +521,7 @@ fn walk_elem(
     if local == "h1" || local == "h2" || local == "h3" || local == "h4" || local == "h5" || local == "h6" {
         flush_paragraph(mut b)
         let lv: view str = local[1u64..]
-        let lv_owned: str = lv.to_owned()
-        let level: u8 = try { std.text.parse_u64(lv_owned)? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }.to_u8()
+        let level: u8 = try { std.text.parse_u64(lv)? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }.to_u8()
         let (content, env2) = inline_children(ctx, move env, mut b, elem, delta, true)?
         env = env2
         anydoc.shared.delta.rebase_emphasis(mut content, delta.resolve())
@@ -548,8 +550,7 @@ fn walk_elem(
     } else if local == "p" {
         flush_paragraph(mut b)
         push_anchor(mut b, env, elem, ctx.dom)
-        let content: Vec<anydoc.model.Inline> = b.inlines.clone()
-        b.inlines = []
+        let content: Vec<anydoc.model.Inline> = std.mem.take(mut b.inlines)
         let (more, env2) = inline_children(ctx, move env, mut b, elem, delta, true)?
         env = env2
         content.append_move(move more)
@@ -563,7 +564,11 @@ fn walk_elem(
         b.blocks.append_move(move lists)
     } else if local == "table" {
         flush_paragraph(mut b)
-        for cid in ctx.dom.child_elems(elem) {
+        for c in ctx.dom.elems[elem].children {
+            let cid: u64 = match c {
+                .Elem(e) => e,
+                .Text(_) => continue,
+            }
             if ctx.dom.elems[cid].local == "caption" {
                 let (content, env2) = inline_children(ctx, move env, mut b, cid, delta, true)?
                 env = env2
@@ -589,7 +594,7 @@ fn walk_elem(
     } else if local == "pre" {
         flush_paragraph(mut b)
         let text: str = ctx.dom.text(elem)
-        if !anydoc.shared.text.trim_unicode(text).is_empty() {
+        if !anydoc.shared.text.trim_view_unicode(text).is_empty() {
             b.blocks.push(anydoc.model.Block.CodeBlock { lang: .None, text })
         }
     } else if local == "hr" {
@@ -630,7 +635,7 @@ fn walk_inline(
     delta: anydoc.shared.delta.StyleDelta,
 ) -> Result<HtmlEnv, anydoc.error.ConvertError> {
     push_anchor(mut b, env, elem, ctx.dom)
-    let local: str = ctx.dom.elems[elem].local.clone()
+    let local: view str = ctx.dom.elems[elem].local
     if local == "br" {
         b.inlines.push(anydoc.model.Inline.LineBreak)
         return .Ok(env)
@@ -643,7 +648,7 @@ fn walk_inline(
             .None => match ctx.dom.attr_any(elem, "href") { .Some(v) => v, .None => "" },
         }
         let source_opt: Option<anydoc.model.ImageSource> = HtmlEnv.image_source(mut env, src)?
-        if source_opt.is_some() || !anydoc.shared.text.trim_unicode(alt).is_empty() {
+        if source_opt.is_some() || !anydoc.shared.text.trim_view_unicode(alt).is_empty() {
             let source: anydoc.model.ImageSource = match source_opt {
                 .Some(s) => s,
                 .None => anydoc.model.ImageSource.Unavailable,
@@ -717,9 +722,11 @@ fn parse_list(
 ) -> Result<(Vec<anydoc.model.Block>, HtmlEnv), anydoc.error.ConvertError> {
     let ordered: bool = ctx.dom.elems[elem].local == "ol"
     let items: Vec<u64> = []
-    for cid in ctx.dom.child_elems(elem) {
-        if ctx.dom.elems[cid].local == "li" {
-            items.push(cid)
+    for c in ctx.dom.elems[elem].children {
+        if c is .Elem(cid) {
+            if ctx.dom.elems[cid].local == "li" {
+                items.push(cid)
+            }
         }
     }
     if items.is_empty() {
@@ -836,17 +843,23 @@ fn parse_table(
     let row_elems: Vec<(u64, bool, u64)> = []
     let group: u64 = 0u64
     let in_implicit_group: bool = false
-    for child in ctx.dom.child_elems(elem) {
-        let cl: str = ctx.dom.elems[child].local.clone()
+    for c in ctx.dom.elems[elem].children {
+        let child: u64 = match c {
+            .Elem(e) => e,
+            .Text(_) => continue,
+        }
+        let cl: view str = ctx.dom.elems[child].local
         if cl == "thead" || cl == "tbody" || cl == "tfoot" {
             if in_implicit_group {
                 in_implicit_group = false
                 group = group + 1u64
             }
             let in_head: bool = cl == "thead"
-            for tr in ctx.dom.child_elems(child) {
-                if ctx.dom.elems[tr].local == "tr" {
-                    row_elems.push((tr, in_head, group))
+            for c2 in ctx.dom.elems[child].children {
+                if c2 is .Elem(tr) {
+                    if ctx.dom.elems[tr].local == "tr" {
+                        row_elems.push((tr, in_head, group))
+                    }
                 }
             }
             group = group + 1u64
@@ -874,8 +887,12 @@ fn parse_table(
         builder.next_row()
         let all_th: bool = true
         let any_cell: bool = false
-        for cell in ctx.dom.child_elems(tr) {
-            let cl: str = ctx.dom.elems[cell].local.clone()
+        for c3 in ctx.dom.elems[tr].children {
+            let cell: u64 = match c3 {
+                .Elem(e) => e,
+                .Text(_) => continue,
+            }
+            let cl: view str = ctx.dom.elems[cell].local
             if cl != "td" && cl != "th" {
                 continue
             }
@@ -931,7 +948,7 @@ fn parse_table(
 
 fn merge_inline_tag(dom: anydoc.package.xml.Dom, elem: u64, delta_in: anydoc.shared.delta.StyleDelta) -> anydoc.shared.delta.StyleDelta {
     let delta: anydoc.shared.delta.StyleDelta = delta_in
-    let local: str = dom.elems[elem].local.clone()
+    let local: view str = dom.elems[elem].local
     if local == "b" || local == "strong" {
         delta.bold = .Some(true)
     } else if local == "i" || local == "em" || local == "cite" || local == "dfn" || local == "var" {
@@ -1003,9 +1020,11 @@ fn is_block_tag(name: str) -> bool {
 }
 
 fn has_block_children(dom: anydoc.package.xml.Dom, elem: u64) -> bool {
-    for cid in dom.child_elems(elem) {
-        if is_block_tag(dom.elems[cid].local.clone()) {
-            return true
+    for c in dom.elems[elem].children {
+        if c is .Elem(cid) {
+            if is_block_tag(dom.elems[cid].local) {
+                return true
+            }
         }
     }
     false

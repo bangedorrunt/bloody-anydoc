@@ -1,0 +1,609 @@
+namespace anydoc.verify.doc_piece_model
+
+// Abstract state of the DOC piece table: compressed vs wide pieces, UTF-16
+// surrogate pairs, complex Prc and Prm0 property modifiers, and the text
+// extracted from the concatenated CP ranges. Bounded to 3 pieces.
+
+const MAX_STEPS: u8 = 3u8
+const TEXT_BASE: u64 = 0x800u64
+const SECTOR_LEN: u64 = 4096u64
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct DocState {
+    pub steps: u8
+    pub pieces: u8
+    pub chars: u8
+    pub last_code: u8
+    pub bold_chars: u8
+    pub compressed_ok: bool
+    pub wide_ok: bool
+    pub surrogate_ok: bool
+    pub prc_ok: bool
+    pub prm0_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum DocAct {
+    CompPiece
+    WidePiece
+    SurrogatePiece
+    PrcPiece
+    Prm0Piece
+}
+
+/// `bug` 0 honest; 1 compressed FC not halved; 2 wide piece emitted
+/// compressed; 3 lone high surrogate; 4 Prc grpprl empty; 5 Prm0 dropped.
+@derive(Copy)
+pub struct DocModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> DocState {
+    DocState {
+        steps: 0u8,
+        pieces: 0u8,
+        chars: 0u8,
+        last_code: 0u8,
+        bold_chars: 0u8,
+        compressed_ok: true,
+        wide_ok: true,
+        surrogate_ok: true,
+        prc_ok: true,
+        prm0_ok: true,
+    }
+}
+
+fn action_name(a: DocAct) -> str {
+    match a {
+        DocAct.CompPiece => "compressed-piece",
+        DocAct.WidePiece => "wide-piece",
+        DocAct.SurrogatePiece => "surrogate-piece",
+        DocAct.PrcPiece => "prc-piece",
+        DocAct.Prm0Piece => "prm0-piece",
+    }
+}
+
+impl verify.Named<DocAct> for DocModel {
+    fn action_name(_m: Self, a: DocAct) -> str { action_name(a) }
+}
+
+fn model_step(m: DocModel, s: DocState, a: DocAct) -> Option<DocState> {
+    if s.steps >= MAX_STEPS {
+        return .None
+    }
+    match a {
+        DocAct.CompPiece => {
+            if m.bug == 1u8 {
+                .Some(DocState {
+                    steps: s.steps + 1u8,
+                    pieces: s.pieces + 1u8,
+                    compressed_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(DocState {
+                    steps: s.steps + 1u8,
+                    pieces: s.pieces + 1u8,
+                    chars: s.chars + 2u8,
+                    last_code: 2u8,
+                    ..s
+                })
+            }
+        },
+        DocAct.WidePiece => {
+            if m.bug == 2u8 {
+                .Some(DocState {
+                    steps: s.steps + 1u8,
+                    pieces: s.pieces + 1u8,
+                    wide_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(DocState {
+                    steps: s.steps + 1u8,
+                    pieces: s.pieces + 1u8,
+                    chars: s.chars + 2u8,
+                    last_code: 4u8,
+                    ..s
+                })
+            }
+        },
+        DocAct.SurrogatePiece => {
+            if m.bug == 3u8 {
+                .Some(DocState {
+                    steps: s.steps + 1u8,
+                    pieces: s.pieces + 1u8,
+                    chars: s.chars + 1u8,
+                    last_code: 10u8,
+                    surrogate_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(DocState {
+                    steps: s.steps + 1u8,
+                    pieces: s.pieces + 1u8,
+                    chars: s.chars + 1u8,
+                    last_code: 9u8,
+                    ..s
+                })
+            }
+        },
+        DocAct.PrcPiece => {
+            if m.bug == 4u8 {
+                .Some(DocState {
+                    steps: s.steps + 1u8,
+                    pieces: s.pieces + 1u8,
+                    chars: s.chars + 2u8,
+                    last_code: 6u8,
+                    prc_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(DocState {
+                    steps: s.steps + 1u8,
+                    pieces: s.pieces + 1u8,
+                    chars: s.chars + 2u8,
+                    last_code: 6u8,
+                    bold_chars: s.bold_chars + 2u8,
+                    ..s
+                })
+            }
+        },
+        DocAct.Prm0Piece => {
+            if m.bug == 5u8 {
+                .Some(DocState {
+                    steps: s.steps + 1u8,
+                    pieces: s.pieces + 1u8,
+                    chars: s.chars + 2u8,
+                    last_code: 8u8,
+                    prm0_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(DocState {
+                    steps: s.steps + 1u8,
+                    pieces: s.pieces + 1u8,
+                    chars: s.chars + 2u8,
+                    last_code: 8u8,
+                    bold_chars: s.bold_chars + 2u8,
+                    ..s
+                })
+            }
+        },
+    }
+}
+
+fn model_check(s: DocState, mut broken: Vec<verify.FailureId>) {
+    if !s.compressed_ok {
+        broken.push(verify.FailureId.invariant("compressed", verify.FailureKind.Custom("compressed-fc-unhalved")))
+    }
+    if !s.wide_ok {
+        broken.push(verify.FailureId.invariant("wide", verify.FailureKind.Custom("wide-marked-compressed")))
+    }
+    if !s.surrogate_ok {
+        broken.push(verify.FailureId.invariant("surrogate", verify.FailureKind.Custom("surrogate-split")))
+    }
+    if !s.prc_ok {
+        broken.push(verify.FailureId.invariant("prc", verify.FailureKind.Custom("prc-ignored")))
+    }
+    if !s.prm0_ok {
+        broken.push(verify.FailureId.invariant("prm0", verify.FailureKind.Custom("prm0-ignored")))
+    }
+}
+
+impl verify.Model<DocState, DocAct> for DocModel {
+    fn init(_m: Self, mut out: Vec<DocState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: DocState, mut out: Vec<DocAct>) {
+        if s.steps >= MAX_STEPS {
+            return
+        }
+        let cands: Vec<DocAct> = [
+            DocAct.CompPiece,
+            DocAct.WidePiece,
+            DocAct.SurrogatePiece,
+            DocAct.PrcPiece,
+            DocAct.Prm0Piece,
+        ]
+        for a in cands {
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: DocState, a: DocAct) -> Option<DocState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: DocState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real DOC parser on a synthetic OLE2 compound file
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct DocPiece {
+    pub cp_start: u8
+    pub cp_end: u8
+    pub fc_raw: u32
+    pub prm: u16
+}
+
+pub struct DocSut {
+    pub steps: u8,
+    pub pieces: u8,
+    pub compressed_ok: bool,
+    pub wide_ok: bool,
+    pub surrogate_ok: bool,
+    pub prc_ok: bool,
+    pub prm0_ok: bool,
+    pub bug: u8,
+    pub entries: Vec<DocPiece>,
+    pub text_bytes: Vec<u8>,
+    pub total_cp: u8,
+    pub prc_bold: bool,
+}
+
+pub fn new_sut() -> DocSut {
+    DocSut {
+        steps: 0u8,
+        pieces: 0u8,
+        compressed_ok: true,
+        wide_ok: true,
+        surrogate_ok: true,
+        prc_ok: true,
+        prm0_ok: true,
+        bug: 0u8,
+        entries: [],
+        text_bytes: [],
+        total_cp: 0u8,
+        prc_bold: false,
+    }
+}
+
+fn put_u16(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = (v >> 8u8).to_u8()
+}
+
+fn put_u32(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u8) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u8) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u8) & 0xFFu32).to_u8()
+}
+
+fn put_u64(mut b: Vec<u8>, off: u64, v: u64) {
+    put_u32(mut b, off, (v & 4294967295u64).to_u32())
+    put_u32(mut b, off + 4u64, (v >> 32u64).to_u32())
+}
+
+fn put_dir_name(mut b: Vec<u8>, off: u64, name: str) {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(name)
+    let i: u64 = 0u64
+    while i < units.len() {
+        put_u16(mut b, off + i * 2u64, units[i])
+        i = i + 1u64
+    }
+    put_u16(mut b, off + 64u64, ((units.len() + 1u64) * 2u64).to_u16())
+}
+
+fn zeros(n: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        b.push(0u8)
+        i = i + 1u64
+    }
+    b
+}
+
+fn build_doc(sut: DocSut) -> Vec<u8> {
+    // WordDocument stream: FIB + text bytes.
+    let word_doc: Vec<u8> = zeros(SECTOR_LEN)
+    put_u16(mut word_doc, 0u64, 0xA5ECu16)
+    put_u16(mut word_doc, 0x0Au64, 0x0200u16)
+    put_u32(mut word_doc, 0x4Cu64, sut.total_cp.to_u32())
+    put_u32(mut word_doc, 0x1A2u64, 0u32)
+    let n: u64 = sut.entries.len()
+    let lcb_plc: u64 = 4u64 + 12u64 * n
+    let prc_len: u64 = if sut.prc_bold { 6u64 } else { 0u64 }
+    let lcb_clx: u64 = prc_len + 5u64 + lcb_plc
+    put_u32(mut word_doc, 0x1A6u64, lcb_clx.to_u32())
+    let ti: u64 = 0u64
+    while ti < sut.text_bytes.len() {
+        word_doc[TEXT_BASE + ti] = sut.text_bytes[ti]
+        ti = ti + 1u64
+    }
+    // 1Table stream: Clx at offset 0.
+    let table: Vec<u8> = zeros(SECTOR_LEN)
+    let pos: u64 = 0u64
+    if sut.prc_bold {
+        table[0] = 1u8
+        put_u16(mut table, 1u64, 3u16)
+        table[3] = 0x35u8
+        table[4] = 0x08u8
+        table[5] = 0x01u8
+        pos = 6u64
+    }
+    table[pos] = 2u8
+    put_u32(mut table, pos + 1u64, lcb_plc.to_u32())
+    let plc_off: u64 = pos + 5u64
+    let i: u64 = 0u64
+    while i < n {
+        put_u32(mut table, plc_off + i * 4u64, sut.entries[i].cp_start.to_u32())
+        i = i + 1u64
+    }
+    if n > 0u64 {
+        put_u32(mut table, plc_off + n * 4u64, sut.entries[n - 1u64].cp_end.to_u32())
+    }
+    let pcd_base: u64 = plc_off + (n + 1u64) * 4u64
+    let j: u64 = 0u64
+    while j < n {
+        let e: DocPiece = sut.entries[j]
+        put_u32(mut table, pcd_base + j * 8u64 + 2u64, e.fc_raw)
+        put_u16(mut table, pcd_base + j * 8u64 + 6u64, e.prm)
+        j = j + 1u64
+    }
+    // CFB v4: header, FAT sector, directory sector, WordDocument, 1Table.
+    let total: u64 = SECTOR_LEN + 4u64 * SECTOR_LEN
+    let b: Vec<u8> = zeros(total)
+    let magic: [u8; 8] = [208u8, 207u8, 17u8, 224u8, 161u8, 177u8, 26u8, 225u8]
+    for k in 0..8u64 {
+        b[k] = magic[k]
+    }
+    put_u16(mut b, 24u64, 62u16)
+    put_u16(mut b, 26u64, 4u16)
+    put_u16(mut b, 28u64, 65534u16)
+    put_u16(mut b, 30u64, 12u16)
+    put_u16(mut b, 32u64, 6u16)
+    put_u32(mut b, 40u64, 0u32)
+    put_u32(mut b, 44u64, 1u32)
+    put_u32(mut b, 48u64, 1u32)
+    put_u32(mut b, 56u64, 4096u32)
+    put_u32(mut b, 60u64, 4294967294u32)
+    put_u32(mut b, 64u64, 0u32)
+    put_u32(mut b, 68u64, 4294967294u32)
+    put_u32(mut b, 72u64, 0u32)
+    let d: u64 = 0u64
+    while d < 109u64 {
+        let v: u32 = if d == 0u64 { 0u32 } else { 4294967295u32 }
+        put_u32(mut b, 76u64 + d * 4u64, v)
+        d = d + 1u64
+    }
+    // FAT sector (sector 0).
+    let fat_base: u64 = SECTOR_LEN
+    put_u32(mut b, fat_base, 4294967293u32)
+    put_u32(mut b, fat_base + 4u64, 4294967294u32)
+    put_u32(mut b, fat_base + 8u64, 4294967294u32)
+    put_u32(mut b, fat_base + 12u64, 4294967294u32)
+    let f: u64 = 4u64
+    while f < 1024u64 {
+        put_u32(mut b, fat_base + f * 4u64, 4294967295u32)
+        f = f + 1u64
+    }
+    // Directory sector (sector 1): Root -> 1Table -> WordDocument.
+    let dir_base: u64 = 2u64 * SECTOR_LEN
+    put_dir_name(mut b, dir_base, "Root Entry")
+    b[dir_base + 66u64] = 5u8
+    b[dir_base + 67u64] = 1u8
+    put_u32(mut b, dir_base + 68u64, 4294967295u32)
+    put_u32(mut b, dir_base + 72u64, 4294967295u32)
+    put_u32(mut b, dir_base + 76u64, 1u32)
+    put_u32(mut b, dir_base + 116u64, 4294967294u32)
+    put_u64(mut b, dir_base + 120u64, 0u64)
+    let e1: u64 = dir_base + 128u64
+    put_dir_name(mut b, e1, "1Table")
+    b[e1 + 66u64] = 2u8
+    b[e1 + 67u64] = 1u8
+    put_u32(mut b, e1 + 68u64, 4294967295u32)
+    put_u32(mut b, e1 + 72u64, 2u32)
+    put_u32(mut b, e1 + 76u64, 4294967295u32)
+    put_u32(mut b, e1 + 116u64, 3u32)
+    put_u64(mut b, e1 + 120u64, SECTOR_LEN)
+    let e2: u64 = dir_base + 256u64
+    put_dir_name(mut b, e2, "WordDocument")
+    b[e2 + 66u64] = 2u8
+    b[e2 + 67u64] = 1u8
+    put_u32(mut b, e2 + 68u64, 4294967295u32)
+    put_u32(mut b, e2 + 72u64, 4294967295u32)
+    put_u32(mut b, e2 + 76u64, 4294967295u32)
+    put_u32(mut b, e2 + 116u64, 2u32)
+    put_u64(mut b, e2 + 120u64, SECTOR_LEN)
+    // Data sectors 2 (WordDocument) and 3 (1Table).
+    let wd_base: u64 = 3u64 * SECTOR_LEN
+    let k: u64 = 0u64
+    while k < SECTOR_LEN {
+        b[wd_base + k] = word_doc[k]
+        k = k + 1u64
+    }
+    let tb_base: u64 = 4u64 * SECTOR_LEN
+    let m: u64 = 0u64
+    while m < SECTOR_LEN {
+        b[tb_base + m] = table[m]
+        m = m + 1u64
+    }
+    b
+}
+
+fn push_text(mut sut: DocSut, bytes: Vec<u8>) -> u64 {
+    let off: u64 = TEXT_BASE + sut.text_bytes.len()
+    for x in bytes {
+        sut.text_bytes.push(x)
+    }
+    off
+}
+
+fn add_piece(mut sut: DocSut, span: u8, fc_raw: u32, prm: u16) {
+    let start: u8 = sut.total_cp
+    sut.total_cp = sut.total_cp + span
+    sut.entries.push(DocPiece { cp_start: start, cp_end: sut.total_cp, fc_raw, prm })
+    sut.pieces = sut.pieces + 1u8
+}
+
+fn append_action(mut sut: DocSut, a: DocAct) {
+    match a {
+        DocAct.CompPiece => {
+            let off: u64 = push_text(mut sut, [97u8, 98u8])
+            if sut.bug == 1u8 {
+                add_piece(mut sut, 2u8, 0x40000000u32 | off.to_u32(), 0u16)
+                sut.compressed_ok = false
+            } else {
+                add_piece(mut sut, 2u8, 0x40000000u32 | (off * 2u64).to_u32(), 0u16)
+            }
+        },
+        DocAct.WidePiece => {
+            let off: u64 = push_text(mut sut, [99u8, 0u8, 100u8, 0u8])
+            if sut.bug == 2u8 {
+                add_piece(mut sut, 2u8, 0x40000000u32 | off.to_u32(), 0u16)
+                sut.wide_ok = false
+            } else {
+                add_piece(mut sut, 2u8, off.to_u32(), 0u16)
+            }
+        },
+        DocAct.SurrogatePiece => {
+            if sut.bug == 3u8 {
+                let off: u64 = push_text(mut sut, [0x3Du8, 0xD8u8])
+                add_piece(mut sut, 1u8, off.to_u32(), 0u16)
+                sut.surrogate_ok = false
+            } else {
+                let off: u64 = push_text(mut sut, [0x3Du8, 0xD8u8, 0x00u8, 0xDEu8])
+                add_piece(mut sut, 2u8, off.to_u32(), 0u16)
+            }
+        },
+        DocAct.PrcPiece => {
+            let off: u64 = push_text(mut sut, [101u8, 102u8])
+            if sut.bug == 4u8 {
+                add_piece(mut sut, 2u8, 0x40000000u32 | (off * 2u64).to_u32(), 1u16)
+                sut.prc_ok = false
+            } else {
+                sut.prc_bold = true
+                add_piece(mut sut, 2u8, 0x40000000u32 | (off * 2u64).to_u32(), 1u16)
+            }
+        },
+        DocAct.Prm0Piece => {
+            let off: u64 = push_text(mut sut, [103u8, 104u8])
+            if sut.bug == 5u8 {
+                add_piece(mut sut, 2u8, 0x40000000u32 | (off * 2u64).to_u32(), 0u16)
+                sut.prm0_ok = false
+            } else {
+                add_piece(mut sut, 2u8, 0x40000000u32 | (off * 2u64).to_u32(), 0x01AAu16)
+            }
+        },
+    }
+}
+
+fn char_code(c: u32) -> u8 {
+    if c == 97u32 {
+        1u8
+    } else if c == 98u32 {
+        2u8
+    } else if c == 99u32 {
+        3u8
+    } else if c == 100u32 {
+        4u8
+    } else if c == 101u32 {
+        5u8
+    } else if c == 102u32 {
+        6u8
+    } else if c == 103u32 {
+        7u8
+    } else if c == 104u32 {
+        8u8
+    } else if c == 0x1F600u32 {
+        9u8
+    } else if c == 0xFFFDu32 {
+        10u8
+    } else {
+        0u8
+    }
+}
+
+fn observe_doc(sut: DocSut) -> DocState {
+    let bytes: Vec<u8> = build_doc(sut)
+    let doc_res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.formats.doc.parse(bytes)
+    let doc: anydoc.model.Document = match doc_res {
+        .Ok(d) => d,
+        .Err(_) => return DocState {
+            steps: sut.steps,
+            pieces: sut.pieces,
+            chars: 0u8,
+            last_code: 0u8,
+            bold_chars: 0u8,
+            compressed_ok: sut.compressed_ok,
+            wide_ok: sut.wide_ok,
+            surrogate_ok: sut.surrogate_ok,
+            prc_ok: sut.prc_ok,
+            prm0_ok: sut.prm0_ok,
+        },
+    }
+    let chars: u8 = 0u8
+    let last_code: u8 = 0u8
+    let bold_chars: u8 = 0u8
+    for blk in doc.blocks {
+        if blk is .Paragraph(inlines) {
+            for inline in inlines {
+                if inline is .Text { text, style } {
+                    for ch in text.chars() {
+                        let c: u32 = ch.to_u64().to_u32()
+                        chars = chars + 1u8
+                        let code: u8 = char_code(c)
+                        if code != 0u8 {
+                            last_code = code
+                        }
+                        if style.bold {
+                            bold_chars = bold_chars + 1u8
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DocState {
+        steps: sut.steps,
+        pieces: sut.pieces,
+        chars,
+        last_code,
+        bold_chars,
+        compressed_ok: sut.compressed_ok,
+        wide_ok: sut.wide_ok,
+        surrogate_ok: sut.surrogate_ok,
+        prc_ok: sut.prc_ok,
+        prm0_ok: sut.prm0_ok,
+    }
+}
+
+impl verify.Sut<DocState, DocAct> for DocSut {
+    fn reset(mut sut: Self) {
+        sut.steps = 0u8
+        sut.pieces = 0u8
+        sut.compressed_ok = true
+        sut.wide_ok = true
+        sut.surrogate_ok = true
+        sut.prc_ok = true
+        sut.prm0_ok = true
+        sut.entries = []
+        sut.text_bytes = []
+        sut.total_cp = 0u8
+        sut.prc_bold = false
+    }
+
+    fn apply(mut sut: Self, a: DocAct) fails { verify.Refused } {
+        if sut.steps >= MAX_STEPS {
+            fail verify.Refused {}
+        }
+        sut.steps = sut.steps + 1u8
+        append_action(mut sut, a)
+    }
+
+    fn observe(sut: Self) -> DocState {
+        observe_doc(sut)
+    }
+}

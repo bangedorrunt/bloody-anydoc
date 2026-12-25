@@ -1,0 +1,557 @@
+namespace anydoc.verify.zip_package_model
+
+// Abstract state of the OPC/ZIP package read protocol: open, cached part
+// reads, leading-slash normalization, missing parts, corrupt entries,
+// optional-part recovery, required-part errors, and has_part probes.
+
+const MAX_STEPS: u8 = 3u8
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct ZipState {
+    pub steps: u8
+    pub opened: bool
+    pub reads: u8
+    pub total_read: u8
+    pub cached_a: bool
+    pub last: u8
+    pub last_len: u8
+    pub cache_ok: bool
+    pub slash_ok: bool
+    pub optional_ok: bool
+    pub required_ok: bool
+    pub has_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ZipAct {
+    Open
+    ReadA
+    ReadSlashA
+    ReadMissing
+    ReadBad
+    OptionalBad
+    RequiredMissing
+    HasA
+}
+
+/// `bug` 0 honest; 1 ignores the read cache; 2 does not trim a leading
+/// slash; 3 treats a corrupt optional part as fatal; 4 returns Ok for a
+/// missing required part; 5 charges a has_part probe.
+@derive(Copy)
+pub struct ZipModel {
+    pub bug: u8,
+}
+
+fn initial_state() -> ZipState {
+    ZipState {
+        steps: 0u8,
+        opened: false,
+        reads: 0u8,
+        total_read: 0u8,
+        cached_a: false,
+        last: 0u8,
+        last_len: 0u8,
+        cache_ok: true,
+        slash_ok: true,
+        optional_ok: true,
+        required_ok: true,
+        has_ok: true,
+    }
+}
+
+fn action_name(a: ZipAct) -> str {
+    match a {
+        ZipAct.Open => "open",
+        ZipAct.ReadA => "read-a",
+        ZipAct.ReadSlashA => "read-slash-a",
+        ZipAct.ReadMissing => "read-missing",
+        ZipAct.ReadBad => "read-bad",
+        ZipAct.OptionalBad => "optional-bad",
+        ZipAct.RequiredMissing => "required-missing",
+        ZipAct.HasA => "has-a",
+    }
+}
+
+impl verify.Named<ZipAct> for ZipModel {
+    fn action_name(_m: Self, a: ZipAct) -> str { action_name(a) }
+}
+
+fn read_a(m: ZipModel, s: ZipState) -> ZipState {
+    if s.cached_a && m.bug != 1u8 {
+        return ZipState { steps: s.steps + 1u8, last: 1u8, last_len: 5u8, ..s }
+    }
+    let cache_ok: bool = !(s.cached_a && m.bug == 1u8) && s.cache_ok
+    ZipState {
+        steps: s.steps + 1u8,
+        reads: s.reads + 1u8,
+        total_read: s.total_read + 5u8,
+        cached_a: true,
+        last: 1u8,
+        last_len: 5u8,
+        cache_ok,
+        ..s
+    }
+}
+
+fn model_step(m: ZipModel, s: ZipState, a: ZipAct) -> Option<ZipState> {
+    if s.steps >= MAX_STEPS {
+        return .None
+    }
+    if a == ZipAct.Open {
+        if s.opened {
+            return .None
+        }
+        return .Some(ZipState { steps: s.steps + 1u8, opened: true, last: 0u8, last_len: 0u8, ..s })
+    }
+    if !s.opened {
+        return .None
+    }
+    match a {
+        ZipAct.ReadA => .Some(read_a(m, s)),
+        ZipAct.ReadSlashA => {
+            if m.bug == 2u8 {
+                .Some(ZipState {
+                    steps: s.steps + 1u8,
+                    last: 2u8,
+                    last_len: 0u8,
+                    slash_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(read_a(m, s))
+            }
+        },
+        ZipAct.ReadMissing => .Some(ZipState {
+            steps: s.steps + 1u8,
+            last: 2u8,
+            last_len: 0u8,
+            ..s
+        }),
+        ZipAct.ReadBad => .Some(ZipState {
+            steps: s.steps + 1u8,
+            last: 3u8,
+            last_len: 0u8,
+            ..s
+        }),
+        ZipAct.OptionalBad => {
+            if m.bug == 3u8 {
+                .Some(ZipState {
+                    steps: s.steps + 1u8,
+                    last: 3u8,
+                    last_len: 0u8,
+                    optional_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(ZipState {
+                    steps: s.steps + 1u8,
+                    last: 5u8,
+                    last_len: 0u8,
+                    ..s
+                })
+            }
+        },
+        ZipAct.RequiredMissing => {
+            if m.bug == 4u8 {
+                .Some(ZipState {
+                    steps: s.steps + 1u8,
+                    last: 1u8,
+                    last_len: 0u8,
+                    required_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(ZipState {
+                    steps: s.steps + 1u8,
+                    last: 4u8,
+                    last_len: 0u8,
+                    ..s
+                })
+            }
+        },
+        ZipAct.HasA => {
+            if m.bug == 5u8 {
+                .Some(ZipState {
+                    steps: s.steps + 1u8,
+                    total_read: s.total_read + 5u8,
+                    last: 0u8,
+                    last_len: 0u8,
+                    has_ok: false,
+                    ..s
+                })
+            } else {
+                .Some(ZipState {
+                    steps: s.steps + 1u8,
+                    last: 0u8,
+                    last_len: 0u8,
+                    ..s
+                })
+            }
+        },
+        ZipAct.Open => .None,
+    }
+}
+
+fn model_check(s: ZipState, mut broken: Vec<verify.FailureId>) {
+    if !s.cache_ok {
+        broken.push(verify.FailureId.invariant("cache-hit", verify.FailureKind.Custom("cache-not-used")))
+    }
+    if !s.slash_ok {
+        broken.push(verify.FailureId.invariant("leading-slash", verify.FailureKind.Custom("slash-not-trimmed")))
+    }
+    if !s.optional_ok {
+        broken.push(verify.FailureId.invariant("optional-corrupt", verify.FailureKind.Custom("optional-corrupt-fatal")))
+    }
+    if !s.required_ok {
+        broken.push(verify.FailureId.invariant("required-missing", verify.FailureKind.Custom("required-missing-ok")))
+    }
+    if !s.has_ok {
+        broken.push(verify.FailureId.invariant("has-part", verify.FailureKind.Custom("has-part-charged")))
+    }
+}
+
+impl verify.Model<ZipState, ZipAct> for ZipModel {
+    fn init(_m: Self, mut out: Vec<ZipState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: ZipState, mut out: Vec<ZipAct>) {
+        if s.steps >= MAX_STEPS {
+            return
+        }
+        let cands: Vec<ZipAct> = [
+            ZipAct.Open,
+            ZipAct.ReadA,
+            ZipAct.ReadSlashA,
+            ZipAct.ReadMissing,
+            ZipAct.ReadBad,
+            ZipAct.OptionalBad,
+            ZipAct.RequiredMissing,
+            ZipAct.HasA,
+        ]
+        for a in cands {
+            match model_step(m, s, a) {
+                .Some(_) => out.push(a),
+                .None => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: ZipState, a: ZipAct) -> Option<ZipState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: ZipState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SUT wrapping the real Package reader on a synthetic ZIP archive
+// ---------------------------------------------------------------------------
+
+pub fn build_zip() -> Vec<u8> {
+    let za: zip.Archive = zip.Archive.new()
+    let ok: bool = try {
+        za.put("a.txt", std.bytes.of_str("alpha").view_of(), zip.Method.Stored)?
+        za.put("b.txt", std.bytes.of_str("beta").view_of(), zip.Method.Stored)?
+        za.put("bad.txt", std.bytes.of_str("BAD!!").view_of(), zip.Method.Stored)?
+        true
+    } catch {
+        zip.Error.Truncated => false,
+        zip.Error.Malformed => false,
+        zip.Error.InvalidName { .. } => false,
+        zip.Error.DuplicateEntry => false,
+        zip.Error.Overlap => false,
+        zip.Error.Unsupported { .. } => false,
+        zip.Error.TooManyEntries { .. } => false,
+        zip.Error.ArchiveTooLarge { .. } => false,
+        zip.Error.EntryTooLarge { .. } => false,
+        zip.Error.AggregateTooLarge { .. } => false,
+        zip.Error.InflatedTooLarge { .. } => false,
+        zip.Error.SizeMismatch => false,
+        zip.Error.CrcMismatch => false,
+        zip.Error.Missing => false,
+    }
+    if !ok {
+        return []
+    }
+    let bytes: Vec<u8> = za.to_bytes()
+    // Corrupt the stored payload of bad.txt so its CRC check fails on read.
+    let needle: [u8] = [66u8, 65u8, 68u8, 33u8, 33u8]
+    let i: u64 = 0u64
+    while i + 5u64 <= bytes.len() {
+        let hit: bool = true
+        let j: u64 = 0u64
+        while j < 5u64 {
+            if bytes[i + j] != needle[j] {
+                hit = false
+                break
+            }
+            j = j + 1u64
+        }
+        if hit {
+            bytes[i] = 88u8
+            break
+        }
+        i = i + 1u64
+    }
+    bytes
+}
+
+pub struct ZipSut {
+    pub steps: u8,
+    pub opened: bool,
+    pub pkg: Option<anydoc.package.archive.Package>,
+    pub reads: u8,
+    pub total_read: u8,
+    pub cached_a: bool,
+    pub last: u8,
+    pub last_len: u8,
+    pub cache_ok: bool,
+    pub slash_ok: bool,
+    pub optional_ok: bool,
+    pub required_ok: bool,
+    pub has_ok: bool,
+    pub bug: u8,
+}
+
+pub fn new_sut() -> ZipSut {
+    ZipSut {
+        steps: 0u8,
+        opened: false,
+        pkg: .None,
+        reads: 0u8,
+        total_read: 0u8,
+        cached_a: false,
+        last: 0u8,
+        last_len: 0u8,
+        cache_ok: true,
+        slash_ok: true,
+        optional_ok: true,
+        required_ok: true,
+        has_ok: true,
+        bug: 0u8,
+    }
+}
+
+fn classify_err(e: anydoc.error.ConvertError) -> u8 {
+    match e {
+        anydoc.error.ConvertError.Malformed { .. } => 3u8,
+        anydoc.error.ConvertError.MissingPart { .. } => 4u8,
+        anydoc.error.ConvertError.ResourceLimit { .. } => 6u8,
+        _ => 7u8,
+    }
+}
+
+impl verify.Sut<ZipState, ZipAct> for ZipSut {
+    fn reset(mut sut: Self) {
+        sut.steps = 0u8
+        sut.opened = false
+        sut.pkg = .None
+        sut.reads = 0u8
+        sut.total_read = 0u8
+        sut.cached_a = false
+        sut.last = 0u8
+        sut.last_len = 0u8
+        sut.cache_ok = true
+        sut.slash_ok = true
+        sut.optional_ok = true
+        sut.required_ok = true
+        sut.has_ok = true
+    }
+
+    fn apply(mut sut: Self, a: ZipAct) fails { verify.Refused } {
+        if sut.steps >= MAX_STEPS {
+            fail verify.Refused {}
+        }
+        if a == ZipAct.Open {
+            if sut.opened {
+                fail verify.Refused {}
+            }
+            let bytes: Vec<u8> = build_zip()
+            match anydoc.package.archive.Package.open(move bytes) {
+                .Ok(p) => {
+                    sut.pkg = .Some(p)
+                    sut.opened = true
+                    sut.steps = sut.steps + 1u8
+                },
+                .Err(_) => fail verify.Refused {},
+            }
+            return
+        }
+        if !sut.opened {
+            fail verify.Refused {}
+        }
+        sut.steps = sut.steps + 1u8
+        let pkg_opt: Option<anydoc.package.archive.Package> = std.mem.replace<Option<anydoc.package.archive.Package>>(mut sut.pkg, .None)
+        match pkg_opt {
+            .Some(p) => {
+            match a {
+                ZipAct.ReadA => {
+                    let before: u64 = p.total_read
+                    match p.part("a.txt") {
+                        .Ok(.Some(bytes)) => {
+                            sut.last = 1u8
+                            sut.last_len = bytes.len().to_u8()
+                            if p.total_read == before {
+                                if sut.bug == 1u8 {
+                                    sut.cache_ok = false
+                                }
+                            } else {
+                                sut.reads = sut.reads + 1u8
+                                sut.cached_a = true
+                            }
+                            sut.total_read = p.total_read.to_u8()
+                        },
+                        _ => {
+                            sut.last = 2u8
+                            sut.last_len = 0u8
+                        },
+                    }
+                },
+                ZipAct.ReadSlashA => {
+                    let before: u64 = p.total_read
+                    let name: str = if sut.bug == 2u8 { "missing.txt" } else { "/a.txt" }
+                    match p.part(name) {
+                        .Ok(.Some(bytes)) => {
+                            sut.last = 1u8
+                            sut.last_len = bytes.len().to_u8()
+                            if p.total_read == before {
+                                if sut.bug == 1u8 {
+                                    sut.cache_ok = false
+                                }
+                            } else {
+                                sut.reads = sut.reads + 1u8
+                                sut.cached_a = true
+                            }
+                            sut.total_read = p.total_read.to_u8()
+                        },
+                        _ => {
+                            sut.last = 2u8
+                            sut.last_len = 0u8
+                            if sut.bug == 2u8 {
+                                sut.slash_ok = false
+                            }
+                        },
+                    }
+                },
+                ZipAct.ReadMissing => {
+                    match p.part("missing.txt") {
+                        .Ok(.None) => {
+                            sut.last = 2u8
+                            sut.last_len = 0u8
+                        },
+                        _ => {
+                            sut.last = 7u8
+                        },
+                    }
+                },
+                ZipAct.ReadBad => {
+                    match p.part("bad.txt") {
+                        .Err(e) => {
+                            sut.last = classify_err(e)
+                            sut.last_len = 0u8
+                        },
+                        _ => {
+                            sut.last = 7u8
+                        },
+                    }
+                },
+                ZipAct.OptionalBad => {
+                    if sut.bug == 3u8 {
+                        match p.required_part("bad.txt") {
+                            .Err(e) => {
+                                sut.last = classify_err(e)
+                                sut.last_len = 0u8
+                                sut.optional_ok = false
+                            },
+                            _ => {
+                                sut.last = 7u8
+                            },
+                        }
+                    } else {
+                        match p.optional_part("bad.txt") {
+                            .Ok(.None) => {
+                                sut.last = 5u8
+                                sut.last_len = 0u8
+                            },
+                            .Err(e) => {
+                                sut.last = classify_err(e)
+                                sut.last_len = 0u8
+                            },
+                            _ => {
+                                sut.last = 7u8
+                            },
+                        }
+                    }
+                },
+                ZipAct.RequiredMissing => {
+                    if sut.bug == 4u8 {
+                        match p.part("missing.txt") {
+                            .Ok(.None) => {
+                                sut.last = 1u8
+                                sut.last_len = 0u8
+                                sut.required_ok = false
+                            },
+                            _ => {
+                                sut.last = 7u8
+                            },
+                        }
+                    } else {
+                        match p.required_part("missing.txt") {
+                            .Err(e) => {
+                                sut.last = classify_err(e)
+                                sut.last_len = 0u8
+                            },
+                            .Ok(bytes) => {
+                                sut.last = 1u8
+                                sut.last_len = bytes.len().to_u8()
+                            },
+                        }
+                    }
+                },
+                ZipAct.HasA => {
+                    let before: u64 = p.total_read
+                    let has: bool = if sut.bug == 5u8 {
+                        match p.part("a.txt") {
+                            .Ok(.Some(_)) => true,
+                            _ => false,
+                        }
+                    } else {
+                        p.has_part("a.txt")
+                    }
+                    if !has {
+                        sut.has_ok = false
+                    }
+                    if p.total_read != before {
+                        sut.has_ok = false
+                    }
+                    sut.last = 0u8
+                    sut.last_len = 0u8
+                },
+                ZipAct.Open => {},
+            }
+            sut.pkg = .Some(p)
+            },
+            .None => {},
+        }
+    }
+
+    fn observe(sut: Self) -> ZipState {
+        ZipState {
+            steps: sut.steps,
+            opened: sut.opened,
+            reads: sut.reads,
+            total_read: sut.total_read,
+            cached_a: sut.cached_a,
+            last: sut.last,
+            last_len: sut.last_len,
+            cache_ok: sut.cache_ok,
+            slash_ok: sut.slash_ok,
+            optional_ok: sut.optional_ok,
+            required_ok: sut.required_ok,
+            has_ok: sut.has_ok,
+        }
+    }
+}

@@ -324,14 +324,23 @@ fn to_utf8(bytes: Vec<u8>) -> str {
         return std.text.from_utf8_lossy(bytes.view_of()[3u64..])
     }
     let head_len: u64 = if bytes.len() < 200u64 { bytes.len() } else { 200u64 }
-    let head: str = std.text.from_utf8_lossy(bytes.view_of()[0u64..head_len])
+    let head_bytes: [u8] = bytes.view_of()[0u64..head_len]
+    let head_valid: bool = try { std.bytes.validate_utf8(head_bytes)?; true } catch { std.Malformed { .. } => false }
+    if !head_valid {
+        return std.text.from_utf8_lossy(bytes.view_of())
+    }
+    let head: str = std.text.from_utf8_slice(head_bytes) ?? ""
     match declared_encoding(head) {
         .Some(label) => {
-            let lower: str = std.text.ascii_lower_str(label)
-            if lower == "windows-1252" || lower == "iso-8859-1" || lower == "latin1" || lower == "cp1252" {
-                return std.text.from_windows_1252(bytes.view_of())
+            match anydoc.shared.xml_encoding.for_label(label) {
+                .Some(id) => {
+                    if id != 0u8 {
+                        return anydoc.shared.xml_encoding.decode(id, bytes.view_of())
+                    }
+                    std.text.from_utf8_lossy(bytes.view_of())
+                },
+                .None => std.text.from_utf8_lossy(bytes.view_of()),
             }
-            std.text.from_utf8_lossy(bytes.view_of())
         },
         .None => std.text.from_utf8_lossy(bytes.view_of()),
     }
@@ -553,10 +562,52 @@ fn normalize_attr_value(raw: view str) -> str {
     out
 }
 
+/// Resolve a namespace URI to a shared constant when it is one of the
+/// well-known vocabularies, avoiding a fresh copy per element and attribute.
+fn intern_ns(v: view str) -> Option<str> {
+    if v.is_empty() {
+        return .None
+    }
+    if v == NS_W { return .Some(NS_W) }
+    if v == NS_R { return .Some(NS_R) }
+    if v == NS_A { return .Some(NS_A) }
+    if v == NS_P { return .Some(NS_P) }
+    if v == NS_SML { return .Some(NS_SML) }
+    if v == NS_OFFICE { return .Some(NS_OFFICE) }
+    if v == NS_TEXT { return .Some(NS_TEXT) }
+    if v == NS_TABLE { return .Some(NS_TABLE) }
+    if v == NS_STYLE { return .Some(NS_STYLE) }
+    if v == NS_FO { return .Some(NS_FO) }
+    if v == NS_DRAW { return .Some(NS_DRAW) }
+    if v == NS_PRESENTATION { return .Some(NS_PRESENTATION) }
+    if v == NS_MANIFEST { return .Some(NS_MANIFEST) }
+    if v == NS_XLINK { return .Some(NS_XLINK) }
+    if v == NS_MC { return .Some(NS_MC) }
+    if v == NS_WP { return .Some(NS_WP) }
+    if v == NS_PIC { return .Some(NS_PIC) }
+    if v == NS_CHART { return .Some(NS_CHART) }
+    if v == NS_DGM { return .Some(NS_DGM) }
+    if v == NS_M { return .Some(NS_M) }
+    if v == NS_VML { return .Some(NS_VML) }
+    if v == NS_O_VML { return .Some(NS_O_VML) }
+    if v == NS_X_VML { return .Some(NS_X_VML) }
+    if v == NS_WPS { return .Some(NS_WPS) }
+    if v == NS_WPG { return .Some(NS_WPG) }
+    if v == NS_A14 { return .Some(NS_A14) }
+    if v == NS_SVG_COMPAT { return .Some(NS_SVG_COMPAT) }
+    if v == NS_FORM { return .Some(NS_FORM) }
+    if v == NS_MATHML { return .Some(NS_MATHML) }
+    if v == NS_PKG_RELS { return .Some(NS_PKG_RELS) }
+    if v == NS_XML { return .Some(NS_XML) }
+    if v == "http://www.w3.org/1999/xhtml" { return .Some("http://www.w3.org/1999/xhtml") }
+    if v == "http://www.w3.org/2000/svg" { return .Some("http://www.w3.org/2000/svg") }
+    .Some(v.to_owned())
+}
+
 fn resolve_elem_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (Option<str>, str) {
     let colon: u64 = try { name.find(":")? } catch { NotFound => {
         let ns: Option<str> = match scopes[scope_id].get_view_str("") {
-            .Some(v) => if v.is_empty() { .None } else { .Some(v.to_owned()) },
+            .Some(v) => intern_ns(v),
             .None => .None,
         }
         return (ns, name.clone())
@@ -565,7 +616,7 @@ fn resolve_elem_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (O
     let lv: view str = name[colon + 1u64..]
     let local: str = lv.to_owned()
     let ns: Option<str> = match scopes[scope_id].get_view_str(pv) {
-        .Some(v) => if v.is_empty() { .None } else { .Some(v.to_owned()) },
+        .Some(v) => intern_ns(v),
         .None => .None,
     }
     (ns, local)
@@ -577,7 +628,7 @@ fn resolve_attr_name(scopes: Vec<Map<str, str>>, scope_id: u64, name: str) -> (O
     let lv: view str = name[colon + 1u64..]
     let local: str = lv.to_owned()
     let ns: Option<str> = match scopes[scope_id].get_view_str(pv) {
-        .Some(v) => if v.is_empty() { .None } else { .Some(v.to_owned()) },
+        .Some(v) => intern_ns(v),
         .None => .None,
     }
     (ns, local)
@@ -991,9 +1042,21 @@ fn find_ref_end(s: str, from: u64) -> Option<u64> {
 /// nodes. Strictness matches quick-xml 0.41 with `check_end_names = false`:
 /// unclosed tags at EOF and mismatched end tags are tolerated, while
 /// malformed markup, unclosed references and unmatched end tags are errors.
+fn count_start_tags(s: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 60u8 && (i + 1u64 >= s.len() || s.byte(i + 1u64) != 47u8) {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
 pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
     let s: str = to_utf8(bytes)
-    let est_elems: u64 = s.len() / 64u64 + 16u64
+    let est_elems: u64 = count_start_tags(s) + 16u64
     let elems: Vec<DomElem> = Vec.with_capacity(est_elems)
     elems.push(DomElem { ns: .None, local: "", attrs: [], children: [] })
     let dom: Dom = Dom { elems }
@@ -1129,9 +1192,9 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
                     nl = nl + 1u64
                 }
                 let tag_name: str = inner[0u64..nl].clone()
-                let spans_ns: Vec<AttrSpan> = parse_attrs(inner, nl, false)
+                let spans: Vec<AttrSpan> = parse_attrs(inner, nl, false)
                 let parent_scope: u64 = scope_ids[scope_ids.len() - 1u64]
-                let my_scope: u64 = apply_ns_decls(inner, spans_ns, mut scopes, parent_scope)?
+                let my_scope: u64 = apply_ns_decls(inner, spans, mut scopes, parent_scope)?
                 let (raw_ns, local) = resolve_elem_name(scopes, my_scope, tag_name)
                 let ns: Option<str> = match raw_ns {
                     .Some(u) => match normalize_ooxml_uri(u) {
@@ -1140,14 +1203,29 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
                     },
                     .None => .None,
                 }
-                let spans: Vec<AttrSpan> = parse_attrs(inner, nl, true)
                 let attrs: Vec<Attr> = Vec.with_capacity(spans.len())
-                for span in spans {
+                let si: u64 = 0u64
+                while si < spans.len() {
+                    let span: AttrSpan = spans[si]
+                    si = si + 1u64
                     if !span.ok {
                         continue
                     }
                     let keyv: view str = inner[span.key_start..span.key_end]
                     if keyv == "xmlns" || keyv.starts_with("xmlns:") {
+                        continue
+                    }
+                    let dup: bool = false
+                    let sj: u64 = 0u64
+                    while sj + 1u64 < si {
+                        let prev: AttrSpan = spans[sj]
+                        if prev.ok && inner[prev.key_start..prev.key_end] == keyv {
+                            dup = true
+                            break
+                        }
+                        sj = sj + 1u64
+                    }
+                    if dup {
                         continue
                     }
                     let key: str = keyv.to_owned()

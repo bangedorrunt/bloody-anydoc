@@ -6,7 +6,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-export PATH="$HOME/.blood/bin:$PATH"
+if ! command -v blood >/dev/null 2>&1 && [ -x "$HOME/.blood/bin/blood" ]; then
+  export PATH="$HOME/.blood/bin:$PATH"
+fi
 
 if [ "${PGO:-0}" = "1" ]; then
   TMP="$(mktemp -d "${TMPDIR:-/tmp}/anydoc-pgo.XXXXXX")"

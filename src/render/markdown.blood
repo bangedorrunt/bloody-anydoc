@@ -303,7 +303,7 @@ fn trim_paragraph(text: str) -> str {
     if !text.contains("\n") {
         let t0: view str = anydoc.shared.text.trim_start_view_unicode(text)
         let t: view str = if ends_with_hard_break(t0) { t0 } else { anydoc.shared.text.trim_end_view_unicode(t0) }
-        if anydoc.shared.text.trim_view_unicode(strip_trailing_backslashes(t)).is_empty() {
+        if blank_after_backslashes(t) {
             return ""
         }
         if t.len() == text.len() {
@@ -315,7 +315,7 @@ fn trim_paragraph(text: str) -> str {
     for l in text.lines() {
         let t0: str = l.trim_start()
         let t: str = if ends_with_hard_break(t0) { t0 } else { t0.trim_end() }
-        if anydoc.shared.text.trim_unicode(strip_trailing_backslashes(t)).is_empty() {
+        if blank_after_backslashes(t) {
             lines.push("")
         } else {
             lines.push(t)
@@ -364,11 +364,11 @@ fn ends_with_hard_break(line: str) -> bool {
     count % 2u64 == 1u64
 }
 
-fn strip_trailing_backslashes(s: str) -> str {
+fn blank_after_backslashes(s: str) -> bool {
     let end: u64 = s.len()
     while end > 0u64 && s.byte(end - 1u64) == 92u8 {
         end = end - 1u64
     }
     let v: view str = s[0u64..end]
-    v.to_owned()
+    anydoc.shared.text.trim_view_unicode(v).is_empty()
 }
