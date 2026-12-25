@@ -221,12 +221,26 @@ test "pdf: malformed inputs map to Malformed" {
 }
 
 test "pdf: /Encrypt reports Encrypted" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = std.sys.Fs.read("tests/fixtures/encrypted.pdf")?
+        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(anydoc.Format.Pdf))
+        match res {
+            .Err(e) => {
+                assert e.code() == "encrypted"
+                assert e.message() == "document is encrypted"
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "pdf: malformed /Encrypt marker is malformed like the reference" {
     let bytes: Vec<u8> = std.bytes.of_str("%PDF-1.7\n1 0 obj << /Encrypt 2 0 R >> endobj\n")
     let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(bytes, .Some(anydoc.Format.Pdf))
     match res {
         .Err(e) => {
-            assert e.code() == "encrypted"
-            assert e.message() == "document is encrypted"
+            assert e.code() == "malformed"
+            assert e.message() == "malformed document: invalid PDF structure"
         },
         .Ok(_) => assert false,
     }
