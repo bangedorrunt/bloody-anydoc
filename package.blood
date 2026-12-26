@@ -3,7 +3,7 @@ Package {
     version: "0.2.5"
     entry: "anydoc.main"
     src: "src"
-    deps: [Dep { name: "zip", source: .Blood }, Dep { name: "verify", source: .Blood }, Dep { name: "pdf_inspector", source: .Git { url: "https://github.com/bangedorrunt/bloody-pdf-inspector.git", rev: "83ec3872c7169f4d6b5b979e6c1950e07e023eee" }, caps: [.Fs, .Clock, .Env] }]
+    deps: [Dep { name: "zip", source: .Blood }, Dep { name: "verify", source: .Blood }, Dep { name: "pdf_inspector", source: .Git { url: "https://github.com/bangedorrunt/bloody-pdf-inspector.git", rev: "90e76b642b2693df65ff9153d198a60be5e2b81a" }, caps: [.Fs, .Clock, .Env] }]
     batches: [
         Batch { name: "anydoc", include: ["src/"], exclude: ["src/*_tests.blood", "src/**/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/"] }
