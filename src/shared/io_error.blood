@@ -4,6 +4,7 @@ namespace anydoc.shared.io_error
 /// followed by the errno in parentheses.
 pub fn os_error_text(kind: std.sys.IoKind) -> str {
     let code: i32 = match kind {
+        std.sys.IoKind.NotPermitted => 1i32,
         std.sys.IoKind.NotFound => 2i32,
         std.sys.IoKind.Denied => 13i32,
         std.sys.IoKind.Exists => 17i32,
