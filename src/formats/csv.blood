@@ -550,11 +550,24 @@ fn field_nonempty(f: str) -> bool {
     false
 }
 
-fn is_cell_special(c: u8) -> bool {
-    c == 92u8 || c == 36u8 || c == 96u8 || c == 42u8 || c == 95u8 || c == 126u8 || c == 91u8
-        || c == 60u8 || c == 38u8 || c == 33u8 || c == 35u8 || c == 45u8 || c == 43u8
-        || c == 62u8 || c == 61u8 || c == 10u8 || c == 124u8
-}
+const CELL_CLASS: [u8; 256] = [
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    0u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 1u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8,
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+]
 
 fn push_cell(mut out: std.bytes.Bytes, b: [u8], opts: anydoc.render.escape.EscapeOpts) -> bool {
     let start: u64 = 0u64
@@ -565,22 +578,29 @@ fn push_cell(mut out: std.bytes.Bytes, b: [u8], opts: anydoc.render.escape.Escap
     while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) {
         end = end - 1u64
     }
-    let plain: bool = true
+    let cls: u8 = 0u8
     let i: u64 = start
     while i < end {
-        let c: u8 = b[i]
-        if c >= 128u8 || (c < 32u8 && c != 9u8) || c == 127u8 || is_cell_special(c) {
-            plain = false
-            break
+        let c: u8 = CELL_CLASS[b[i]]
+        if c > cls {
+            cls = c
+            if cls == 2u8 {
+                break
+            }
         }
         i = i + 1u64
     }
-    if plain {
+    if cls == 0u8 {
         if end > start {
             out.push_bytes(b[start..end])
             return true
         }
         return false
+    }
+    if cls == 1u8 {
+        let s: str = bytes_to_str(b[start..end])
+        out.push_str(anydoc.render.escape.escape_text(move s, anydoc.render.escape.InlineContext.TableCell, opts))
+        return true
     }
     let s: str = bytes_to_str(b)
     let cleaned: str = anydoc.shared.text.clean_text_owned(move s)
