@@ -744,3 +744,28 @@ test "rtf lexer: truncated hex escape at eof ends lexing" {
     let md2: str = anydoc.to_markdown_bytes(std.bytes.of_str("{\\rtf1 hi\\'A}"), .Some(anydoc.Format.Rtf))?
     assert md2 == "hi'A\n"
 }
+
+test "rtf lexer: overflowing ansicpg and bin parameters are ignored" {
+    let overflow: [str; 5] = [
+        "9999999999999999999",
+        "99999999999999999999",
+        "9223372036854775807",
+        "9223372036854775808",
+        "2147483648",
+    ]
+    let want: [str; 5] = ["\u{0439}\n", "\u{0439}\n", "\u{00e9}\n", "\u{0439}\n", "\u{00e9}\n"]
+    let i: u64 = 0u64
+    while i < overflow.len() {
+        let n: str = overflow[i]
+        let cp: Vec<u8> = std.bytes.of_str("{\\rtf\\ansicpg${n}\\'e9\\ansicpg1251")
+        let bin: Vec<u8> = [123u8, 92u8, 114u8, 116u8, 102u8, 233u8]
+        for b in std.bytes.of_str("\\bin${n}\\ansicpg1251") {
+            bin.push(b)
+        }
+        assert anydoc.to_markdown_bytes(cp, .Some(anydoc.Format.Rtf))? == want[i]
+        assert anydoc.to_markdown_bytes(bin, .Some(anydoc.Format.Rtf))? == want[i]
+        i = i + 1u64
+    }
+    let in_range: Vec<u8> = std.bytes.of_str("{\\rtf\\ansicpg2147483647\\'e9\\ansicpg1251")
+    assert anydoc.to_markdown_bytes(in_range, .Some(anydoc.Format.Rtf))? == "\u{00e9}\n"
+}

@@ -239,6 +239,36 @@ test "csv: a mixed column still checks for a repeated label" {
     assert md == "|  |\n| --- |\n| 1 |\n| 1 |\n| \u{00fe} |\n"
 }
 
+test "csv: UTF-16 BOM strips one decoded U+FEFF for k=1..4" {
+    let k: u64 = 1u64
+    while k <= 4u64 {
+        let payload: str = ""
+        let j: u64 = 0u64
+        while j < k {
+            payload.push("\u{feff}")
+            j = j + 1u64
+        }
+        payload.push("\na,b\n1,2\n")
+        let want: str = if k == 1u64 {
+            "| a | b |\n| --- | --- |\n| 1 | 2 |\n"
+        } else {
+            "|  |  |\n| --- | --- |\n|  |  |\n| a | b |\n| 1 | 2 |\n"
+        }
+        let be: Vec<u8> = [254u8, 255u8]
+        let le: Vec<u8> = [255u8, 254u8]
+        for ch in payload.chars() {
+            let cp: u32 = ch.to_u64().to_u32()
+            be.push((cp >> 8u8).to_u8())
+            be.push(cp.to_u8())
+            le.push(cp.to_u8())
+            le.push((cp >> 8u8).to_u8())
+        }
+        assert anydoc.to_markdown_bytes(be, .Some(anydoc.Format.Csv))? == want
+        assert anydoc.to_markdown_bytes(le, .Some(anydoc.Format.Csv))? == want
+        k = k + 1u64
+    }
+}
+
 test "epub: a part repeated across the spine is read once" {
     let items: str = ""
     let refs: str = ""

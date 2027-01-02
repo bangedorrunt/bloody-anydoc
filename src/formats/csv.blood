@@ -79,10 +79,10 @@ fn bytes_to_str(bytes: [u8]) -> str {
 /// common path where the input is already valid UTF-8 without a BOM.
 fn decode_body(move bytes: Vec<u8>) -> Vec<u8> {
     if bytes.len() >= 2u64 && bytes[0u64] == 255u8 && bytes[1u64] == 254u8 {
-        return std.bytes.of_str(decode_utf16(bytes.view_of()[2u64..], true))
+        return std.bytes.of_str(strip_bom(decode_utf16(bytes.view_of()[2u64..], true)))
     }
     if bytes.len() >= 2u64 && bytes[0u64] == 254u8 && bytes[1u64] == 255u8 {
-        return std.bytes.of_str(decode_utf16(bytes.view_of()[2u64..], false))
+        return std.bytes.of_str(strip_bom(decode_utf16(bytes.view_of()[2u64..], false)))
     }
     if bytes.len() >= 3u64 && bytes[0u64] == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8 {
         let rest: Vec<u8> = bytes[3u64..].to_vec()

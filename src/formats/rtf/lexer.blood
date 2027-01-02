@@ -214,20 +214,23 @@ fn word_matches(bytes: [u8], start: u64, end: u64, name: str) -> bool {
     true
 }
 
-fn clamped_i32(bytes: [u8], start: u64, end: u64, negative: bool) -> u64 {
-    let cap: u64 = if negative { 2147483648u64 } else { 2147483647u64 }
-    let v: u64 = 0u64
-    let i: u64 = start
-    while i < end {
-        if v > cap / 10u64 {
-            return cap
-        }
-        let d: u64 = (bytes[i] - 48u8).to_u64()
-        let nv: u64 = v * 10u64 + d
-        v = if nv > cap { cap } else { nv }
-        i = i + 1u64
+fn parse_param(bytes: [u8], start: u64, end: u64, negative: bool) -> Option<i32> {
+    let digits: str = std.text.from_utf8_slice(bytes[start..end]) ?? "0"
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(digits)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    match parsed {
+        .Some(n) => {
+            let signed: i64 = if negative { -n } else { n }
+            let clamped: i64 = if signed < -2147483648i64 {
+                -2147483648i64
+            } else if signed > 2147483647i64 {
+                2147483647i64
+            } else {
+                signed
+            }
+            .Some(clamped.to_i32())
+        },
+        .None => .None,
     }
-    v
 }
 
 /// Single-pass extraction of all four prelude destinations plus the first
@@ -308,8 +311,8 @@ pub fn prelude_scan(bytes: [u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, V
             while at < n && is_ascii_digit(bytes[at]) {
                 at = at + 1u64
             }
-            let param: Option<u64> = if at > num_start {
-                .Some(clamped_i32(bytes, num_start, at, negative))
+            let param: Option<i32> = if at > num_start {
+                parse_param(bytes, num_start, at, negative)
             } else {
                 if negative {
                     at = at - 1u64
@@ -320,10 +323,11 @@ pub fn prelude_scan(bytes: [u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, V
                 at = at + 1u64
             }
             if word_matches(bytes, start, w_end, "bin") {
-                let cnt: u64 = match param {
-                    .Some(p) => if negative { 0u64 } else { p },
-                    .None => 0u64,
+                let n_i32: i32 = match param {
+                    .Some(p) => p,
+                    .None => 0i32,
                 }
+                let cnt: u64 = if n_i32 > 0i32 { n_i32.to_u64() } else { 0u64 }
                 let end: u64 = if at + cnt > n { n } else { at + cnt }
                 at = end
                 expecting_word_at = .None
@@ -331,7 +335,10 @@ pub fn prelude_scan(bytes: [u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, V
             }
             if codepage.is_none() && word_matches(bytes, start, w_end, "ansicpg") {
                 match param {
-                    .Some(cp) => codepage = .Some(if negative { 0u64 } else { cp }),
+                    .Some(cp) => {
+                        let cp_u: u32 = if cp < 0i32 { 0u32 } else { cp.to_u32() }
+                        codepage = .Some(cp_u.to_u64())
+                    },
                     .None => {},
                 }
             }
