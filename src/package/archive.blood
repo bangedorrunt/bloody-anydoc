@@ -2,11 +2,15 @@ namespace anydoc.package.archive
 
 // ZIP archive access with decompression limits.
 
+/// Parts at or below this size stay cached in memory; larger parts are
+/// re-decompressed on repeat reads so a large asset is not retained twice.
+pub const CACHE_ENTRY_MAX: u64 = 1048576u64
+
 pub struct Package {
     archive: anydoc.package.zipread.Archive
     data: Vec<u8>
     pub total_read: u64 = 0u64
-    cache: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    cache: Map<str, Option<Vec<u8>>> = Map.new<str, Option<Vec<u8>>>()
     scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
 }
 
@@ -28,7 +32,7 @@ pub fn Package.open(move bytes: Vec<u8>) -> Result<Package, anydoc.error.Convert
                 archive,
                 data: bytes,
                 total_read: 0u64,
-                cache: Map.new<str, Vec<u8>>(),
+                cache: Map.new<str, Option<Vec<u8>>>(),
                 scratch: std.compress.deflate.InflateScratch.new(),
             })
         },
@@ -52,9 +56,13 @@ fn trim_leading_slash(name: str) -> str {
 pub fn Package.part(mut pkg: Package, name: str) -> Result<Option<Vec<u8>>, anydoc.error.ConvertError> {
     let clean: str = trim_leading_slash(name)
     match pkg.cache.lookup(clean) {
-        .Some(bytes) => return .Ok(.Some(bytes.clone())),
+        .Some(entry) => match entry {
+            .Some(bytes) => return .Ok(.Some(bytes.clone())),
+            .None => {},
+        },
         .None => {},
     }
+    let charged: bool = pkg.cache.contains(clean)
     let idx_opt: Option<u64> = anydoc.package.zipread.Archive.find(pkg.archive, clean)
     let idx: u64 = match idx_opt {
         .Some(i) => i,
@@ -80,7 +88,9 @@ pub fn Package.part(mut pkg: Package, name: str) -> Result<Option<Vec<u8>>, anyd
         })
     }
     let remaining_total: u64 = std.u64.saturating_sub(anydoc.package.limits.MAX_TOTAL_BYTES, pkg.total_read)
-    let cap: u64 = if anydoc.package.limits.MAX_ENTRY_BYTES < remaining_total {
+    let cap: u64 = if charged {
+        anydoc.package.limits.MAX_ENTRY_BYTES
+    } else if anydoc.package.limits.MAX_ENTRY_BYTES < remaining_total {
         anydoc.package.limits.MAX_ENTRY_BYTES
     } else {
         remaining_total
@@ -93,8 +103,14 @@ pub fn Package.part(mut pkg: Package, name: str) -> Result<Option<Vec<u8>>, anyd
     match read_res {
         .Ok(bytes) => {
             let read: u64 = bytes.len()
-            pkg.total_read = pkg.total_read + read
-            pkg.cache.insert(clean.clone(), bytes.clone())
+            if !charged {
+                pkg.total_read = pkg.total_read + read
+            }
+            if read <= anydoc.package.archive.CACHE_ENTRY_MAX {
+                pkg.cache.insert(clean.clone(), .Some(bytes.clone()))
+            } else if !charged {
+                pkg.cache.insert(clean.clone(), .None)
+            }
             .Ok(.Some(bytes))
         },
         .Err(anydoc.package.zipread.ReadFail.TooLarge) => .Err(if remaining_total < anydoc.package.limits.MAX_ENTRY_BYTES {

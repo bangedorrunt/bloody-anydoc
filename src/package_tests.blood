@@ -292,6 +292,41 @@ test "archive: repeated reads are cached and charged once" {
     assert pkg.total_read == 4u64
 }
 
+test "archive: parts above the cache threshold reread without extra budget charge" {
+    let limit: u64 = anydoc.package.archive.CACHE_ENTRY_MAX
+    let at: Vec<u8> = bytes_n(limit, 11u8)
+    let over: Vec<u8> = bytes_n(limit + 1u64, 173u8)
+    let data: Vec<u8> = zip_of([
+        ("at.bin", at.clone()),
+        ("over.bin", over.clone()),
+        ("fresh.bin", bytes_n(4096u64, 7u8)),
+    ])?
+    let pkg: anydoc.package.archive.Package = anydoc.package.archive.Package.open(data)?
+    let k: u64 = 0u64
+    while k < 3u64 {
+        match pkg.part("at.bin") {
+            .Ok(.Some(bytes)) => assert bytes == at,
+            _ => assert false,
+        }
+        match pkg.part("over.bin") {
+            .Ok(.Some(bytes)) => assert bytes == over,
+            _ => assert false,
+        }
+        k = k + 1u64
+    }
+    assert pkg.total_read == at.len() + over.len()
+    pkg.total_read = anydoc.package.limits.MAX_TOTAL_BYTES - 100u64
+    match pkg.part("over.bin") {
+        .Ok(.Some(bytes)) => assert bytes == over,
+        _ => assert false,
+    }
+    assert pkg.total_read == anydoc.package.limits.MAX_TOTAL_BYTES - 100u64
+    match pkg.part("fresh.bin") {
+        .Err(anydoc.error.ConvertError.ResourceLimit { limit, .. }) => assert limit == "max_total_bytes",
+        _ => assert false,
+    }
+}
+
 priv fn bytes_n(n: u64, v: u8) -> Vec<u8> {
     let out: Vec<u8> = []
     let i: u64 = 0u64
