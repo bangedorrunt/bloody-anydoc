@@ -1066,6 +1066,8 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
     stack.push(0u64)
     let nodes: u64 = 0u64
     let pending: std.text.Builder = std.text.Builder.new()
+    let ent_buf: [u8; 8] = [0u8; 8]
+    let ent_len: u64 = 0u64
     let i: u64 = 0u64
     let stop: bool = false
     while !stop && i < s.len() {
@@ -1075,36 +1077,53 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
             let c2: u8 = if i + 2u64 < s.len() { s.byte(i + 2u64) } else { 0u8 }
             let c3: u8 = if i + 3u64 < s.len() { s.byte(i + 3u64) } else { 0u8 }
             let c4: u8 = if i + 4u64 < s.len() { s.byte(i + 4u64) } else { 0u8 }
-            let quick: Option<(str, u64)> =
-                if c1 == 97u8 && c2 == 109u8 && c3 == 112u8 && c4 == 59u8 { .Some(("&", 5u64)) }
-                else if c1 == 108u8 && c2 == 116u8 && c3 == 59u8 { .Some(("<", 4u64)) }
-                else if c1 == 103u8 && c2 == 116u8 && c3 == 59u8 { .Some((">", 4u64)) }
-                else if c1 == 113u8 && c2 == 117u8 && c3 == 111u8 && c4 == 116u8 && i + 5u64 < s.len() && s.byte(i + 5u64) == 59u8 { .Some(("\"", 6u64)) }
-                else if c1 == 97u8 && c2 == 112u8 && c3 == 111u8 && c4 == 115u8 && i + 5u64 < s.len() && s.byte(i + 5u64) == 59u8 { .Some(("'", 6u64)) }
+            let quick: Option<(u8, u64)> =
+                if c1 == 97u8 && c2 == 109u8 && c3 == 112u8 && c4 == 59u8 { .Some((38u8, 5u64)) }
+                else if c1 == 108u8 && c2 == 116u8 && c3 == 59u8 { .Some((60u8, 4u64)) }
+                else if c1 == 103u8 && c2 == 116u8 && c3 == 59u8 { .Some((62u8, 4u64)) }
+                else if c1 == 113u8 && c2 == 117u8 && c3 == 111u8 && c4 == 116u8 && i + 5u64 < s.len() && s.byte(i + 5u64) == 59u8 { .Some((34u8, 6u64)) }
+                else if c1 == 97u8 && c2 == 112u8 && c3 == 111u8 && c4 == 115u8 && i + 5u64 < s.len() && s.byte(i + 5u64) == 59u8 { .Some((39u8, 6u64)) }
                 else { .None }
             match quick {
                 .Some((ch, adv)) => {
-                    nodes = bump_nodes(nodes)?
-                    pending.push_str(ch)
+                    nodes = nodes + 1u64
+                    if nodes > anydoc.package.limits.MAX_XML_NODES {
+                        return .Err(anydoc.error.ConvertError.ResourceLimit {
+                            limit: "max_xml_nodes",
+                            detail: "part exceeds ${anydoc.package.limits.MAX_XML_NODES} xml nodes",
+                        })
+                    }
+                    ent_buf[ent_len] = ch
+                    ent_len = ent_len + 1u64
+                    if ent_len == 8u64 {
+                        flush_ent_buf(mut pending, ent_buf, 8u64)?
+                        ent_len = 0u64
+                    }
                     i = i + adv
                 },
-                .None => match find_ref_end(s, i + 1u64) {
-                    .Some(semi) => {
-                        let namev: view str = s[i + 1u64..semi]
-                        let resolved: str = match resolve_entity(namev) {
-                            .Some(r) => r,
-                            .None => "&${namev};",
-                        }
-                        nodes = bump_nodes(nodes)?
-                        pending.push_str(resolved)
-                        i = semi + 1u64
-                    },
-                    .None => return .Err(xml_err("ill-formed document: entity or character reference not closed: `;` not found before end of input")),
+                .None => {
+                    flush_ent_buf(mut pending, ent_buf, ent_len)?
+                    ent_len = 0u64
+                    match find_ref_end(s, i + 1u64) {
+                        .Some(semi) => {
+                            let namev: view str = s[i + 1u64..semi]
+                            let resolved: str = match resolve_entity(namev) {
+                                .Some(r) => r,
+                                .None => "&${namev};",
+                            }
+                            nodes = bump_nodes(nodes)?
+                            pending.push_str(resolved)
+                            i = semi + 1u64
+                        },
+                        .None => return .Err(xml_err("ill-formed document: entity or character reference not closed: `;` not found before end of input")),
+                    }
                 },
             }
             continue
         }
         if b != 60u8 {
+            flush_ent_buf(mut pending, ent_buf, ent_len)?
+            ent_len = 0u64
             let start: u64 = i
             while i < s.len() && s.byte(i) != 60u8 && s.byte(i) != 38u8 {
                 i = i + 1u64
@@ -1115,6 +1134,8 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
             }
             continue
         }
+        flush_ent_buf(mut pending, ent_buf, ent_len)?
+        ent_len = 0u64
         let next: Option<u8> = if i + 1u64 < s.len() { .Some(s.byte(i + 1u64)) } else { .None }
         match next {
             .None => return .Err(xml_err("syntax error: tag not closed: `>` not found before end of input")),
@@ -1296,7 +1317,20 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
             },
         }
     }
+    flush_ent_buf(mut pending, ent_buf, ent_len)?
+    ent_len = 0u64
     let parent: u64 = stack[stack.len() - 1u64]
     let _ = flush_text(mut dom, parent, pending)
     .Ok(dom)
+}
+
+fn flush_ent_buf(mut pending: std.text.Builder, buf: [u8], len: u64) -> Result<(), anydoc.error.ConvertError> {
+    if len == 0u64 {
+        return .Ok(())
+    }
+    let res: Result<(), std.Malformed> = try { pending.push_utf8(buf[0u64..len])?; .Ok(()) } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err(xml_err("ill-formed document: entity bytes are not UTF-8")),
+    }
 }
