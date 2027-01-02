@@ -1071,19 +1071,36 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
     while !stop && i < s.len() {
         let b: u8 = s.byte(i)
         if b == 38u8 {
-            match find_ref_end(s, i + 1u64) {
-                .Some(semi) => {
-                    let namev: view str = s[i + 1u64..semi]
-                    let name: str = namev.to_owned()
-                    let resolved: str = match resolve_entity(name) {
-                        .Some(r) => r,
-                        .None => "&${name};",
-                    }
+            let c1: u8 = if i + 1u64 < s.len() { s.byte(i + 1u64) } else { 0u8 }
+            let c2: u8 = if i + 2u64 < s.len() { s.byte(i + 2u64) } else { 0u8 }
+            let c3: u8 = if i + 3u64 < s.len() { s.byte(i + 3u64) } else { 0u8 }
+            let c4: u8 = if i + 4u64 < s.len() { s.byte(i + 4u64) } else { 0u8 }
+            let quick: Option<(str, u64)> =
+                if c1 == 97u8 && c2 == 109u8 && c3 == 112u8 && c4 == 59u8 { .Some(("&", 5u64)) }
+                else if c1 == 108u8 && c2 == 116u8 && c3 == 59u8 { .Some(("<", 4u64)) }
+                else if c1 == 103u8 && c2 == 116u8 && c3 == 59u8 { .Some((">", 4u64)) }
+                else if c1 == 113u8 && c2 == 117u8 && c3 == 111u8 && c4 == 116u8 && i + 5u64 < s.len() && s.byte(i + 5u64) == 59u8 { .Some(("\"", 6u64)) }
+                else if c1 == 97u8 && c2 == 112u8 && c3 == 111u8 && c4 == 115u8 && i + 5u64 < s.len() && s.byte(i + 5u64) == 59u8 { .Some(("'", 6u64)) }
+                else { .None }
+            match quick {
+                .Some((ch, adv)) => {
                     nodes = bump_nodes(nodes)?
-                    pending.push_str(resolved)
-                    i = semi + 1u64
+                    pending.push_str(ch)
+                    i = i + adv
                 },
-                .None => return .Err(xml_err("ill-formed document: entity or character reference not closed: `;` not found before end of input")),
+                .None => match find_ref_end(s, i + 1u64) {
+                    .Some(semi) => {
+                        let namev: view str = s[i + 1u64..semi]
+                        let resolved: str = match resolve_entity(namev) {
+                            .Some(r) => r,
+                            .None => "&${namev};",
+                        }
+                        nodes = bump_nodes(nodes)?
+                        pending.push_str(resolved)
+                        i = semi + 1u64
+                    },
+                    .None => return .Err(xml_err("ill-formed document: entity or character reference not closed: `;` not found before end of input")),
+                },
             }
             continue
         }
@@ -1092,10 +1109,9 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
             while i < s.len() && s.byte(i) != 60u8 && s.byte(i) != 38u8 {
                 i = i + 1u64
             }
-            let textv: view str = s[start..i]
-            if !textv.is_empty() {
+            if i > start {
                 nodes = bump_nodes(nodes)?
-                pending.push_str(textv.to_owned())
+                pending.push_str_range(s, start, i - start)
             }
             continue
         }
