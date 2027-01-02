@@ -134,11 +134,20 @@ pub fn main() -> u8 {
                 return 1u8
             },
         }
-        let saved: Vec<u8> = if assets is .Some(_) { bytes.clone() } else { [] }
         let timer: std.time.Timer = std.time.Timer.start()
-        let res: Result<str, anydoc.error.ConvertError> = anydoc.to_markdown_bytes(move bytes, .Some(fmt))
+        let res: Result<(str, Option<anydoc.model.Document>), anydoc.error.ConvertError> = if assets is .Some(_) && fmt != anydoc.Format.Pdf {
+            match anydoc.to_document(move bytes, .Some(fmt)) {
+                .Err(e) => .Err(e),
+                .Ok(doc) => .Ok((anydoc.render.markdown.document_to_markdown(doc), .Some(doc))),
+            }
+        } else {
+            match anydoc.to_markdown_bytes(move bytes, .Some(fmt)) {
+                .Err(e) => .Err(e),
+                .Ok(md) => .Ok((md, .None)),
+            }
+        }
         match res {
-            .Ok(md) => {
+            .Ok((md, maybe_doc)) => {
                 let elapsed_ms: f64 = timer.elapsed_ns().to_f64() / 1000000.0f64
                 std.sys.Stdio.eprintln("converted ${input} in ${millis_text(elapsed_ms)}")
                 let write_ok: bool = true
@@ -168,12 +177,14 @@ pub fn main() -> u8 {
                     return 1u8
                 }
                 if assets is .Some(dir) {
-                    let doc_res: Result<anydoc.model.Document, anydoc.error.ConvertError> = anydoc.to_document(move saved, .Some(fmt))
-                    let doc: anydoc.model.Document = match doc_res {
-                        .Ok(d) => d,
-                        .Err(e) => {
-                            std.sys.Stdio.eprintln("error: ${anydoc.error.ConvertError.message(e)}")
-                            return 1u8
+                    let doc: anydoc.model.Document = match maybe_doc {
+                        .Some(d) => d,
+                        .None => match anydoc.to_document([], .Some(fmt)) {
+                            .Ok(_) => return 1u8,
+                            .Err(e) => {
+                                std.sys.Stdio.eprintln("error: ${anydoc.error.ConvertError.message(e)}")
+                                return 1u8
+                            },
                         },
                     }
                     let mk: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.make_dir_all(dir)?) } catch { e => .Err(e) }
