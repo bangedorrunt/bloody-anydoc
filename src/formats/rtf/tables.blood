@@ -130,26 +130,25 @@ pub fn Prelude.default() -> Prelude {
 }
 
 pub fn parse_prelude(
-    bytes: Vec<u8>,
+    move fonts: Vec<Vec<u8>>,
+    move styles: Vec<Vec<u8>>,
+    move lists: Vec<Vec<u8>>,
+    move overrides: Vec<Vec<u8>>,
     default_encoding: anydoc.formats.rtf.encoding.Encoding,
 ) -> Prelude {
     let prelude: Prelude = Prelude.default()
 
-    let b1: Vec<u8> = bytes.clone()
-    for group in move anydoc.formats.rtf.lexer.destination_groups(move b1, "fonttbl") {
+    for group in move fonts {
         parse_fonttbl(move group, mut prelude.fonts, default_encoding)
     }
-    let b2: Vec<u8> = bytes.clone()
-    for group in move anydoc.formats.rtf.lexer.destination_groups(move b2, "stylesheet") {
+    for group in move styles {
         parse_stylesheet(move group, mut prelude.styles, default_encoding)
     }
     let by_list_id: Map<i32, ListDef> = Map.new<i32, ListDef>()
-    let b3: Vec<u8> = bytes.clone()
-    for group in move anydoc.formats.rtf.lexer.destination_groups(move b3, "listtable") {
+    for group in move lists {
         parse_listtable(move group, mut by_list_id, default_encoding)
     }
-    let b4: Vec<u8> = bytes.clone()
-    for group in move anydoc.formats.rtf.lexer.destination_groups(move b4, "listoverridetable") {
+    for group in move overrides {
         parse_overrides(move group, by_list_id, mut prelude.lists, default_encoding)
     }
     prelude

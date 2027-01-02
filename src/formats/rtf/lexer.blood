@@ -199,3 +199,160 @@ pub fn destination_groups(move bytes: Vec<u8>, name: str) -> Vec<Vec<u8>> {
     }
     out
 }
+
+fn word_matches(bytes: [u8], start: u64, end: u64, name: str) -> bool {
+    if end - start != name.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        if bytes[start + i] != name.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn clamped_i32(bytes: [u8], start: u64, end: u64, negative: bool) -> u64 {
+    let cap: u64 = if negative { 2147483648u64 } else { 2147483647u64 }
+    let v: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        if v > cap / 10u64 {
+            return cap
+        }
+        let d: u64 = (bytes[i] - 48u8).to_u64()
+        let nv: u64 = v * 10u64 + d
+        v = if nv > cap { cap } else { nv }
+        i = i + 1u64
+    }
+    v
+}
+
+/// Single-pass extraction of all four prelude destinations plus the first
+/// `\ansicpg` control, replacing four independent full-file lexer scans.
+pub fn prelude_scan(bytes: [u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Option<u64>) {
+    let fonts: Vec<Vec<u8>> = []
+    let styles: Vec<Vec<u8>> = []
+    let lists: Vec<Vec<u8>> = []
+    let overrides: Vec<Vec<u8>> = []
+    let n: u64 = bytes.len()
+    let at: u64 = 0u64
+    let depth: u64 = 0u64
+    let expecting_word_at: Option<u64> = .None
+    let cap_font: Option<(u64, u64)> = .None
+    let cap_style: Option<(u64, u64)> = .None
+    let cap_list: Option<(u64, u64)> = .None
+    let cap_over: Option<(u64, u64)> = .None
+    let codepage: Option<u64> = .None
+    while at < n {
+        let before: u64 = at
+        let b: u8 = bytes[at]
+        at = at + 1u64
+        if b == 123u8 {
+            depth = depth + 1u64
+            expecting_word_at = .Some(depth)
+            continue
+        }
+        if b == 125u8 {
+            match cap_font {
+                .Some((d, start)) => if depth == d { fonts.push(bytes[start..before].to_vec()); cap_font = .None },
+                .None => {},
+            }
+            match cap_style {
+                .Some((d, start)) => if depth == d { styles.push(bytes[start..before].to_vec()); cap_style = .None },
+                .None => {},
+            }
+            match cap_list {
+                .Some((d, start)) => if depth == d { lists.push(bytes[start..before].to_vec()); cap_list = .None },
+                .None => {},
+            }
+            match cap_over {
+                .Some((d, start)) => if depth == d { overrides.push(bytes[start..before].to_vec()); cap_over = .None },
+                .None => {},
+            }
+            depth = if depth > 0u64 { depth - 1u64 } else { 0u64 }
+            expecting_word_at = .None
+            continue
+        }
+        if b == 92u8 {
+            if at >= n {
+                break
+            }
+            let c: u8 = bytes[at]
+            if !is_ascii_alphabetic(c) {
+                at = at + 1u64
+                if c == 42u8 && expecting_word_at == .Some(depth) {
+                    continue
+                }
+                if c == 39u8 && at + 2u64 <= n {
+                    match (hex_digit(bytes[at]), hex_digit(bytes[at + 1u64])) {
+                        (.Some(_), .Some(_)) => at = at + 2u64,
+                        _ => {},
+                    }
+                }
+                expecting_word_at = .None
+                continue
+            }
+            let start: u64 = at
+            while at < n && is_ascii_alphabetic(bytes[at]) {
+                at = at + 1u64
+            }
+            let w_end: u64 = at
+            let negative: bool = at < n && bytes[at] == 45u8
+            if negative {
+                at = at + 1u64
+            }
+            let num_start: u64 = at
+            while at < n && is_ascii_digit(bytes[at]) {
+                at = at + 1u64
+            }
+            let param: Option<u64> = if at > num_start {
+                .Some(clamped_i32(bytes, num_start, at, negative))
+            } else {
+                if negative {
+                    at = at - 1u64
+                }
+                .None
+            }
+            if at < n && bytes[at] == 32u8 {
+                at = at + 1u64
+            }
+            if word_matches(bytes, start, w_end, "bin") {
+                let cnt: u64 = match param {
+                    .Some(p) => if negative { 0u64 } else { p },
+                    .None => 0u64,
+                }
+                let end: u64 = if at + cnt > n { n } else { at + cnt }
+                at = end
+                expecting_word_at = .None
+                continue
+            }
+            if codepage.is_none() && word_matches(bytes, start, w_end, "ansicpg") {
+                match param {
+                    .Some(cp) => codepage = .Some(if negative { 0u64 } else { cp }),
+                    .None => {},
+                }
+            }
+            if expecting_word_at == .Some(depth) {
+                if word_matches(bytes, start, w_end, "fonttbl") && cap_font.is_none() {
+                    cap_font = .Some((depth, at))
+                } else if word_matches(bytes, start, w_end, "stylesheet") && cap_style.is_none() {
+                    cap_style = .Some((depth, at))
+                } else if word_matches(bytes, start, w_end, "listtable") && cap_list.is_none() {
+                    cap_list = .Some((depth, at))
+                } else if word_matches(bytes, start, w_end, "listoverridetable") && cap_over.is_none() {
+                    cap_over = .Some((depth, at))
+                }
+            }
+            expecting_word_at = .None
+            continue
+        }
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            continue
+        }
+        expecting_word_at = .None
+    }
+    (fonts, styles, lists, overrides, codepage)
+}

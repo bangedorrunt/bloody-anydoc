@@ -681,7 +681,8 @@ test "property: rtf list pattern parsing builds level placeholders" {
         }
         let legal_n: u64 = if legal { 1u64 } else { 0u64 }
         let src: str = "{\\rtf1{\\*\\listtable{\\list\\listid1{\\listlevel\\levelnfc${nfc}\\levelstartat${start}\\levellegal${legal_n}{\\leveltext ${text_hex}}{\\levelnumbers \\'01}}}\\listid1}}{\\*\\listoverridetable{\\listoverride\\listid1\\listoverridecount0\\ls1}}}"
-        let prelude: anydoc.formats.rtf.tables.Prelude = anydoc.formats.rtf.tables.parse_prelude(std.bytes.of_str(src), anydoc.formats.rtf.encoding.Encoding.Windows1252)
+        let (fonts, styles, lists, overrides, _cp) = anydoc.formats.rtf.lexer.prelude_scan(std.bytes.of_str(src).view_of())
+        let prelude: anydoc.formats.rtf.tables.Prelude = anydoc.formats.rtf.tables.parse_prelude(move fonts, move styles, move lists, move overrides, anydoc.formats.rtf.encoding.Encoding.Windows1252)
         match prelude.lists.lookup(1i32) {
             .Some(list) => {
                 let def: anydoc.formats.rtf.tables.ListLevelDef = list.levels[0u64].clone()
