@@ -477,7 +477,7 @@ pub fn push_math_span(tex: str, ctx: anydoc.render.escape.InlineContext, mut out
             backslashes = 0u64
         }
     }
-    let final_source: str = source
+    let final_source: str = source.clone()
     if ctx == anydoc.render.escape.InlineContext.TableCell {
         let escaped: str = ""
         let bs: u64 = 0u64

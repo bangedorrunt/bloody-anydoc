@@ -14,6 +14,7 @@ pub fn os_error_text(kind: std.sys.IoKind) -> str {
         std.sys.IoKind.WouldBlock => if std.os.macos() { 35i32 } else { 11i32 },
         std.sys.IoKind.TimedOut => if std.os.macos() { 60i32 } else { 110i32 },
         std.sys.IoKind.NotEmpty => if std.os.macos() { 66i32 } else { 39i32 },
+        std.sys.IoKind.NotPermitted => 1i32,
         std.sys.IoKind.Other { code } => code,
         std.sys.IoKind.UnexpectedEof => return std.sys.IoKind.message(kind),
     }
