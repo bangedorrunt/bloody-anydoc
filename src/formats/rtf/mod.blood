@@ -240,46 +240,20 @@ pub fn parse(bytes: Vec<u8>) -> Result<anydoc.model.Document, anydoc.error.Conve
         && bytes[4] == 102u8) {
         return .Err(anydoc.error.malformed("not an RTF file"))
     }
-    // The code page must be known before the font table decodes; scan the
-    // header for \ansicpg first.
-    let default_encoding: anydoc.formats.rtf.encoding.Encoding = scan_codepage(bytes.clone())
+    // One byte-level scan extracts the code page and all four prelude
+    // destinations, avoiding four full-file lexer passes and input clones.
+    let (fonts, styles, lists, overrides, cp): (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Option<u64>) =
+        anydoc.formats.rtf.lexer.prelude_scan(bytes.view_of())
+    let default_encoding: anydoc.formats.rtf.encoding.Encoding = match cp {
+        .Some(code) => anydoc.formats.rtf.tables.codepage_encoding(code.to_u32()),
+        .None => anydoc.formats.rtf.encoding.Encoding.Windows1252,
+    }
     let prelude: anydoc.formats.rtf.tables.Prelude = anydoc.formats.rtf.tables.parse_prelude(
-        bytes.clone(),
-        default_encoding,
+        move fonts, move styles, move lists, move overrides, default_encoding,
     )
     let parser: Parser = Parser.new(bytes.clone(), prelude, default_encoding)
     parser.run()?
     parser.finish()
-}
-
-fn scan_codepage(bytes: Vec<u8>) -> anydoc.formats.rtf.encoding.Encoding {
-    // \ansicpg sits in the header, but generator comments and extra header
-    // words can push it past any fixed prefix; the lexer scan is linear and
-    // stops at the first match.
-    let owned: Vec<u8> = bytes.clone()
-    let lexer: anydoc.formats.rtf.lexer.Lexer = anydoc.formats.rtf.lexer.Lexer.new(move owned)
-    while true {
-        let tok_opt: Option<anydoc.formats.rtf.lexer.Token> = lexer.next_token()
-        let token: anydoc.formats.rtf.lexer.Token = match tok_opt {
-            .Some(t) => t,
-            .None => break,
-        }
-        match token {
-            anydoc.formats.rtf.lexer.Token.Word { name, param } => {
-                if name == "ansicpg" {
-                    match param {
-                        .Some(cp) => {
-                            let cp_u: u32 = if cp < 0i32 { 0u32 } else { cp.to_u32() }
-                            return anydoc.formats.rtf.tables.codepage_encoding(cp_u)
-                        },
-                        .None => {},
-                    }
-                }
-            },
-            _ => {},
-        }
-    }
-    anydoc.formats.rtf.encoding.Encoding.Windows1252
 }
 
 @derive(Copy, Eq)

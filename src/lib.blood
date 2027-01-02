@@ -79,6 +79,9 @@ pub fn to_markdown_bytes(move bytes: Vec<u8>, format: Option<Format>) -> Result<
     if fmt == Format.Pdf {
         return anydoc.formats.pdf.to_markdown(bytes)
     }
+    if fmt == Format.Csv {
+        return anydoc.formats.csv.to_markdown(move bytes)
+    }
     let doc: anydoc.model.Document = to_document(move bytes, .Some(fmt))?
     .Ok(anydoc.render.markdown.document_to_markdown(doc))
 }

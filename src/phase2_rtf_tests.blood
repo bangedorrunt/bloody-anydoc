@@ -681,7 +681,8 @@ test "property: rtf list pattern parsing builds level placeholders" {
         }
         let legal_n: u64 = if legal { 1u64 } else { 0u64 }
         let src: str = "{\\rtf1{\\*\\listtable{\\list\\listid1{\\listlevel\\levelnfc${nfc}\\levelstartat${start}\\levellegal${legal_n}{\\leveltext ${text_hex}}{\\levelnumbers \\'01}}}\\listid1}}{\\*\\listoverridetable{\\listoverride\\listid1\\listoverridecount0\\ls1}}}"
-        let prelude: anydoc.formats.rtf.tables.Prelude = anydoc.formats.rtf.tables.parse_prelude(std.bytes.of_str(src), anydoc.formats.rtf.encoding.Encoding.Windows1252)
+        let (fonts, styles, lists, overrides, _cp) = anydoc.formats.rtf.lexer.prelude_scan(std.bytes.of_str(src).view_of())
+        let prelude: anydoc.formats.rtf.tables.Prelude = anydoc.formats.rtf.tables.parse_prelude(move fonts, move styles, move lists, move overrides, anydoc.formats.rtf.encoding.Encoding.Windows1252)
         match prelude.lists.lookup(1i32) {
             .Some(list) => {
                 let def: anydoc.formats.rtf.tables.ListLevelDef = list.levels[0u64].clone()
@@ -742,4 +743,29 @@ test "rtf lexer: truncated hex escape at eof ends lexing" {
     assert md == "hi\n"
     let md2: str = anydoc.to_markdown_bytes(std.bytes.of_str("{\\rtf1 hi\\'A}"), .Some(anydoc.Format.Rtf))?
     assert md2 == "hi'A\n"
+}
+
+test "rtf lexer: overflowing ansicpg and bin parameters are ignored" {
+    let overflow: [str; 5] = [
+        "9999999999999999999",
+        "99999999999999999999",
+        "9223372036854775807",
+        "9223372036854775808",
+        "2147483648",
+    ]
+    let want: [str; 5] = ["\u{0439}\n", "\u{0439}\n", "\u{00e9}\n", "\u{0439}\n", "\u{00e9}\n"]
+    let i: u64 = 0u64
+    while i < overflow.len() {
+        let n: str = overflow[i]
+        let cp: Vec<u8> = std.bytes.of_str("{\\rtf\\ansicpg${n}\\'e9\\ansicpg1251")
+        let bin: Vec<u8> = [123u8, 92u8, 114u8, 116u8, 102u8, 233u8]
+        for b in std.bytes.of_str("\\bin${n}\\ansicpg1251") {
+            bin.push(b)
+        }
+        assert anydoc.to_markdown_bytes(cp, .Some(anydoc.Format.Rtf))? == want[i]
+        assert anydoc.to_markdown_bytes(bin, .Some(anydoc.Format.Rtf))? == want[i]
+        i = i + 1u64
+    }
+    let in_range: Vec<u8> = std.bytes.of_str("{\\rtf\\ansicpg2147483647\\'e9\\ansicpg1251")
+    assert anydoc.to_markdown_bytes(in_range, .Some(anydoc.Format.Rtf))? == "\u{00e9}\n"
 }
