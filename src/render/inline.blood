@@ -254,11 +254,11 @@ fn render_image(
     mut out: str,
 ) {
     if source is .External(url) {
-        let alt_esc: str = anydoc.render.escape.escape_text(anydoc.shared.text.trim_view_unicode(alt), ctx, anydoc.render.escape.EscapeOpts { in_label: true, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() })
+        let alt_esc: str = anydoc.render.escape.escape_text(anydoc.shared.text.trim_view_unicode(alt).to_owned(), ctx, anydoc.render.escape.EscapeOpts { in_label: true, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() })
         out.push("![${alt_esc}](${anydoc.render.escape.format_url(url)})")
     } else {
         if !anydoc.shared.text.trim_view_unicode(alt).is_empty() {
-            out.push(anydoc.render.escape.escape_text(anydoc.shared.text.trim_view_unicode(alt), ctx, anydoc.render.escape.EscapeOpts { in_label, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() }))
+            out.push(anydoc.render.escape.escape_text(anydoc.shared.text.trim_view_unicode(alt).to_owned(), ctx, anydoc.render.escape.EscapeOpts { in_label, at_line_start: false, styled: false, trailing_active: false, trailing_nonspace: false, trailing_delims: anydoc.render.escape.Delims.empty() }))
         }
     }
 }
@@ -398,7 +398,7 @@ fn render_text_run(
 ) {
     if style == anydoc.model.Style.plain() {
         let at_line_start: bool = out.is_empty() || out.ends_with("\n")
-        out.push(anydoc.render.escape.escape_text(text, ctx, anydoc.render.escape.EscapeOpts {
+        out.push(anydoc.render.escape.escape_text(text.clone(), ctx, anydoc.render.escape.EscapeOpts {
             at_line_start,
             styled: opts.styled,
             trailing_active: opts.trailing_active,

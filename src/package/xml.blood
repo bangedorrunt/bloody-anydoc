@@ -645,17 +645,12 @@ fn bump_nodes(nodes: u64) -> Result<u64, anydoc.error.ConvertError> {
     .Ok(n)
 }
 
-fn push_text(mut dom: Dom, parent: u64, text: str) {
-    let n: u64 = dom.elems[parent].children.len()
-    if n > 0u64 {
-        let last_idx: u64 = n - 1u64
-        if dom.elems[parent].children[last_idx] is .Text(prev) {
-            let merged: str = "${prev}${text}"
-            dom.elems[parent].children[last_idx] = Child.Text(merged)
-            return
-        }
+fn flush_text(mut dom: Dom, parent: u64, move builder: std.text.Builder) -> std.text.Builder {
+    if builder.is_empty() {
+        return builder
     }
-    dom.elems[parent].children.push(Child.Text(text.clone()))
+    dom.elems[parent].children.push(Child.Text(builder.finish()))
+    std.text.Builder.new()
 }
 
 @derive(Copy)
@@ -1070,6 +1065,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
     let stack: Vec<u64> = Vec.with_capacity(32u64)
     stack.push(0u64)
     let nodes: u64 = 0u64
+    let pending: std.text.Builder = std.text.Builder.new()
     let i: u64 = 0u64
     let stop: bool = false
     while !stop && i < s.len() {
@@ -1084,8 +1080,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
                         .None => "&${name};",
                     }
                     nodes = bump_nodes(nodes)?
-                    let parent: u64 = stack[stack.len() - 1u64]
-                    push_text(mut dom, parent, resolved)
+                    pending.push_str(resolved)
                     i = semi + 1u64
                 },
                 .None => return .Err(xml_err("ill-formed document: entity or character reference not closed: `;` not found before end of input")),
@@ -1100,8 +1095,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
             let textv: view str = s[start..i]
             if !textv.is_empty() {
                 nodes = bump_nodes(nodes)?
-                let parent: u64 = stack[stack.len() - 1u64]
-                push_text(mut dom, parent, textv.to_owned())
+                pending.push_str(textv.to_owned())
             }
             continue
         }
@@ -1116,8 +1110,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
                             .Some(end) => {
                                 let textv: view str = s[i + 9u64..end]
                                 nodes = bump_nodes(nodes)?
-                                let parent: u64 = stack[stack.len() - 1u64]
-                                push_text(mut dom, parent, textv.to_owned())
+                                pending.push_str(textv.to_owned())
                                 i = end + 3u64
                             },
                             .None => return .Err(xml_err("syntax error: CDATA not closed: `]]>` not found before end of input")),
@@ -1178,6 +1171,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
                 if stack.len() <= 1u64 {
                     return .Err(xml_err("ill-formed document: close tag `</${name}>` does not match any open tag"))
                 }
+                pending = flush_text(mut dom, stack[stack.len() - 1u64], pending)
                 let _ = stack.pop() ?? 0u64
                 let _ = scope_ids.pop() ?? 0u64
                 i = gt + 1u64
@@ -1204,6 +1198,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
                     .None => .None,
                 }
                 let attrs: Vec<Attr> = Vec.with_capacity(spans.len())
+                let seen: Set<str> = Set.new<str>()
                 let si: u64 = 0u64
                 while si < spans.len() {
                     let span: AttrSpan = spans[si]
@@ -1215,20 +1210,11 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
                     if keyv == "xmlns" || keyv.starts_with("xmlns:") {
                         continue
                     }
-                    let dup: bool = false
-                    let sj: u64 = 0u64
-                    while sj + 1u64 < si {
-                        let prev: AttrSpan = spans[sj]
-                        if prev.ok && inner[prev.key_start..prev.key_end] == keyv {
-                            dup = true
-                            break
-                        }
-                        sj = sj + 1u64
-                    }
-                    if dup {
+                    if seen.contains(keyv) {
                         continue
                     }
                     let key: str = keyv.to_owned()
+                    seen.insert(key.clone())
                     let rawv: view str = inner[span.val_start..span.val_end]
                     let (ans_raw, alocal) = resolve_attr_name(scopes, my_scope, key)
                     let ans: Option<str> = match ans_raw {
@@ -1284,6 +1270,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
                 let eid: u64 = dom.elems.len()
                 dom.elems.push(DomElem { ns, local, attrs, children: [] })
                 let parent: u64 = stack[stack.len() - 1u64]
+                pending = flush_text(mut dom, parent, pending)
                 dom.elems[parent].children.push(Child.Elem(eid))
                 if !self_closing {
                     stack.push(eid)
@@ -1293,5 +1280,7 @@ pub fn parse_xml(bytes: Vec<u8>) -> Result<Dom, anydoc.error.ConvertError> {
             },
         }
     }
+    let parent: u64 = stack[stack.len() - 1u64]
+    let _ = flush_text(mut dom, parent, pending)
     .Ok(dom)
 }

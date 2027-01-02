@@ -551,6 +551,45 @@ test "xml: valueless and duplicate attributes are dropped" {
     }
 }
 
+test "xml: duplicate attributes keep the first value at 20k scale" {
+    let xml: str = "<r a=\"first\""
+    let i: u64 = 0u64
+    while i < 20000u64 {
+        xml.push(" k${i}=\"v${i}\"")
+        i = i + 1u64
+    }
+    xml.push(" a=\"second\">x</r>")
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.child_elems(0u64)[0]
+    match dom.attr_any(r, "a") {
+        .Some(v) => assert v == "first",
+        .None => assert false,
+    }
+    match dom.attr_any(r, "k19999") {
+        .Some(v) => assert v == "v19999",
+        .None => assert false,
+    }
+    assert dom.elems[r].attrs.len() == 20001u64
+}
+
+test "xml: 40k adjacent entities merge into one text run" {
+    let xml: str = "<r>"
+    let i: u64 = 0u64
+    while i < 40000u64 {
+        xml.push("&amp;")
+        i = i + 1u64
+    }
+    xml.push("</r>")
+    let dom: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str(xml))?
+    let r: u64 = dom.child_elems(0u64)[0]
+    assert dom.elems[r].children.len() == 1u64
+    assert dom.text(r) == std.text.repeat("&", 40000u64)
+    let mixed: anydoc.package.xml.Dom = anydoc.package.xml.parse_xml(std.bytes.of_str("<r>a<!-- c -->&amp;&#65;b</r>"))?
+    let mr: u64 = mixed.child_elems(0u64)[0]
+    assert mixed.elems[mr].children.len() == 1u64
+    assert mixed.text(mr) == "a&Ab"
+}
+
 test "xml: malformed markup is rejected like quick-xml" {
     let cases: Vec<(str, str)> = [
         ("</a>", "malformed document: unparseable xml: ill-formed document: close tag `</a>` does not match any open tag"),
