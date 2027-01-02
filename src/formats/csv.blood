@@ -556,7 +556,7 @@ fn is_cell_special(c: u8) -> bool {
         || c == 62u8 || c == 61u8 || c == 10u8 || c == 124u8
 }
 
-fn push_cell(mut out: std.bytes.Bytes, b: [u8], opts: anydoc.render.escape.EscapeOpts) {
+fn push_cell(mut out: std.bytes.Bytes, b: [u8], opts: anydoc.render.escape.EscapeOpts) -> bool {
     let start: u64 = 0u64
     let end: u64 = b.len()
     while start < end && (b[start] == 32u8 || b[start] == 9u8) {
@@ -578,15 +578,25 @@ fn push_cell(mut out: std.bytes.Bytes, b: [u8], opts: anydoc.render.escape.Escap
     if plain {
         if end > start {
             out.push_bytes(b[start..end])
+            return true
         }
-        return
+        return false
     }
     let s: str = bytes_to_str(b)
     let cleaned: str = anydoc.shared.text.clean_text_owned(move s)
     let tv: view str = anydoc.shared.text.trim_view_unicode(cleaned)
     if !tv.is_empty() {
         out.push_str(anydoc.render.escape.escape_text(tv.to_owned(), anydoc.render.escape.InlineContext.TableCell, opts))
+        return true
     }
+    false
+}
+
+fn push_cell_field(mut out: std.bytes.Bytes, b: [u8], opts: anydoc.render.escape.EscapeOpts) -> bool {
+    out.push_str(" ")
+    let any: bool = push_cell(mut out, b, opts)
+    out.push_str(" |")
+    any
 }
 
 fn measure(src: [u8], delimiter: u8) -> (u64, u64, u64, Vec<Vec<str>>) {
@@ -657,24 +667,248 @@ fn sample_header_rows(sample: Vec<Vec<str>>, row_count: u64) -> u64 {
     anydoc.shared.header.resolve_header_rows(mini, 0u64)
 }
 
-/// Stream decoded CSV records straight into Markdown bytes, matching
-/// `to_document` followed by `document_to_markdown` without a Document grid.
-pub fn to_markdown(move bytes: Vec<u8>) -> Result<str, anydoc.error.ConvertError> {
-    let src: Vec<u8> = decode_body(move bytes)
-    let delimiter: u8 = sniff_delimiter_bytes(src.view_of())
+struct Emitter {
+    out: std.bytes.Bytes,
+    sample: Vec<Vec<str>>,
+    sample_row: Vec<str>,
+    row: u64,
+    col: u64,
+    row_last: u64,
+    final_width: u64,
+    emit_rows: u64,
+    first_width: u64,
+    first_row_end: u64,
+    opts: anydoc.render.escape.EscapeOpts,
+}
+
+fn Emitter.field(mut e: Emitter, b: [u8], last: bool) {
+    if e.col == 0u64 {
+        e.out.push_str("|")
+    }
+    if e.row < HEADER_SAMPLE_ROWS {
+        e.sample_row.push(anydoc.shared.text.clean_text_owned(move bytes_to_str(b)))
+    }
+    if e.row == 0u64 || e.col < e.first_width {
+        if push_cell_field(mut e.out, b, e.opts) {
+            e.row_last = e.col + 1u64
+        }
+    } else if bytes_nonempty(b) {
+        e.row_last = e.col + 1u64
+    }
+    e.col = e.col + 1u64
+    if last {
+        while e.col < e.first_width && e.first_width > 0u64 {
+            e.out.push_str("  |")
+            e.col = e.col + 1u64
+        }
+        e.out.push_str("\n")
+        if e.row == 0u64 {
+            e.first_width = e.col
+            e.first_row_end = e.out.len()
+        }
+        if e.row_last > 0u64 {
+            e.emit_rows = e.row + 1u64
+            if e.row_last > e.final_width {
+                e.final_width = e.row_last
+            }
+        }
+        if e.row < HEADER_SAMPLE_ROWS {
+            e.sample.push(move e.sample_row)
+            e.sample_row = []
+        }
+        e.row = e.row + 1u64
+        e.col = 0u64
+        e.row_last = 0u64
+    }
+}
+
+/// Single-pass NFA that emits both width metadata and row bytes. Returns
+/// `.None` when the input shape does not fit the fixed-width fast path, so
+/// the caller falls back to the two-pass emitter.
+fn to_markdown_single(src: [u8], delimiter: u8, opts: anydoc.render.escape.EscapeOpts) -> Option<str> {
+    let n: u64 = src.len()
+    let at: u64 = 0u64
+    let state: u8 = ST_START_RECORD
+    let quoted: bool = false
+    let fstart: u64 = 0u64
+    let buf: Vec<u8> = []
+    let em: Emitter = Emitter {
+        out: std.bytes.Bytes.with_capacity(n + n / 4u64 + 64u64),
+        sample: [],
+        sample_row: [],
+        row: 0u64,
+        col: 0u64,
+        row_last: 0u64,
+        final_width: 0u64,
+        emit_rows: 0u64,
+        first_width: 0u64,
+        first_row_end: 0u64,
+        opts,
+    }
+    while at < n {
+        let c: u8 = src[at]
+        if state == ST_START_RECORD {
+            if c == 13u8 || c == 10u8 {
+                at = at + 1u64
+                continue
+            }
+            if c == 34u8 {
+                state = ST_IN_QUOTED
+                quoted = true
+                buf.clear()
+                at = at + 1u64
+                continue
+            }
+            if c == delimiter {
+                Emitter.field(mut em, [], false)
+                state = ST_END_FIELD_DELIM
+                at = at + 1u64
+                continue
+            }
+            state = ST_IN_FIELD
+            quoted = false
+            fstart = at
+            at = at + 1u64
+            continue
+        }
+        if state == ST_IN_FIELD {
+            if c == delimiter {
+                let b: [u8] = if quoted { buf.view_of() } else { src[fstart..at] }
+                Emitter.field(mut em, b, false)
+                state = ST_END_FIELD_DELIM
+                at = at + 1u64
+                continue
+            }
+            if c == 13u8 || c == 10u8 {
+                let b: [u8] = if quoted { buf.view_of() } else { src[fstart..at] }
+                Emitter.field(mut em, b, true)
+                state = if c == 13u8 { ST_CRLF } else { ST_END_RECORD }
+                at = at + 1u64
+                continue
+            }
+            if quoted {
+                buf.push(c)
+            }
+            at = at + 1u64
+            continue
+        }
+        if state == ST_IN_QUOTED {
+            if c == 34u8 {
+                state = ST_IN_DOUBLE_QUOTED
+            } else {
+                buf.push(c)
+            }
+            at = at + 1u64
+            continue
+        }
+        if state == ST_IN_DOUBLE_QUOTED {
+            if c == 34u8 {
+                buf.push(c)
+                state = ST_IN_QUOTED
+            } else if c == delimiter {
+                Emitter.field(mut em, buf.view_of(), false)
+                state = ST_END_FIELD_DELIM
+            } else if c == 13u8 || c == 10u8 {
+                Emitter.field(mut em, buf.view_of(), true)
+                state = if c == 13u8 { ST_CRLF } else { ST_END_RECORD }
+                at = at + 1u64
+                continue
+            } else {
+                buf.push(c)
+                state = ST_IN_FIELD
+            }
+            at = at + 1u64
+            continue
+        }
+        if state == ST_END_FIELD_DELIM {
+            if c == 34u8 {
+                state = ST_IN_QUOTED
+                quoted = true
+                buf.clear()
+                at = at + 1u64
+                continue
+            }
+            if c == delimiter {
+                Emitter.field(mut em, [], false)
+                at = at + 1u64
+                continue
+            }
+            if c == 13u8 || c == 10u8 {
+                Emitter.field(mut em, [], true)
+                state = if c == 13u8 { ST_CRLF } else { ST_END_RECORD }
+                at = at + 1u64
+                continue
+            }
+            state = ST_IN_FIELD
+            quoted = false
+            fstart = at
+            at = at + 1u64
+            continue
+        }
+        if state == ST_END_RECORD {
+            state = ST_START_RECORD
+            continue
+        }
+        if c == 10u8 {
+            state = ST_START_RECORD
+            at = at + 1u64
+        } else {
+            state = ST_START_RECORD
+        }
+    }
+    if state == ST_IN_FIELD {
+        let b: [u8] = if quoted { buf.view_of() } else { src[fstart..n] }
+        Emitter.field(mut em, b, true)
+    } else if state == ST_END_FIELD_DELIM {
+        Emitter.field(mut em, [], true)
+    } else if state == ST_IN_QUOTED || state == ST_IN_DOUBLE_QUOTED {
+        Emitter.field(mut em, buf.view_of(), true)
+    }
+    let w: u64 = em.first_width
+    if w == 0u64 || em.final_width != w || em.emit_rows != em.row || em.emit_rows == 0u64 {
+        return .None
+    }
+    let header_rows: u64 = if em.emit_rows < 2u64 { 0u64 } else { sample_header_rows(em.sample, em.row) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(em.out.len() + w * 8u64 + 64u64)
+    if header_rows >= 1u64 {
+        out.push_bytes(em.out.view_of()[0u64..em.first_row_end])
+        out.push_str("|")
+        let k: u64 = 0u64
+        while k < w {
+            out.push_str(" --- |")
+            k = k + 1u64
+        }
+        out.push_str("\n")
+    } else {
+        out.push_str("|")
+        let k: u64 = 0u64
+        while k < w {
+            out.push_str("  |")
+            k = k + 1u64
+        }
+        out.push_str("\n|")
+        let k2: u64 = 0u64
+        while k2 < w {
+            out.push_str(" --- |")
+            k2 = k2 + 1u64
+        }
+        out.push_str("\n")
+        out.push_bytes(em.out.view_of()[0u64..em.first_row_end])
+    }
+    out.push_bytes(em.out.view_of()[em.first_row_end..])
+    let res: Result<str, std.Malformed> = try { .Ok(out.to_str()?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+fn to_markdown_two_pass(move src: Vec<u8>, delimiter: u8, opts: anydoc.render.escape.EscapeOpts) -> str {
     let (final_width, emit_rows, row_count, sample) = measure(src.view_of(), delimiter)
     if final_width == 0u64 || emit_rows == 0u64 {
-        return .Ok("")
+        return ""
     }
     let header_rows: u64 = if emit_rows < 2u64 { 0u64 } else { sample_header_rows(sample, row_count) }
-    let opts: anydoc.render.escape.EscapeOpts = anydoc.render.escape.EscapeOpts {
-        at_line_start: true,
-        styled: false,
-        trailing_active: false,
-        trailing_nonspace: false,
-        trailing_delims: anydoc.render.escape.Delims.empty(),
-        in_label: false,
-    }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len() + src.len() / 4u64 + 64u64)
     let first_row: std.bytes.Bytes = std.bytes.Bytes.new()
     let sc: Scanner = Scanner.new(delimiter)
@@ -739,9 +973,25 @@ pub fn to_markdown(move bytes: Vec<u8>) -> Result<str, anydoc.error.ConvertError
         }
     }
     out.push_str("\n")
-    let res: Result<str, std.Malformed> = try { .Ok(out.to_str()?) } catch { e => .Err(e) }
-    match res {
-        .Ok(s) => .Ok(s),
-        .Err(_) => .Err(anydoc.error.malformed("csv output is not UTF-8")),
+    out.to_str() ?? ""
+}
+
+/// Stream decoded CSV records straight into Markdown bytes, matching
+/// `to_document` followed by `document_to_markdown` without a Document grid.
+pub fn to_markdown(move bytes: Vec<u8>) -> Result<str, anydoc.error.ConvertError> {
+    let src: Vec<u8> = decode_body(move bytes)
+    let delimiter: u8 = sniff_delimiter_bytes(src.view_of())
+    let opts: anydoc.render.escape.EscapeOpts = anydoc.render.escape.EscapeOpts {
+        at_line_start: true,
+        styled: false,
+        trailing_active: false,
+        trailing_nonspace: false,
+        trailing_delims: anydoc.render.escape.Delims.empty(),
+        in_label: false,
+    }
+    let single: Option<str> = to_markdown_single(src.view_of(), delimiter, opts)
+    match single {
+        .Some(md) => .Ok(md),
+        .None => .Ok(to_markdown_two_pass(move src, delimiter, opts)),
     }
 }
