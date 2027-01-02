@@ -36,14 +36,14 @@ jobs:
       - name: Check
         run: blood check
 
+      - name: Build
+        run: blood build
+
       - name: Test
         run: blood test
 
       - name: Lint
         run: blood lint src cli/src
-
-      - name: Build
-        run: blood build
 
       - name: Build pinned Rust reference
         run: |
