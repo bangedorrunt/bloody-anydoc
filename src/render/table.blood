@@ -117,7 +117,7 @@ pub fn render_cell(cell: anydoc.model.Cell, rc: anydoc.render.ctx.Ctx) -> str {
         if tv.is_empty() {
             return ""
         }
-        return anydoc.render.escape.escape_text(tv, anydoc.render.escape.InlineContext.TableCell, anydoc.render.escape.EscapeOpts {
+        return anydoc.render.escape.escape_text(tv.to_owned(), anydoc.render.escape.InlineContext.TableCell, anydoc.render.escape.EscapeOpts {
             at_line_start: true,
             styled: false,
             trailing_active: false,

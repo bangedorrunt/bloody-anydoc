@@ -1,0 +1,52 @@
+namespace anydoc_cli_tests
+
+priv fn run_cli(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["./anydoc"]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.Process.run_status(cmd)?
+}
+
+test "cli: --assets matches single-parse Markdown and asset bytes" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists("./anydoc")?) {
+            return
+        }
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("anydoc-cli-assets-")?
+        let dir: str = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture: str = "reference/anydoc/tests/fixtures/docx/handmade-ole.docx"
+        let out: std.sys.Output = run_cli([fixture.clone(), "--assets", dir.clone()])?
+        assert out.status == std.sys.Exit.Code { code: 0u8 }
+        let doc: anydoc.model.Document = anydoc.to_document(std.sys.Fs.read(fixture)?, .Some(anydoc.Format.Docx))?
+        assert out.stdout == anydoc.render.markdown.document_to_markdown(doc)
+        assert out.stderr.starts_with("converted ${fixture} in ")
+        assert out.stderr.ends_with("ms\nwrote ${doc.assets.len()} assets to ${dir}\n")
+        let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+        assert files.len() == doc.assets.len()
+        for asset in doc.assets {
+            let target: str = std.path.join(dir, "handmade-ole-${asset.id.index}.bin")
+            assert std.sys.Fs.read(target)? == asset.bytes
+        }
+    }
+}
+
+test "cli: --assets on PDF prints Markdown then the unsupported error" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists("./anydoc")?) {
+            return
+        }
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("anydoc-cli-pdf-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture: str = "reference/anydoc/tests/fixtures/pdf/text.pdf"
+        let out: std.sys.Output = run_cli([fixture.clone(), "--assets", tmp.path()])?
+        assert out.status == std.sys.Exit.Code { code: 1u8 }
+        assert !out.stdout.is_empty()
+        assert out.stderr.starts_with("converted ${fixture} in ")
+        assert out.stderr.contains("error: unsupported input: PDF converts directly to Markdown; use to_markdown or to_markdown_bytes")
+    }
+}

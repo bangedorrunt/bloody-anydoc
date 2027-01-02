@@ -40,6 +40,14 @@ priv fn code_style() -> anydoc.model.Style {
     anydoc.model.Style { bold: false, italic: false, strike: false, code: true }
 }
 
+test "render: escape_text returns safe text unchanged" {
+    let safe: str = "Hello world café 123"
+    let opts: anydoc.render.escape.EscapeOpts = anydoc.render.escape.EscapeOpts.empty()
+    assert anydoc.render.escape.escape_text(safe.clone(), anydoc.render.escape.InlineContext.Block, opts) == safe
+    assert anydoc.render.escape.escape_text("a\\b", anydoc.render.escape.InlineContext.Block, anydoc.render.escape.EscapeOpts.empty()) == "a\\\\b"
+    assert anydoc.render.escape.escape_text("a|b", anydoc.render.escape.InlineContext.TableCell, anydoc.render.escape.EscapeOpts.empty()) == "a\\|b"
+}
+
 test "render: heading and paragraph" {
     let md: str = doc([heading(2u8, "Title"), anydoc.model.Block.Paragraph([anydoc.model.Inline.plain("Hello world.")])])
     assert md == "## Title\n\nHello world.\n"

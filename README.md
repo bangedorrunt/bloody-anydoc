@@ -41,41 +41,34 @@ tests).
 
 ## Requirements
 
-- Blood 0.0.21. `package.lock` pins the `verify` package ref to
-  `refs/tags/v0.0.21`; if the default `blood` has auto-updated to a newer
-  toolchain (0.0.23 refuses the lock until `blood pkg update`), run the pinned
+- Blood 0.0.30. `package.lock` pins the `zip`, `verify`, and transitive `pdf`
+  package refs to `refs/tags/v0.0.30` (commit `c28f09053cb2`). Run the pinned
   toolchain explicitly, e.g.
-  `export PATH="$HOME/.blood/toolchains/v0.0.21:$PATH"`. The scripts use
+  `export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"`. The scripts use
   whatever `blood` is first on `PATH` and only fall back to `~/.blood/bin`.
-- Built-in Blood packages resolved from the package registry: `zip`, `csv`,
-  `verify`, and `pdf` (transitive via `pdf_inspector`; declared in
-  `package.blood`/`package.lock`, cached under `.blood/pkgs/`).
+- Built-in Blood packages resolved from the package registry: `zip`, `verify`,
+  and `pdf` (transitive via `pdf_inspector`; declared in
+  `package.blood`/`package.lock`, cached under `~/.cache/blood/v1/pkgs/`). No
+  `csv` package is used; the CSV parser is implemented in `src/formats/csv.blood`.
 - Git dependency `pdf_inspector` from
   `https://github.com/bangedorrunt/bloody-pdf-inspector.git`, pinned to
-  `462c65f6c98abc198b36abff8c766a57ce88773b` (Blood pdf-inspector main at
-  `462c65f`, including the CHIE-46 parity/Phase 2 work at `eab546a`, the
-  CHIE-53 bfrange-array, full text-quality, spaced-dot-leader, and page-font-cache
-  fixes, and the CHIE-54 deep dive: TrueType fallback/subset remap through
-  CIDToGIDMap, Form XObjects text-only, simple-font ToUnicode fallback chain,
-  zero space-width fallback + Tw word gap, white-filled form text skip, TOC
-  dot-leader trimming, Form XObject state isolation + FormWalkBudget,
-  `has_encoding_issues` excludes detector reasons, cp1252 fallback gating +
-  TeXCMMathsSymbols remap; 1,125 tests, 14 verify models, detect 1.84x,
-  pdf2md 7.80x, PDFI_DIFF exit 0; hash `blake3:e7f5d3c4…`). It depends on
-  `pkg/pdf`; the anydoc seam grants it `.Fs`, `.Clock`, and `.Env` for its
-  file entry points and CMap override.
+  `06d098ecc79cfbef7992c4d5125568465ecf81e3` (hash
+  `blake3:2c8ea52ea821d764902564637e8c4314ea22b80fdec0413bc5814f675a4aa0a4`).
+  It depends on `pkg/pdf`; the anydoc seam grants it `.Fs`, `.Clock`, and
+  `.Env` for its file entry points and CMap override.
 - The Rust reference source is vendored under `reference/anydoc/` at the
   pinned commit (`reference/anydoc/PINNED_COMMIT`) for fixtures, snapshots,
-  and differential comparison. It is not built by the Blood gates.
+  and differential comparison. CI builds it in a temp copy for the
+  differential gate; the Blood-only gates do not require Cargo.
 
 ## Build, test, lint
 
 ```bash
-export PATH="$HOME/.blood/bin:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 
 blood check              # type/ownership/effect check
-blood test               # 674 tests (unit, fixture snapshot, property, verify model, robustness)
-blood lint src cli/src   # 0 warnings (advice only)
+blood test               # 680 tests (unit, fixture snapshot, property, verify model, robustness)
+blood lint src cli/src   # 100 advice, 0 warnings, 0 errors
 blood build              # builds ./anydoc
 ./anydoc reference/anydoc/tests/fixtures/csv/sheet.csv
 
@@ -103,15 +96,15 @@ repeated conversions, CLI startup, and `--assets`, and checks output parity for
 every benchmarked fixture.
 
 ```bash
-(cd /tmp/anydoc-ref && cargo build --release --example convert)
-PGO=1 scripts/build-release.sh
-python3 scripts/bench.py --ref /tmp/anydoc-ref/target/release/examples/convert
+scripts/build-release.sh
+python3 scripts/bench.py --ref /path/to/anydoc-ref/target/release/examples/convert
 ```
 
-Latest results on Mikasa (macOS arm64, Apple M4 Max): Blood wins all 114
-benchmarks (99 individual + 14 format totals + total), 1.21x-1.86x faster
-(median 1.39x; total 1.39x, 140.1 ms vs 194.5 ms across 56 fixtures); full
-table in `reports/bench.md`.
+Latest results on Mikasa (macOS arm64, Apple M4 Max), cold-process medians
+(15 interleaved samples): Blood wins 113 of 114 benchmarks (99 individual +
+14 format totals + total), 0.99x-1.95x (median 1.40x; total 1.39x, 142.6 ms
+vs 198.5 ms across 56 fixtures; `large.epub` 0.99x, Rust 5.798 ms vs Blood
+5.857 ms); parity clean. Full table in `reports/bench.md`.
 
 `scripts/diff.sh` builds `./anydoc` if needed and runs the differential tests
 (`src/differential_tests.blood`): 114 fixture cases — 73 base cases (53 format
@@ -410,13 +403,13 @@ exactly-once span invariant).
 
 - **PDF backend and pdf-inspector version drift**: PDFs now go through the
   pure-Blood `pdf_inspector` port (Git dep pinned to
-  `462c65f6c98abc198b36abff8c766a57ce88773b`), which emits Markdown directly
+  `06d098ecc79cfbef7992c4d5125568465ecf81e3`), which emits Markdown directly
   and mirrors the reference `src/formats/pdf.rs` call sequence
   (`process_pdf_mem`, then `extract_pages_markdown_mem` for flagged pages,
   then `NeedsOcr`/`Unsupported`/`Encrypted`/`Malformed` mapping). The
   reference anydoc binary uses pdf-inspector **1.14.2**, while the Blood port
-  tracks pdf-inspector **main** (`462c65f`, including the CHIE-46 parity and
-  Phase 2 work at `eab546a`, the CHIE-53 fixes, and the CHIE-54 deep dive).
+  tracks pdf-inspector **main** (including the CHIE-46 parity and Phase 2 work,
+  the CHIE-53 fixes, and the CHIE-54 deep dive).
   On `pdf/text.pdf` the Markdown therefore differs from the reference 1.14.2
   snapshot in heading/table layout (the H2 overuse threshold is tipped by
   main's line grouping), endnote superscript (`<sup>i</sup>` vs inline `i`),
@@ -432,7 +425,7 @@ exactly-once span invariant).
   `ResourceLimit` error variant; its parse/limit failures map through `Parse`
   to `Malformed`, matching the reference `map_error`. OCR/vision
   (pdfium/ort/oar-ocr, hosted OCR) is out of scope. CHIE-55 119-PDF sweep on
-  `~/workspace/notetoself/raw/papers` after the `462c65f` pin bump: Blood
+  `~/workspace/notetoself/raw/papers` during pdf-inspector parity work: Blood
   extracts 115/119, Rust anydoc extracts 112/119; 0 Blood-only no-text, 3
   Blood-only extract (2108.09750, 2112.13213, 2603.20105), 4 both no-text
   with identical error text (1308.1237, 20261121174542-mikasa-learninglean4,
@@ -442,8 +435,9 @@ exactly-once span invariant).
   `GPT-4.1 (120/120)` (no `GPTgohlOalmjilmjb`), and `2610.34073` output is
   141,772 B vs Rust 141,068 B with only layout/heading grouping differences.
   On byte-mutated PDFs the Blood pdf-inspector parser is more tolerant than
-  pdf-inspector 1.14.2 and can emit different bold markers; the anydoc seam
-  itself matches the reference `src/formats/pdf.rs`.
+  pdf-inspector 1.14.2 and can emit different bold markers or flip `Malformed`
+  vs `NeedsOcr` and success vs error because of pdf-inspector drift; the anydoc
+  seam itself matches the reference `src/formats/pdf.rs`.
 - **Legacy format gaps**: all legacy parsers are ported with no stubs. The
   CFB reader implements the `cfb` crate's permissive mode (header, FAT/DIFAT,
   directory tree with sorted root-storage traversal, mini stream reading only

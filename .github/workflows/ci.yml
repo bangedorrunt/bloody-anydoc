@@ -17,10 +17,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang
 
-      - name: Install Blood
+      - name: Install Blood 0.0.30
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+          "$HOME/.blood/bin/blood" toolchain install 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.blood/toolchains/v0.0.30" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        run: |
+          version="$(blood --version)"
+          echo "$version"
+          case "$version" in "blood 0.0.30"*) ;; *) echo "expected Blood 0.0.30, got: $version" >&2; exit 1 ;; esac
 
       - name: Fetch dependencies
         run: blood pkg fetch
@@ -36,3 +44,30 @@ jobs:
 
       - name: Build
         run: blood build
+
+      - name: Build pinned Rust reference
+        run: |
+          set -euo pipefail
+          expected="6feb6c2aedd69b97fa8af112ffeb187dcf79986e"
+          pinned="$(cat reference/anydoc/PINNED_COMMIT)"
+          test "$pinned" = "$expected"
+          echo "Pinned Rust reference commit: $pinned"
+          ref_tmp="${RUNNER_TEMP}/anydoc-ref"
+          rm -rf "$ref_tmp"
+          cp -R reference/anydoc "$ref_tmp"
+          python3 - "$ref_tmp/Cargo.toml" <<'PY'
+          import sys
+          path = sys.argv[1]
+          text = open(path).read()
+          header = '[workspace]\nmembers = ["node", "python", "wasm"]\n# cargo-fuzz keeps its own lockfile and nightly-only dependencies.\nexclude = ["fuzz"]\n\n'
+          assert header in text
+          open(path, 'w').write(text.replace(header, '', 1))
+          PY
+          cargo build --release --example convert --manifest-path "$ref_tmp/Cargo.toml"
+          echo "ANYDOC_REF_BIN=$ref_tmp/target/release/examples/convert" >> "$GITHUB_ENV"
+
+      - name: Differential against Rust reference
+        env:
+          ANYDOC_DIFF: "1"
+          ANYDOC_BLOOD_BIN: "./anydoc"
+        run: scripts/diff.sh

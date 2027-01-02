@@ -190,7 +190,7 @@ test "property: escape_text never panics and escapes backslashes" {
             }
             i = i + 1u64
         }
-        let out: str = anydoc.render.escape.escape_text(s, anydoc.render.escape.InlineContext.Block, anydoc.render.escape.EscapeOpts.empty())
+        let out: str = anydoc.render.escape.escape_text(s.clone(), anydoc.render.escape.InlineContext.Block, anydoc.render.escape.EscapeOpts.empty())
         let ok: bool = true
         let j: u64 = 0u64
         while j < s.len() {

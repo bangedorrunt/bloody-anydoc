@@ -385,7 +385,7 @@ fn escape_text_ascii(text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
 }
 
 /// Escape Markdown syntax in document text.
-pub fn escape_text(text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
+pub fn escape_text(move text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
     let scan: u64 = 0u64
     let ascii: bool = true
     let special: bool = false
@@ -399,7 +399,7 @@ pub fn escape_text(text: str, ctx: InlineContext, opts: EscapeOpts) -> str {
         scan = scan + 1u64
     }
     if !special {
-        return std.text.concat(text, "")
+        return text
     }
     if ascii {
         return escape_text_ascii(text, ctx, opts)
